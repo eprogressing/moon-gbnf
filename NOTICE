@@ -1,0 +1,15 @@
+moon-gbnf
+Copyright 2026 eprogressing
+
+Original source code and documentation in this repository are licensed under
+the Apache License, Version 2.0 (see the LICENSE file in the root directory).
+
+This repository also includes adapted third-party GBNF grammar test fixtures
+derived from ggml-org/llama.cpp (https://github.com/ggml-org/llama.cpp,
+grammars/ directory). Those third-party grammar test fixtures remain licensed
+under their original MIT License and retain the copyright notice:
+
+  Copyright (c) 2023-2026 The ggml authors
+
+The complete verbatim MIT License text and attribution details are included
+in licenses/LICENSE-llama.cpp-MIT.txt and THIRD_PARTY_LICENSES.md.

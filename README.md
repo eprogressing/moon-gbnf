@@ -104,7 +104,7 @@ assert_eq(cg.matches("{\"tool\": \"delete\", \"query\": \"x\"}"), false)
 
 ---
 
-## 开源合规与参考来源
+## 开源许可与第三方声明（License & Open-Source Attribution）
 
-- 本项目遵循 [Apache-2.0](LICENSE) 开源协议，全部代码由纯 MoonBit 原创实现。
-- GBNF 语法规范与兼容测试样例参考开源项目 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 的 `grammars/` 规范说明（MIT License）。
+- **原创代码许可（Apache-2.0）**：`moon-gbnf` 的全部原创 MoonBit 源码与测试代码均基于官方 [Apache License, Version 2.0](LICENSE) 发布（见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)）。
+- **第三方兼容测试文法（MIT License）**：`compat_test.mbt` 中内嵌/改编的 GBNF 测试文法样例（`json.gbnf`、`arithmetic.gbnf`、`list.gbnf`）衍生自开源项目 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)（`grammars/` 目录），继续保留其原作者 `The ggml authors` 版权声明（`Copyright (c) 2023-2026 The ggml authors`）及原始 **MIT License** 授权条款。完整的 MIT 许可全文与文件清单请见 [`licenses/LICENSE-llama.cpp-MIT.txt`](licenses/LICENSE-llama.cpp-MIT.txt) 和 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)。

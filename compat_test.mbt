@@ -1,3 +1,18 @@
+// Copyright 2026 eprogressing
+//
+// Original MoonBit test code in this file and all moon-gbnf library source
+// code are original works licensed under the Apache License, Version 2.0
+// (see LICENSE and NOTICE).
+//
+// Third-party attribution:
+// The embedded/adapted GBNF grammar test fixtures in this file (`json.gbnf`,
+// `arithmetic.gbnf`, `list.gbnf`) are derived from `ggml-org/llama.cpp`
+// (`https://github.com/ggml-org/llama.cpp`, `grammars/*.gbnf`) under the MIT
+// License:
+//   Copyright (c) 2023-2026 The ggml authors
+// The full verbatim MIT License text is distributed in
+// `licenses/LICENSE-llama.cpp-MIT.txt` and `THIRD_PARTY_LICENSES.md`.
+
 ///|
 test "llama.cpp compatibility: full RFC 8259 JSON grammar" {
   // Mirrors ggml-org/llama.cpp grammars/json.gbnf
