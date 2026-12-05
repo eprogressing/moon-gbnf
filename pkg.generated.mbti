@@ -8,6 +8,8 @@ import {
 // Values
 pub fn all_unicode_ranges() -> Array[CharRange]
 
+pub fn compile(String) -> Result[CompiledGrammar, CompileError]
+
 pub fn complement_ranges(Array[CharRange]) -> Array[CharRange]
 
 pub fn normalize_ranges(Array[CharRange]) -> Array[CharRange]
@@ -32,6 +34,20 @@ pub(all) struct CharRange {
 }
 
 #derive(Eq, @debug.Debug)
+pub(all) enum CompileError {
+  ParseFailed(ParseError)
+  ValidationFailed(Array[ValidationIssue])
+}
+pub impl Show for CompileError
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CompiledGrammar {
+  root_id : Int32
+  rules : Array[IrRule]
+  rule_index : Map[String, Int32]
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) enum Expr {
   Literal(Array[Int32])
   CharClass(Array[CharRange], Bool)
@@ -47,6 +63,7 @@ pub fn Expr::to_gbnf(Self) -> String
 pub(all) struct Grammar {
   rules : Array[Rule]
 }
+pub fn Grammar::compile(Self) -> Result[CompiledGrammar, CompileError]
 pub fn Grammar::find_empty_cycles(Self) -> Array[String]
 pub fn Grammar::find_left_recursion(Self) -> Array[String]
 pub fn Grammar::get_rule(Self, String) -> Rule?
@@ -54,6 +71,18 @@ pub fn Grammar::nullable_rules(Self) -> Map[String, Bool]
 pub fn Grammar::rule_dependencies(Self) -> Map[String, Array[String]]
 pub fn Grammar::to_gbnf(Self) -> String
 pub fn Grammar::validate(Self) -> ValidationReport
+
+#derive(Eq, @debug.Debug)
+pub(all) enum IrElement {
+  CharRanges(Array[CharRange])
+  RuleRef(Int32)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct IrRule {
+  name : String
+  alts : Array[Array[IrElement]]
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) struct ParseError {
