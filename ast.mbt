@@ -60,6 +60,7 @@ pub(all) struct ParseError {
 }
 
 ///|
+/// Format parse errors with line and column positions.
 pub impl Show for ParseError with fn output(self, logger) {
   logger.write_string(
     "line \{self.span.line}, col \{self.span.col}: \{self.message}",

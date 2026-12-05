@@ -32,6 +32,7 @@ pub(all) struct ValidationIssue {
 }
 
 ///|
+/// Format validation issues with severity, rule name, and message.
 pub impl Show for ValidationIssue with fn output(self, logger) {
   let sev = match self.severity {
     Error => "error"
@@ -230,4 +231,32 @@ pub fn Grammar::validate(self : Grammar) -> ValidationReport {
     })
   }
   { issues, }
+}
+
+///|
+/// Resolve the best-effort source `Span` for a static validation diagnostic.
+/// Returns the duplicate rule's `Span` for `DuplicateRule`, the owning or
+/// referencing rule's `Span` for rule-scoped issues, and `None` for
+/// grammar-wide diagnostics (`EmptyGrammar`, `MissingRoot`).
+pub fn Grammar::issue_span(self : Grammar, issue : ValidationIssue) -> Span? {
+  match issue.code {
+    EmptyGrammar | MissingRoot => None
+    DuplicateRule => {
+      let mut count = 0
+      for rule in self.rules {
+        if rule.name == issue.rule_name {
+          count += 1
+          if count == 2 {
+            return Some(rule.span)
+          }
+        }
+      }
+      None
+    }
+    _ =>
+      match self.get_rule(issue.rule_name) {
+        Some(rule) => Some(rule.span)
+        None => None
+      }
+  }
 }

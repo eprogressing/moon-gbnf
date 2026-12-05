@@ -8,12 +8,28 @@ Certain test files embed and/or adapt third-party GBNF grammar fixtures for comp
 
 ## `ggml-org/llama.cpp` GBNF Grammar Test Fixtures
 
-- **Component**: `llama.cpp` GBNF grammar test fixtures (`json.gbnf`, `arithmetic.gbnf`, `list.gbnf`)
+- **Component**: `llama.cpp` GBNF grammar test fixtures (`json.gbnf`, `arithmetic.gbnf`, `list.gbnf`, `c.gbnf`, `chess.gbnf`, `english.gbnf`, `japanese.gbnf`, `json_arr.gbnf`)
 - **Upstream Repository**: <https://github.com/ggml-org/llama.cpp> (`grammars/` directory)
 - **License**: MIT License (full verbatim copy also distributed at [`licenses/LICENSE-llama.cpp-MIT.txt`](licenses/LICENSE-llama.cpp-MIT.txt))
 - **Files in `moon-gbnf` embedding/adapting these fixtures**:
-  - `compat_test.mbt` (`json.gbnf`, `arithmetic.gbnf`, `list.gbnf`)
-- **Scope Note**: Only the embedded/adapted GBNF grammar text fixtures listed above originate from `ggml-org/llama.cpp` and are subject to the MIT License below. All MoonBit test harness code in `compat_test.mbt` and all `moon-gbnf` library source code are original works licensed under the Apache License, Version 2.0 (`LICENSE`).
+  - `compat_test.mbt` (`json.gbnf`, `arithmetic.gbnf`, `list.gbnf`, `c.gbnf`, `chess.gbnf`, `english.gbnf`, `japanese.gbnf`, `json_arr.gbnf`)
+  - E2E test suite (`e2e/`, excluded from `mooncakes.io` package archive via `e2e/.moonignore`; inventory also maintained in [`e2e/fixtures/LICENSE_ATTRIBUTIONS.md`](e2e/fixtures/LICENSE_ATTRIBUTIONS.md)):
+    - `e2e/fixtures/arithmetic.gbnf`
+    - `e2e/fixtures/c.gbnf`
+    - `e2e/fixtures/chess.gbnf`
+    - `e2e/fixtures/english.gbnf`
+    - `e2e/fixtures/japanese.gbnf`
+    - `e2e/fixtures/json.gbnf`
+    - `e2e/fixtures/json_arr.gbnf`
+    - `e2e/fixtures/list.gbnf`
+    - `e2e/fixtures/LICENSE_ATTRIBUTIONS.md`
+    - `e2e/harness/fixtures.mbt`
+    - `e2e/harness/harness_test.mbt`
+    - `e2e/core/f5_llama_compat_test.mbt`
+    - `e2e/scenarios/tier3_pairwise_test.mbt`
+    - `e2e/scenarios/tier4_realworld_test.mbt`
+    - `e2e/tests/scenarios_e2e.mjs`
+- **Scope Note**: Only the embedded/adapted GBNF grammar text fixtures listed above originate from `ggml-org/llama.cpp` and are subject to the MIT License below. All MoonBit and JavaScript test harness code in `compat_test.mbt` and `e2e/` and all `moon-gbnf` library source code are original works licensed under the Apache License, Version 2.0 (`LICENSE` and `NOTICE`).
 
 ### Verbatim Upstream Copyright Notice and License Text (`llama.cpp`)
 

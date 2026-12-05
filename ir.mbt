@@ -35,6 +35,7 @@ pub(all) enum CompileError {
 }
 
 ///|
+/// Format compile errors (parse or static validation failures).
 pub impl Show for CompileError with fn output(self, logger) {
   match self {
     ParseFailed(e) => logger.write_string("parse error: \{e}")

@@ -26,6 +26,10 @@ pub fn ranges_intersect(Array[CharRange], Array[CharRange]) -> Array[CharRange]
 
 pub fn ranges_union(Array[CharRange], Array[CharRange]) -> Array[CharRange]
 
+pub fn regex_to_expr(String, json_string? : Bool) -> Result[Expr, RegexError]
+
+pub fn regex_to_gbnf(String, rule_name? : String, json_string? : Bool) -> Result[String, RegexError]
+
 pub fn resolve_char_class(Array[CharRange], Bool) -> Array[CharRange]
 
 // Errors
@@ -72,6 +76,7 @@ pub fn Grammar::compile(Self) -> Result[CompiledGrammar, CompileError]
 pub fn Grammar::find_empty_cycles(Self) -> Array[String]
 pub fn Grammar::find_left_recursion(Self) -> Array[String]
 pub fn Grammar::get_rule(Self, String) -> Rule?
+pub fn Grammar::issue_span(Self, ValidationIssue) -> Span?
 pub fn Grammar::nullable_rules(Self) -> Map[String, Bool]
 pub fn Grammar::rule_dependencies(Self) -> Map[String, Array[String]]
 pub fn Grammar::to_gbnf(Self) -> String
@@ -112,6 +117,13 @@ pub(all) struct ParseError {
   span : Span
 }
 pub impl Show for ParseError
+
+#derive(Eq, @debug.Debug)
+pub(all) enum RegexError {
+  UnsupportedFeature(String)
+  InvalidSyntax(String)
+}
+pub impl Show for RegexError
 
 #derive(Eq, @debug.Debug)
 pub(all) struct Rule {
