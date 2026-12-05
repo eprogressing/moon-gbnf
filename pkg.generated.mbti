@@ -27,12 +27,14 @@ pub(all) enum Expr {
   Alt(Array[Expr])
   Repeat(Expr, Int32, Int32?)
 }
+pub fn Expr::to_gbnf(Self) -> String
 
 #derive(Eq, @debug.Debug)
 pub(all) struct Grammar {
   rules : Array[Rule]
 }
 pub fn Grammar::get_rule(Self, String) -> Rule?
+pub fn Grammar::to_gbnf(Self) -> String
 
 #derive(Eq, @debug.Debug)
 pub(all) struct ParseError {
@@ -47,6 +49,7 @@ pub(all) struct Rule {
   expr : Expr
   span : Span
 }
+pub fn Rule::to_gbnf(Self) -> String
 
 #derive(Eq, @debug.Debug)
 pub(all) struct Span {
