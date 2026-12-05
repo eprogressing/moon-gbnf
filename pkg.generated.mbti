@@ -10,7 +10,11 @@ pub fn all_unicode_ranges() -> Array[CharRange]
 
 pub fn compile(String) -> Result[CompiledGrammar, CompileError]
 
+pub fn compile_json_schema(String) -> Result[CompiledGrammar, SchemaError]
+
 pub fn complement_ranges(Array[CharRange]) -> Array[CharRange]
+
+pub fn json_schema_to_gbnf(String) -> Result[String, SchemaError]
 
 pub fn normalize_ranges(Array[CharRange]) -> Array[CharRange]
 
@@ -116,6 +120,15 @@ pub(all) struct Rule {
   span : Span
 }
 pub fn Rule::to_gbnf(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum SchemaError {
+  InvalidJson(String)
+  UnsupportedSchema(String)
+  InvalidRef(String)
+  CompileFailure(CompileError)
+}
+pub impl Show for SchemaError
 
 #derive(Eq, @debug.Debug)
 pub(all) struct Span {
