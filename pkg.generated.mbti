@@ -6,7 +6,21 @@ import {
 }
 
 // Values
+pub fn all_unicode_ranges() -> Array[CharRange]
+
+pub fn complement_ranges(Array[CharRange]) -> Array[CharRange]
+
+pub fn normalize_ranges(Array[CharRange]) -> Array[CharRange]
+
 pub fn parse(String) -> Result[Grammar, ParseError]
+
+pub fn ranges_contains(Array[CharRange], Int32) -> Bool
+
+pub fn ranges_intersect(Array[CharRange], Array[CharRange]) -> Array[CharRange]
+
+pub fn ranges_union(Array[CharRange], Array[CharRange]) -> Array[CharRange]
+
+pub fn resolve_char_class(Array[CharRange], Bool) -> Array[CharRange]
 
 // Errors
 
