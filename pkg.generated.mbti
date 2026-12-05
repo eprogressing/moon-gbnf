@@ -81,7 +81,13 @@ pub fn GrammarState::accept_char(Self, Char) -> Bool
 pub fn GrammarState::accept_codepoint(Self, Int32) -> Bool
 pub fn GrammarState::accept_str(Self, String) -> Bool
 pub fn GrammarState::active_stack_count(Self) -> Int32
+pub fn GrammarState::allowed_ranges(Self) -> Array[CharRange]
+pub fn GrammarState::allowed_token_ids(Self, Array[String], eos_token_id? : Int32) -> Array[Int32]
+pub fn GrammarState::can_accept_codepoint(Self, Int32) -> Bool
+pub fn GrammarState::can_accept_str(Self, String) -> Bool
+pub fn GrammarState::clone(Self) -> Self
 pub fn GrammarState::is_complete(Self) -> Bool
+pub fn GrammarState::mask_vocab(Self, Array[String], eos_token_id? : Int32) -> Array[Bool]
 pub fn GrammarState::new(CompiledGrammar) -> Self
 
 #derive(Eq, @debug.Debug)

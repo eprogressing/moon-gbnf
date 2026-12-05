@@ -1,6 +1,5 @@
 ///|
 /// Single activation frame in the incremental grammar automaton.
-#derive(Debug, Eq)
 priv struct StackFrame {
   rule_id : Int32
   alt_idx : Int32
