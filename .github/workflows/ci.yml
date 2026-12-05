@@ -10,13 +10,47 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Install MoonBit
         run: |
           curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
           echo "$HOME/.moon/bin" >> $GITHUB_PATH
-      - name: Check & Test
+
+      - name: Format & Static Check
         run: |
           moon version
-          moon check
-          moon test
+          moon fmt --check
+          moon check --target all --warn-list "+missing_doc" --deny-warn
+
+      - name: Run Multi-Target Tests
+        run: |
+          moon test --target wasm-gc
+          moon test --target native
+          moon test --target js
+
+      - name: Build JS Target & Verify Playground
+        run: |
+          moon build --target js
+          moon build --target js --release
+          node web/build.mjs --no-build --stage _build/pages
+          node web/verify_playground.mjs
+
+      - name: Run CLI & Benchmark Suite
+        run: |
+          moon run cmd
+          moon run cmd -- --help
+          moon run cmd -- validate 'root ::= "ok" [0-9]+'
+          moon run cmd -- schema '{"type":"object","properties":{"n":{"type":"integer","minimum":1,"maximum":9}},"required":["n"],"additionalProperties":false}'
+          moon run cmd -- decode 'root ::= "{\"ok\":" ("true" | "false") "}"' '{"ok":true}'
+          moon run cmd -- mask 'root ::= "ab"' "a" '["<eos>","a","b"]'
+          moon run bench --target native --release
+
+      - name: Check Package Listing
+        run: moon package --list

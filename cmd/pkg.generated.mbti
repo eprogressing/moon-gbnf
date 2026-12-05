@@ -1,11 +1,37 @@
 // Generated using `moon info`, DON'T EDIT IT
 package "eprogressing/moon-gbnf/cmd"
 
+import {
+  "moonbitlang/core/debug",
+}
+
 // Values
+pub fn cli_args() -> Array[String]
+
+pub fn execute_cli(CliCommand) -> CliResult
+
+pub fn parse_cli_args(Array[String]) -> Result[CliCommand, String]
 
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum CliCommand {
+  Demo
+  Validate(String)
+  Schema(String)
+  Decode(String, String, Bool)
+  Mask(String, String, String, Int32?, Bool)
+  Bench
+  Help
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct CliResult {
+  exit_code : Int32
+  stdout : String
+  stderr : String
+}
 
 // Type aliases
 

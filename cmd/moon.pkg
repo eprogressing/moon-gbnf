@@ -1,5 +1,8 @@
 import {
   "eprogressing/moon-gbnf" @gbnf,
+  "moonbitlang/core/env",
+  "moonbitlang/core/bench" @mbench,
+  "moonbitlang/core/json",
 }
 
 pkgtype(kind: "executable")

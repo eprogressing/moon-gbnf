@@ -5,3 +5,7 @@ target/
 *.swp
 *.swo
 trace.json
+node_modules/
+.agents/
+.env
+.env.*
