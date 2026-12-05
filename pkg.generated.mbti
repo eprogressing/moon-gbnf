@@ -35,6 +35,7 @@ pub(all) struct Grammar {
 }
 pub fn Grammar::get_rule(Self, String) -> Rule?
 pub fn Grammar::to_gbnf(Self) -> String
+pub fn Grammar::validate(Self) -> ValidationReport
 
 #derive(Eq, @debug.Debug)
 pub(all) struct ParseError {
@@ -56,6 +57,42 @@ pub(all) struct Span {
   line : Int32
   col : Int32
   offset : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ValidationCode {
+  EmptyGrammar
+  MissingRoot
+  DuplicateRule
+  UndefinedRule
+  EmptyCharClass
+  InvalidCharRange
+  UnreachableRule
+  LeftRecursion
+  EmptyCycle
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ValidationIssue {
+  severity : ValidationSeverity
+  code : ValidationCode
+  rule_name : String
+  message : String
+}
+pub impl Show for ValidationIssue
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ValidationReport {
+  issues : Array[ValidationIssue]
+}
+pub fn ValidationReport::errors(Self) -> Array[ValidationIssue]
+pub fn ValidationReport::is_valid(Self) -> Bool
+pub fn ValidationReport::warnings(Self) -> Array[ValidationIssue]
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ValidationSeverity {
+  Error
+  Warning
 }
 
 // Type aliases
