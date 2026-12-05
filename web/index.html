@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>moon-gbnf Playground — Pure MoonBit GBNF &amp; JSON Schema</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230d1117'/%3E%3Cpath d='M9 22V10h4l3 6 3-6h4v12h-3v-7l-3 5h-2l-3-5v7z' fill='%2358a6ff'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-brand">
+        <h1 id="app-title">moon-gbnf Playground</h1>
+        <span id="runtime-badge" class="pill pill-neutral">Pure MoonBit · Zero FFI · ESM</span>
+      </div>
+      <div class="topbar-actions">
+        <span id="engine-status" class="pill pill-loading" data-state="loading">Loading ESM Bridge...</span>
+        <a
+          id="repo-link"
+          class="repo-link"
+          href="https://github.com/eprogressing/moon-gbnf"
+          target="_blank"
+          rel="noopener noreferrer"
+          >GitHub</a
+        >
+      </div>
+    </header>
+
+    <main class="workspace">
+      <section class="panel panel-left" aria-label="Grammar and Schema Compiler">
+        <div class="panel-header">
+          <div class="mode-toggle" role="group" aria-label="Input mode">
+            <button
+              id="mode-schema"
+              type="button"
+              class="mode-btn is-active"
+              data-mode="schema"
+              aria-pressed="true"
+            >
+              JSON Schema
+            </button>
+            <button
+              id="mode-gbnf"
+              type="button"
+              class="mode-btn"
+              data-mode="gbnf"
+              aria-pressed="false"
+            >
+              GBNF
+            </button>
+          </div>
+          <label class="preset-control" for="preset-select">
+            <span>Preset</span>
+            <select id="preset-select">
+              <option value="schema-regex-pattern">Schema: Regex pattern + bounds</option>
+              <option value="schema-allof-bounds">Schema: allOf + integer min/max</option>
+              <option value="schema-tool-call">Schema: Tool-call payload</option>
+              <option value="gbnf-arithmetic">GBNF: Arithmetic expression</option>
+              <option value="gbnf-left-recursion">GBNF: Left recursion error</option>
+              <option value="gbnf-undefined-rule">GBNF: Undefined rule error</option>
+              <option value="gbnf-unreachable">GBNF: Unreachable rule warning</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="editor-card">
+          <div class="section-bar">
+            <span class="section-title">Source Definition</span>
+            <span id="compile-status" class="status-badge" data-ok="true">Ready</span>
+          </div>
+          <div class="editor-shell">
+            <div id="source-gutter" class="editor-gutter" aria-hidden="true"></div>
+            <textarea
+              id="source-input"
+              class="editor-textarea"
+              spellcheck="false"
+              aria-label="JSON Schema or GBNF source"
+            ></textarea>
+          </div>
+        </div>
+
+        <div class="diagnostics-card">
+          <div class="section-bar">
+            <span class="section-title">Static Validation &amp; Diagnostics</span>
+            <span class="section-hint">Click a diagnostic to jump to its line</span>
+          </div>
+          <div id="diagnostics-list" class="diagnostics-list"></div>
+        </div>
+
+        <div class="preview-card">
+          <div class="section-bar">
+            <span class="section-title">Compiled / Formatted GBNF</span>
+            <span class="section-hint">Rules &amp; canonical output</span>
+          </div>
+          <div id="rules-list" class="rules-list"></div>
+          <pre class="code-preview"><code id="compiled-gbnf-preview"></code></pre>
+        </div>
+      </section>
+
+      <section class="panel panel-right" aria-label="Incremental Constrained Decoding">
+        <div class="panel-header">
+          <div class="decode-title-group">
+            <h2 class="panel-title">Incremental Decoding</h2>
+            <span id="decode-status-badge" class="status-badge" data-status="valid-prefix">Valid Prefix</span>
+            <span id="active-stacks-count" class="pill pill-neutral" data-count="0">Active Stacks: 0</span>
+          </div>
+          <div class="decode-controls">
+            <button id="btn-step-char" type="button" class="action-btn action-primary">Step +1 char</button>
+            <button id="btn-load-sample" type="button" class="action-btn">Load Sample</button>
+            <button id="btn-reset-decode" type="button" class="action-btn">Reset</button>
+          </div>
+        </div>
+
+        <div class="decode-input-card">
+          <div class="section-bar">
+            <label class="section-title" for="decode-input">Test Text (evaluated character-by-character)</label>
+            <span id="decode-step-error" class="inline-error"></span>
+          </div>
+          <textarea
+            id="decode-input"
+            class="decode-textarea"
+            rows="3"
+            spellcheck="false"
+            placeholder="Type or click Step +1 char..."
+          ></textarea>
+          <div class="prefix-view-wrap">
+            <span class="prefix-label">Prefix trace:</span>
+            <div id="decode-prefix-view" class="prefix-view"></div>
+          </div>
+        </div>
+
+        <div id="next-chars-panel" class="next-chars-card">
+          <div class="section-bar">
+            <span class="section-title">Next Valid Character Set</span>
+            <span id="next-chars-summary" class="next-chars-summary"></span>
+          </div>
+          <div id="next-ranges-chips" class="chips-wrap"></div>
+        </div>
+
+        <div id="token-mask-panel" class="token-mask-card">
+          <div class="section-bar">
+            <span class="section-title">Token Mask Results</span>
+            <div class="mask-meta">
+              <select id="vocab-preset-select" aria-label="Vocabulary preset">
+                <option value="preset-match">Preset Vocab</option>
+                <option value="json-vocab">JSON Vocab</option>
+                <option value="arithmetic-vocab">Arithmetic Vocab</option>
+                <option value="ascii-vocab">ASCII Chars Vocab</option>
+              </select>
+              <span id="mask-summary" class="pill pill-neutral" data-allowed="0" data-total="0">0 / 0 allowed</span>
+            </div>
+          </div>
+          <label class="vocab-label" for="vocab-input">
+            Vocabulary (JSON string array, <code>{"tokens": [...], "eos_token_id": 0}</code>, or newline/comma list)
+          </label>
+          <textarea
+            id="vocab-input"
+            class="vocab-textarea"
+            rows="3"
+            spellcheck="false"
+          ></textarea>
+          <div id="mask-results-list" class="tokens-wrap"></div>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

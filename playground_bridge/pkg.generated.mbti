@@ -1,0 +1,23 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "eprogressing/moon-gbnf/playground_bridge"
+
+import {
+  "eprogressing/moon-gbnf",
+}
+
+// Values
+pub fn compile_gbnf_playground(String) -> String
+
+pub fn compile_schema_playground(String) -> String
+
+pub fn format_allowed_ranges(Array[@moon-gbnf.CharRange]) -> String
+
+pub fn step_decode_playground(String, String, String, String) -> String
+
+// Errors
+
+// Types and methods
+
+// Type aliases
+
+// Traits

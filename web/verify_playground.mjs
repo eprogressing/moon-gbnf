@@ -1,0 +1,1595 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const repoRoot = path.resolve(__dirname, "..");
+
+const REQUIRE_BROWSER = process.argv.includes("--require-browser");
+
+function resolveBridgePath() {
+  const candidates = [
+    path.join(repoRoot, "web", "vendor", "playground_bridge.js"),
+    path.join(
+      repoRoot,
+      "_build",
+      "js",
+      "release",
+      "build",
+      "playground_bridge",
+      "playground_bridge.js",
+    ),
+    path.join(
+      repoRoot,
+      "_build",
+      "js",
+      "debug",
+      "build",
+      "playground_bridge",
+      "playground_bridge.js",
+    ),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      return p;
+    }
+  }
+  throw new Error(
+    "Compiled MoonBit bridge not found. Run 'moon build --target js --release' or 'node web/build.mjs' first.",
+  );
+}
+
+function resolveStageDir() {
+  const staged = path.join(repoRoot, "_build", "pages");
+  if (fs.existsSync(path.join(staged, "index.html"))) {
+    return staged;
+  }
+  throw new Error(
+    "Staged site not found at _build/pages. Run 'node web/build.mjs --no-build --stage _build/pages' first.",
+  );
+}
+
+async function runSuiteA(bridge) {
+  console.log("[Suite A] Verifying MoonBit ESM bridge exports directly in Node...");
+  assert.equal(typeof bridge.compile_gbnf_playground, "function");
+  assert.equal(typeof bridge.compile_schema_playground, "function");
+  assert.equal(typeof bridge.step_decode_playground, "function");
+
+  // A1: JSON Schema (pattern, allOf, integer min/max, additionalProperties)
+  const validSchema = JSON.stringify({
+    allOf: [
+      {
+        type: "object",
+        properties: {
+          code: { type: "string", pattern: "^[A-Z]{2}-[0-9]{3}$" },
+        },
+        required: ["code"],
+      },
+      {
+        type: "object",
+        properties: {
+          port: { type: "integer", minimum: 1, maximum: 65535 },
+        },
+        required: ["port"],
+      },
+    ],
+    additionalProperties: false,
+  });
+  const schemaRes = JSON.parse(bridge.compile_schema_playground(validSchema));
+  assert.equal(schemaRes.ok, true);
+  assert.equal(schemaRes.errors.length, 0);
+  assert.ok(schemaRes.rules.includes("root"));
+  assert.ok(schemaRes.gbnf.includes("root ::="));
+
+  // Unsupported regex backreference & lookahead
+  for (const pat of ["(a)\\1", "(?=a)b"]) {
+    const badPat = JSON.parse(
+      bridge.compile_schema_playground(
+        JSON.stringify({ type: "string", pattern: pat }),
+      ),
+    );
+    assert.equal(badPat.ok, false);
+    assert.ok(badPat.errors.length >= 1);
+  }
+
+  // Unsatisfiable integer bounds
+  const badBounds = JSON.parse(
+    bridge.compile_schema_playground(
+      JSON.stringify({ type: "integer", minimum: 10, maximum: 5 }),
+    ),
+  );
+  assert.equal(badBounds.ok, false);
+  assert.ok(badBounds.errors.length >= 1);
+
+  // Invalid JSON
+  const badJson = JSON.parse(bridge.compile_schema_playground("{not-json"));
+  assert.equal(badJson.ok, false);
+  assert.equal(badJson.errors[0].code, "InvalidJson");
+
+  // A2: GBNF compilation, static diagnostics, and parse errors
+  const okGbnf = JSON.parse(
+    bridge.compile_gbnf_playground('root ::= "ok" [0-9]+'),
+  );
+  assert.equal(okGbnf.ok, true);
+  assert.equal(
+    okGbnf.errors.filter((e) => e.severity === "error").length,
+    0,
+  );
+  assert.ok(okGbnf.formatted.length > 0);
+  assert.deepEqual(okGbnf.rules, ["root"]);
+
+  const leftRec = JSON.parse(
+    bridge.compile_gbnf_playground('root ::= a\na ::= a "x" | "y"'),
+  );
+  assert.equal(leftRec.ok, false);
+  assert.ok(
+    leftRec.errors.some(
+      (e) =>
+        e.code === "LeftRecursion" &&
+        e.rule === "a" &&
+        e.line === 2 &&
+        e.col === 1,
+    ),
+  );
+
+  const undefRule = JSON.parse(
+    bridge.compile_gbnf_playground('root ::= "ok" missing_rule'),
+  );
+  assert.equal(undefRule.ok, false);
+  assert.ok(
+    undefRule.errors.some(
+      (e) =>
+        e.code === "UndefinedRule" &&
+        e.rule === "root" &&
+        e.line === 1 &&
+        e.col === 1,
+    ),
+  );
+
+  const unreach = JSON.parse(
+    bridge.compile_gbnf_playground('root ::= "ok"\ndead ::= "x"'),
+  );
+  assert.equal(unreach.ok, true);
+  assert.ok(
+    unreach.errors.some(
+      (e) =>
+        e.code === "UnreachableRule" &&
+        e.severity === "warning" &&
+        e.rule === "dead" &&
+        e.line === 2,
+    ),
+  );
+
+  const parseErr = JSON.parse(
+    bridge.compile_gbnf_playground('root ::= "unterminated'),
+  );
+  assert.equal(parseErr.ok, false);
+  assert.ok(
+    parseErr.errors.some(
+      (e) => e.code === "ParseError" && e.line >= 1 && e.col >= 1,
+    ),
+  );
+
+  // A3: Incremental char-by-char decoding & vocab masking
+  const gbnf = 'root ::= "{\\"ok\\":" ("true" | "false") "}"';
+  const vocab = JSON.stringify({
+    tokens: ["<eos>", '{"ok":', "true", "false", "null", "}"],
+    eos_token_id: 0,
+  });
+
+  const d0 = JSON.parse(
+    bridge.step_decode_playground(gbnf, "gbnf", "", vocab),
+  );
+  assert.equal(d0.ok, true);
+  assert.equal(d0.accepted, true);
+  assert.equal(d0.valid_prefix_len, 0);
+  assert.equal(d0.is_complete, false);
+  assert.equal(d0.eos_token_id, 0);
+  assert.ok(d0.allowed_ranges.some((r) => r.start <= 123 && 123 <= r.end));
+  assert.deepEqual(d0.allowed_token_ids, [1]);
+
+  const dMid = JSON.parse(
+    bridge.step_decode_playground(gbnf, "gbnf", '{"ok":', vocab),
+  );
+  assert.equal(dMid.accepted, true);
+  assert.equal(dMid.valid_prefix_len, 6);
+  assert.equal(dMid.is_complete, false);
+  assert.ok(dMid.next_chars_preview.includes("f"));
+  assert.ok(dMid.next_chars_preview.includes("t"));
+  assert.deepEqual(dMid.allowed_token_ids, [2, 3]);
+
+  const dDone = JSON.parse(
+    bridge.step_decode_playground(gbnf, "gbnf", '{"ok":true}', vocab),
+  );
+  assert.equal(dDone.accepted, true);
+  assert.equal(dDone.valid_prefix_len, 11);
+  assert.equal(dDone.is_complete, true);
+  assert.deepEqual(dDone.allowed_token_ids, [0]);
+
+  const dReject = JSON.parse(
+    bridge.step_decode_playground(gbnf, "gbnf", '{"ok":nul', vocab),
+  );
+  assert.equal(dReject.ok, true);
+  assert.equal(dReject.accepted, false);
+  assert.equal(dReject.valid_prefix_len, 6);
+  assert.equal(dReject.rejection_index, 6);
+  assert.equal(dReject.is_complete, false);
+  assert.ok(typeof dReject.error === "string" && dReject.error.length > 0);
+
+  // Schema mode incremental decoding & bare array <eos> detection
+  const schemaOk = JSON.parse(
+    bridge.step_decode_playground(
+      validSchema,
+      "schema",
+      '{"code":"AB-123","port":8080}',
+      '["<eos>","{"]',
+    ),
+  );
+  assert.equal(schemaOk.ok, true);
+  assert.equal(schemaOk.accepted, true);
+  assert.equal(schemaOk.is_complete, true);
+  assert.equal(schemaOk.eos_token_id, 0);
+  assert.ok(schemaOk.allowed_token_ids.includes(0));
+
+  const schemaIncomplete = JSON.parse(
+    bridge.step_decode_playground(
+      validSchema,
+      "schema",
+      "",
+      '["<eos>","{"]',
+    ),
+  );
+  assert.equal(schemaIncomplete.ok, true);
+  assert.equal(schemaIncomplete.accepted, true);
+  assert.equal(schemaIncomplete.is_complete, false);
+  assert.equal(schemaIncomplete.eos_token_id, 0);
+  assert.ok(!schemaIncomplete.allowed_token_ids.includes(0));
+  assert.deepEqual(schemaIncomplete.allowed_token_ids, [1]);
+
+  const schemaNoEos = JSON.parse(
+    bridge.step_decode_playground(
+      validSchema,
+      "schema",
+      "",
+      '["{","}"]',
+    ),
+  );
+  assert.equal(schemaNoEos.ok, true);
+  assert.equal(schemaNoEos.eos_token_id, -1);
+
+  const schemaOmittedEos = JSON.parse(
+    bridge.step_decode_playground(
+      validSchema,
+      "schema",
+      '{"code":"AB-123","port":8080}',
+      JSON.stringify({ tokens: ["{", "<eos>"] }),
+    ),
+  );
+  assert.equal(schemaOmittedEos.ok, true);
+  assert.equal(schemaOmittedEos.eos_token_id, 1);
+  assert.deepEqual(schemaOmittedEos.allowed_token_ids, [1]);
+
+  const schemaNullEos = JSON.parse(
+    bridge.step_decode_playground(
+      validSchema,
+      "schema",
+      '{"code":"AB-123","port":8080}',
+      JSON.stringify({ tokens: ["<eos>", "{"], eos_token_id: null }),
+    ),
+  );
+  assert.equal(schemaNullEos.ok, true);
+  assert.equal(schemaNullEos.eos_token_id, -1);
+  assert.deepEqual(schemaNullEos.allowed_token_ids, []);
+
+  const schemaOverflowEos = JSON.parse(
+    bridge.step_decode_playground(
+      validSchema,
+      "schema",
+      "",
+      JSON.stringify({ tokens: ["{"], eos_token_id: 2147483648 }),
+    ),
+  );
+  assert.equal(schemaOverflowEos.ok, false);
+
+  const schemaBad = JSON.parse(
+    bridge.step_decode_playground(
+      validSchema,
+      "schema",
+      '{"code":"ab-123"',
+      "",
+    ),
+  );
+  assert.equal(schemaBad.ok, true);
+  assert.equal(schemaBad.accepted, false);
+  assert.equal(schemaBad.valid_prefix_len, 9);
+
+  console.log("[Suite A] PASS");
+}
+
+function runSuiteB1() {
+  console.log("[Suite B1] Auditing static web/ files for zero-CDN & relative URLs...");
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(__dirname, "style.css"), "utf8");
+  const js = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+
+  // Forbidden runtime CDN URLs in tags, @import, or JS import()
+  assert.ok(!/<script[^>]+src\s*=\s*["']https?:\/\//i.test(html));
+  assert.ok(!/<link[^>]+href\s*=\s*["']https?:\/\//i.test(html));
+  assert.ok(!/@import\s+[^;]*https?:\/\//i.test(css));
+  assert.ok(!/\bimport\s*\(?\s*["']https?:\/\//i.test(js));
+
+  // Must use relative paths (no root-absolute paths like /style.css or /moon-gbnf/)
+  assert.ok(html.includes('href="./style.css"'));
+  assert.ok(html.includes('src="./app.js"'));
+  assert.ok(!/<script[^>]+src\s*=\s*["']\//i.test(html));
+  assert.ok(!/<link[^>]+href\s*=\s*["']\//i.test(html));
+  assert.ok(js.includes("./vendor/playground_bridge.js"));
+  assert.ok(!/["']\/moon-gbnf\//.test(html + css + js));
+
+  console.log("[Suite B1] PASS");
+}
+
+function startStaticServer(stageDir) {
+  const mimeTypes = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+  };
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url || "/", "http://127.0.0.1");
+    let pathname = decodeURIComponent(reqUrl.pathname);
+    // Support both root `/` and GitHub Pages subpath `/moon-gbnf/`
+    if (pathname === "/moon-gbnf" || pathname === "/moon-gbnf/") {
+      pathname = "/index.html";
+    } else if (pathname.startsWith("/moon-gbnf/")) {
+      pathname = pathname.slice("/moon-gbnf".length);
+    } else if (pathname === "/") {
+      pathname = "/index.html";
+    }
+    const safePath = path.normalize(pathname).replace(/^(\.\.[/\\])+/, "");
+    const filePath = path.join(stageDir, safePath);
+    if (!filePath.startsWith(stageDir) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("Not found");
+      return;
+    }
+    const ext = path.extname(filePath);
+    const contentType = mimeTypes[ext] || "application/octet-stream";
+    res.writeHead(200, { "Content-Type": contentType });
+    fs.createReadStream(filePath).pipe(res);
+  });
+
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port });
+    });
+  });
+}
+
+async function runSuiteB2(stageDir) {
+  console.log("[Suite B2] Verifying staged _build/pages over HTTP...");
+  assert.ok(fs.existsSync(path.join(stageDir, ".nojekyll")));
+  const { server, port } = await startStaticServer(stageDir);
+  try {
+    const checks = [
+      ["/", "text/html"],
+      ["/moon-gbnf/", "text/html"],
+      ["/moon-gbnf/index.html", "text/html"],
+      ["/moon-gbnf/style.css", "text/css"],
+      ["/moon-gbnf/app.js", "text/javascript"],
+      ["/moon-gbnf/vendor/playground_bridge.js", "text/javascript"],
+    ];
+    for (const [reqPath, expectedMime] of checks) {
+      const resp = await fetch(`http://127.0.0.1:${port}${reqPath}`);
+      assert.equal(resp.status, 200, `Expected 200 for ${reqPath}`);
+      const ctype = resp.headers.get("content-type") || "";
+      assert.ok(
+        ctype.includes(expectedMime),
+        `Expected ${expectedMime} for ${reqPath}, got ${ctype}`,
+      );
+      const body = await resp.text();
+      assert.ok(body.length > 0, `Empty response for ${reqPath}`);
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+  console.log("[Suite B2] PASS");
+}
+
+function createMockDom(ids) {
+  class MockClassList {
+    constructor() {
+      this._set = new Set();
+    }
+    add(...tokens) {
+      for (const t of tokens) this._set.add(t);
+    }
+    remove(...tokens) {
+      for (const t of tokens) this._set.delete(t);
+    }
+    toggle(token, force) {
+      if (force === undefined) {
+        if (this._set.has(token)) {
+          this._set.delete(token);
+          return false;
+        }
+        this._set.add(token);
+        return true;
+      }
+      if (force) {
+        this._set.add(token);
+        return true;
+      }
+      this._set.delete(token);
+      return false;
+    }
+    contains(token) {
+      return this._set.has(token);
+    }
+  }
+
+  class MockElement {
+    constructor(tagName, id = "") {
+      this.tagName = tagName.toUpperCase();
+      this.id = id;
+      this.value = "";
+      this.textContent = "";
+      this.className = "";
+      this.type = "";
+      this.scrollTop = 0;
+      this.selectionStart = 0;
+      this.selectionEnd = 0;
+      this.focused = false;
+      this.attrs = new Map();
+      this.children = [];
+      this.listeners = new Map();
+      this.classList = new MockClassList();
+    }
+    get firstChild() {
+      return this.children[0] || null;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      return child;
+    }
+    replaceChildren(...nodes) {
+      this.children = [...nodes];
+    }
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    }
+    setAttribute(k, v) {
+      this.attrs.set(k, String(v));
+    }
+    getAttribute(k) {
+      return this.attrs.has(k) ? this.attrs.get(k) : null;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatch(type) {
+      for (const fn of this.listeners.get(type) || []) {
+        fn({ type, target: this });
+      }
+    }
+    focus() {
+      this.focused = true;
+    }
+    setSelectionRange(start, end) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+    }
+  }
+
+  const byId = new Map();
+  for (const id of ids) {
+    byId.set(id, new MockElement("div", id));
+  }
+  return {
+    byId,
+    document: {
+      readyState: "complete",
+      getElementById(id) {
+        return byId.get(id) || null;
+      },
+      createElement(tag) {
+        return new MockElement(tag);
+      },
+      addEventListener() {},
+    },
+  };
+}
+
+async function runSuiteB3(bridge) {
+  console.log("[Suite B3] Running deterministic Node DOM controller verification...");
+  globalThis.__MOON_GBNF_MANUAL_INIT__ = true;
+  const appMod = await import(pathToFileURL(path.join(__dirname, "app.js")).href);
+  const { byId, document } = createMockDom([
+    "engine-status",
+    "mode-schema",
+    "mode-gbnf",
+    "preset-select",
+    "source-gutter",
+    "source-input",
+    "compile-status",
+    "diagnostics-list",
+    "rules-list",
+    "compiled-gbnf-preview",
+    "decode-status-badge",
+    "active-stacks-count",
+    "btn-step-char",
+    "btn-load-sample",
+    "btn-reset-decode",
+    "decode-step-error",
+    "decode-input",
+    "decode-prefix-view",
+    "next-chars-summary",
+    "next-ranges-chips",
+    "vocab-preset-select",
+    "mask-summary",
+    "vocab-input",
+    "mask-results-list",
+  ]);
+
+  appMod.initPlayground({ document, bridge });
+
+  assert.equal(byId.get("engine-status").getAttribute("data-state"), "ready");
+  assert.equal(byId.get("compile-status").getAttribute("data-ok"), "true");
+  assert.ok(byId.get("compiled-gbnf-preview").textContent.includes("root ::="));
+
+  // Switch to allOf + min/max schema preset
+  byId.get("preset-select").value = "schema-allof-bounds";
+  byId.get("preset-select").dispatch("change");
+  assert.equal(byId.get("compile-status").getAttribute("data-ok"), "true");
+  assert.ok(byId.get("compiled-gbnf-preview").textContent.includes("port"));
+
+  // Switch to GBNF LeftRecursion preset
+  byId.get("preset-select").value = "gbnf-left-recursion";
+  byId.get("preset-select").dispatch("change");
+  assert.equal(byId.get("compile-status").getAttribute("data-ok"), "false");
+  assert.ok(
+    byId
+      .get("diagnostics-list")
+      .children.some((c) => c.getAttribute("data-code") === "LeftRecursion"),
+  );
+  assert.ok(
+    byId
+      .get("source-gutter")
+      .children.find((r) => r.getAttribute("data-line") === "2")
+      .classList.contains("has-error"),
+  );
+
+  // Switch to GBNF UndefinedRule preset
+  byId.get("preset-select").value = "gbnf-undefined-rule";
+  byId.get("preset-select").dispatch("change");
+  assert.equal(byId.get("compile-status").getAttribute("data-ok"), "false");
+  assert.ok(
+    byId
+      .get("diagnostics-list")
+      .children.some((c) => c.getAttribute("data-code") === "UndefinedRule"),
+  );
+
+  // Switch to GBNF arithmetic and step character by character
+  byId.get("preset-select").value = "gbnf-arithmetic";
+  byId.get("preset-select").dispatch("change");
+  assert.equal(byId.get("compile-status").getAttribute("data-ok"), "true");
+
+  byId.get("btn-step-char").dispatch("click");
+  assert.equal(byId.get("decode-input").value, "1");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "complete",
+  );
+
+  // Step through full sample "12 + 34 - 5"
+  byId.get("btn-load-sample").dispatch("click");
+  assert.equal(byId.get("decode-input").value, "12 + 34 - 5");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "complete",
+  );
+  assert.ok(byId.get("next-chars-summary").textContent.includes("EOS"));
+
+  // Enter rejected text
+  byId.get("decode-input").value = "12 + x";
+  byId.get("decode-input").dispatch("input");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "rejected",
+  );
+  assert.equal(
+    byId.get("decode-status-badge").textContent,
+    "Rejected at index 5",
+  );
+
+  // Reset and click an allowed token chip
+  byId.get("btn-reset-decode").dispatch("click");
+  const allowedTokenChip = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-allowed") === "true" && c.getAttribute("data-id") !== "0");
+  assert.ok(allowedTokenChip);
+  allowedTokenChip.dispatch("click");
+  assert.ok(byId.get("decode-input").value.length > 0);
+
+  // Regression BUG-1: Editing source after selecting a preset must NOT step stale preset.sample
+  byId.get("preset-select").value = "gbnf-arithmetic";
+  byId.get("preset-select").dispatch("change");
+  byId.get("source-input").value = 'root ::= "hello"';
+  byId.get("source-input").dispatch("input");
+  assert.equal(byId.get("btn-load-sample").disabled, true);
+  byId.get("btn-reset-decode").dispatch("click");
+  byId.get("btn-step-char").dispatch("click");
+  assert.equal(byId.get("decode-input").value, "h");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "valid-prefix",
+  );
+  // Clicking Load Sample while edited must not overwrite with stale preset sample
+  byId.get("btn-load-sample").dispatch("click");
+  assert.equal(byId.get("decode-input").value, "h");
+
+  // Regression BUG-2: Custom EOS token ("</s>" at id 0) chip click must NOT append token text
+  byId.get("vocab-input").value = JSON.stringify({
+    tokens: ["</s>", "hello"],
+    eos_token_id: 0,
+  });
+  byId.get("vocab-input").dispatch("input");
+  byId.get("decode-input").value = "hello";
+  byId.get("decode-input").dispatch("input");
+  const customEosChip = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "0");
+  assert.ok(customEosChip);
+  assert.equal(customEosChip.getAttribute("data-allowed"), "true");
+  assert.equal(customEosChip.getAttribute("data-eos"), "true");
+  customEosChip.dispatch("click");
+  assert.equal(byId.get("decode-input").value, "hello");
+
+  // Regression MINOR-UX (a): Valid grammar + invalid vocab shows Vocab Invalid badge
+  byId.get("vocab-input").value = "[broken json";
+  byId.get("vocab-input").dispatch("input");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "vocab-invalid",
+  );
+  assert.equal(byId.get("decode-status-badge").textContent, "Vocab Invalid");
+
+  // Regression MINOR-UX (b): >256-token vocab prioritizes allowed tokens and shows truncation notice
+  byId.get("decode-input").value = "";
+  byId.get("decode-input").dispatch("input");
+  const bigVocab = Array.from({ length: 300 }, (_, i) =>
+    i === 299 ? "hello" : `tok_${i}`,
+  );
+  byId.get("vocab-input").value = JSON.stringify(bigVocab);
+  byId.get("vocab-input").dispatch("input");
+  assert.equal(byId.get("mask-summary").getAttribute("data-allowed"), "1");
+  assert.equal(byId.get("mask-summary").getAttribute("data-total"), "300");
+  assert.ok(byId.get("mask-summary").textContent.includes("showing 256 of 300"));
+  assert.equal(byId.get("mask-results-list").children.length, 256);
+  const chip299 = byId
+    .get("mask-results-list")
+    .children.find(
+      (c) =>
+        c.getAttribute("data-id") === "299" &&
+        c.getAttribute("data-allowed") === "true",
+    );
+  assert.ok(chip299);
+  chip299.dispatch("click");
+  assert.equal(byId.get("decode-input").value, "hello");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "complete",
+  );
+
+  // Regression R3: Vocab error after truncated vocab resets data-truncated="false",
+  // and string eos_token_id ("0") triggers Vocab Invalid instead of coercing to -1.
+  assert.equal(byId.get("mask-summary").getAttribute("data-truncated"), "true");
+  byId.get("vocab-input").value = JSON.stringify({
+    tokens: ["<eos>", "hello"],
+    eos_token_id: "0",
+  });
+  byId.get("vocab-input").dispatch("input");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "vocab-invalid",
+  );
+  assert.equal(byId.get("mask-summary").getAttribute("data-truncated"), "false");
+
+  // Regression R3: Newline / bare array <eos> vocab ("<eos>\nhello") marks <eos> with data-eos="true",
+  // disallows it before completion, and allows it (non-clickable) once "hello" is complete.
+  byId.get("decode-input").value = "";
+  byId.get("decode-input").dispatch("input");
+  byId.get("vocab-input").value = "<eos>\nhello";
+  byId.get("vocab-input").dispatch("input");
+  const eosBefore = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "0");
+  assert.ok(eosBefore);
+  assert.equal(eosBefore.getAttribute("data-eos"), "true");
+  assert.equal(eosBefore.getAttribute("data-allowed"), "false");
+  const helloChip = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "1");
+  assert.ok(helloChip);
+  assert.equal(helloChip.getAttribute("data-allowed"), "true");
+
+  helloChip.dispatch("click");
+  assert.equal(byId.get("decode-input").value, "hello");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "complete",
+  );
+  const eosComplete = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "0");
+  assert.ok(eosComplete);
+  assert.equal(eosComplete.getAttribute("data-eos"), "true");
+  assert.equal(eosComplete.getAttribute("data-allowed"), "true");
+  eosComplete.dispatch("click");
+  assert.equal(byId.get("decode-input").value, "hello");
+
+  // Object with omitted eos_token_id also auto-detects <eos>
+  byId.get("vocab-input").value = JSON.stringify({ tokens: ["<eos>", "hello"] });
+  byId.get("vocab-input").dispatch("input");
+  const eosOmittedObj = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "0");
+  assert.ok(eosOmittedObj);
+  assert.equal(eosOmittedObj.getAttribute("data-eos"), "true");
+  assert.equal(eosOmittedObj.getAttribute("data-allowed"), "true");
+
+  // Regression R4: Invalid JSON vocab objects/elements/overflow must NOT fall through to token splitting,
+  // while plain newline/comma vocabs starting with '{' or '[' MUST parse as token lists.
+  byId.get("source-input").value = 'root ::= "{" "a" "}"';
+  byId.get("source-input").dispatch("input");
+  byId.get("decode-input").value = "";
+  byId.get("decode-input").dispatch("input");
+
+  const invalidVocabCases = [
+    "{}",
+    '{"eos_token_id": 0}',
+    '{"tokens": "hello"}',
+    '{"tokens": ["a"], "eos_token_id": 1e309}',
+    '["a", 123]',
+    "[broken json",
+    '["a", "b"',
+    '[\n"a",\n"b",\n]',
+    '{"tokens": ["a", }',
+    '[\n"a", "b",\n]',
+    '[\n"a", "b"\n',
+    '[\n"hello\\"world",\n]',
+    '[\n  "\\"",\n]',
+    '[\n"a" "b"\n]',
+    '[\n1,\n2,\n]',
+    '[\n123,\n456',
+    '[\n{"a": 1},\n]',
+    '[\n  true,\n  false,\n]',
+    '[\n  null,\n]',
+    '[\n  1,\n  2\n]\ntrailing',
+  ];
+  for (const badVocab of invalidVocabCases) {
+    byId.get("vocab-input").value = badVocab;
+    byId.get("vocab-input").dispatch("input");
+    assert.equal(
+      byId.get("decode-status-badge").getAttribute("data-status"),
+      "vocab-invalid",
+      `Expected vocab-invalid for ${badVocab}`,
+    );
+    assert.equal(
+      byId.get("decode-status-badge").textContent,
+      "Vocab Invalid",
+      `Expected Vocab Invalid badge for ${badVocab}`,
+    );
+  }
+
+  // Plain newline vocab starting with '{'
+  byId.get("vocab-input").value = "{\n<eos>\na\n}";
+  byId.get("vocab-input").dispatch("input");
+  assert.notEqual(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "vocab-invalid",
+  );
+  assert.equal(byId.get("mask-summary").getAttribute("data-total"), "4");
+  const nlBraceEos = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "1");
+  assert.ok(nlBraceEos);
+  assert.equal(nlBraceEos.getAttribute("data-eos"), "true");
+  assert.equal(nlBraceEos.getAttribute("data-allowed"), "false");
+
+  // Plain newline vocab with standalone quote/colon/comma tokens
+  byId.get("vocab-input").value = '{\n}\n[\n]\n"\n:\n,\n<eos>';
+  byId.get("vocab-input").dispatch("input");
+  assert.notEqual(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "vocab-invalid",
+  );
+  assert.equal(byId.get("mask-summary").getAttribute("data-total"), "8");
+  const nlSpecialEos = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "7");
+  assert.ok(nlSpecialEos);
+  assert.equal(nlSpecialEos.getAttribute("data-eos"), "true");
+
+  // Plain comma vocab starting with '{'
+  byId.get("vocab-input").value = "{, }, <eos>";
+  byId.get("vocab-input").dispatch("input");
+  assert.notEqual(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "vocab-invalid",
+  );
+  assert.equal(byId.get("mask-summary").getAttribute("data-total"), "3");
+  const commaBraceEos = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "2");
+  assert.ok(commaBraceEos);
+  assert.equal(commaBraceEos.getAttribute("data-eos"), "true");
+
+  // Plain comma vocab starting with '['
+  byId.get("vocab-input").value = "[, ], <eos>";
+  byId.get("vocab-input").dispatch("input");
+  assert.notEqual(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "vocab-invalid",
+  );
+  assert.equal(byId.get("mask-summary").getAttribute("data-total"), "3");
+  const commaBracketEos = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "2");
+  assert.ok(commaBracketEos);
+  assert.equal(commaBracketEos.getAttribute("data-eos"), "true");
+
+  // Plain newline vocab starting with '['
+  byId.get("vocab-input").value = "[\n<eos>\n]\n";
+  byId.get("vocab-input").dispatch("input");
+  assert.notEqual(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "vocab-invalid",
+  );
+  assert.equal(byId.get("mask-summary").getAttribute("data-total"), "3");
+  const nlBracketEos = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "1");
+  assert.ok(nlBracketEos);
+  assert.equal(nlBracketEos.getAttribute("data-eos"), "true");
+
+  // Plain newline vocab with '{' and numeric lines
+  byId.get("vocab-input").value = "{\n1\n2";
+  byId.get("vocab-input").dispatch("input");
+  assert.notEqual(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "vocab-invalid",
+  );
+  assert.equal(byId.get("mask-summary").getAttribute("data-total"), "3");
+
+  console.log("[Suite B3] PASS");
+}
+
+function findChromeBinary() {
+  const candidates = [];
+  if (process.env.CHROME_BIN) {
+    candidates.push(process.env.CHROME_BIN);
+  }
+  const msPlaywrightDir = path.join(os.homedir(), "Library", "Caches", "ms-playwright");
+  if (fs.existsSync(msPlaywrightDir)) {
+    const entries = fs
+      .readdirSync(msPlaywrightDir)
+      .filter((e) => e.startsWith("chromium-"))
+      .sort()
+      .reverse();
+    for (const entry of entries) {
+      candidates.push(
+        path.join(
+          msPlaywrightDir,
+          entry,
+          "chrome-mac-arm64",
+          "Google Chrome for Testing.app",
+          "Contents",
+          "MacOS",
+          "Google Chrome for Testing",
+        ),
+        path.join(
+          msPlaywrightDir,
+          entry,
+          "chrome-mac-x64",
+          "Google Chrome for Testing.app",
+          "Contents",
+          "MacOS",
+          "Google Chrome for Testing",
+        ),
+        path.join(msPlaywrightDir, entry, "chrome-linux", "chrome"),
+      );
+    }
+  }
+  candidates.push(
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  );
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      return p;
+    }
+  }
+  return null;
+}
+
+class CdpClient {
+  constructor(wsUrl) {
+    this.ws = new WebSocket(wsUrl);
+    this.nextId = 1;
+    this.pending = new Map();
+    this.listeners = new Map();
+  }
+  async connect() {
+    await new Promise((resolve, reject) => {
+      this.ws.addEventListener("open", resolve, { once: true });
+      this.ws.addEventListener("error", reject, { once: true });
+    });
+    this.ws.addEventListener("message", (evt) => {
+      const msg = JSON.parse(String(evt.data));
+      if (msg.id !== undefined) {
+        const entry = this.pending.get(msg.id);
+        if (entry) {
+          this.pending.delete(msg.id);
+          if (msg.error) {
+            entry.reject(new Error(`${entry.method}: ${msg.error.message}`));
+          } else {
+            entry.resolve(msg.result);
+          }
+        }
+      } else if (msg.method) {
+        for (const fn of this.listeners.get(msg.method) || []) {
+          fn(msg.params || {});
+        }
+      }
+    });
+  }
+  on(method, fn) {
+    if (!this.listeners.has(method)) this.listeners.set(method, []);
+    this.listeners.get(method).push(fn);
+  }
+  send(method, params = {}) {
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject, method });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async evalExpr(expression) {
+    const res = await this.send("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(
+        `Browser JS exception: ${res.exceptionDetails.text || JSON.stringify(res.exceptionDetails)}`,
+      );
+    }
+    return res.result ? res.result.value : undefined;
+  }
+  close() {
+    this.ws.close();
+  }
+}
+
+async function waitFor(fn, timeoutMs = 10000, label = "condition") {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const val = await fn();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+async function runSuiteB4(stageDir) {
+  const chromeBin = findChromeBinary();
+  if (!chromeBin || typeof WebSocket !== "function") {
+    const reason = !chromeBin
+      ? "Headless Chrome/Chromium binary not found"
+      : "Node global WebSocket unavailable";
+    if (REQUIRE_BROWSER) {
+      throw new Error(`[Suite B4] Required browser check failed: ${reason}`);
+    }
+    console.log(`[Suite B4] [SKIP] ${reason}`);
+    return;
+  }
+
+  console.log(`[Suite B4] Launching headless Chromium CDP verification (${chromeBin})...`);
+  const { server, port } = await startStaticServer(stageDir);
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "moon-gbnf-cdp-"));
+  const proc = spawn(
+    chromeBin,
+    [
+      "--headless=new",
+      "--no-sandbox",
+      "--disable-gpu",
+      "--remote-debugging-port=0",
+      `--user-data-dir=${userDataDir}`,
+      "about:blank",
+    ],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+
+  let stderrBuf = "";
+  let cdp = null;
+  const exitPromise = new Promise((resolve) => {
+    proc.once("exit", resolve);
+  });
+
+  try {
+    const wsBaseUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for DevTools URL. stderr:\n${stderrBuf}`));
+      }, 10000);
+      proc.stderr.on("data", (chunk) => {
+        stderrBuf += chunk.toString("utf8");
+        const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+      proc.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Chrome exited prematurely (${code}). stderr:\n${stderrBuf}`));
+      });
+    });
+
+    const parsedWs = new URL(wsBaseUrl);
+    const pageTarget = await waitFor(async () => {
+      const listResp = await fetch(`http://127.0.0.1:${parsedWs.port}/json/list`);
+      const targets = await listResp.json();
+      const found = targets.find((t) => t.type === "page") || targets[0];
+      if (found && found.webSocketDebuggerUrl) {
+        return found;
+      }
+      const newResp = await fetch(
+        `http://127.0.0.1:${parsedWs.port}/json/new?about:blank`,
+        { method: "PUT" },
+      );
+      if (newResp.ok) {
+        const created = await newResp.json();
+        if (created && created.webSocketDebuggerUrl) {
+          return created;
+        }
+      }
+      return null;
+    }, 5000, "CDP page target");
+
+    cdp = new CdpClient(pageTarget.webSocketDebuggerUrl);
+    await cdp.connect();
+
+    const browserErrors = [];
+    cdp.on("Runtime.exceptionThrown", (params) => {
+      browserErrors.push(`Runtime.exceptionThrown: ${JSON.stringify(params.exceptionDetails)}`);
+    });
+    cdp.on("Runtime.consoleAPICalled", (params) => {
+      if (params.type === "error") {
+        browserErrors.push(`console.error: ${JSON.stringify(params.args)}`);
+      }
+    });
+    cdp.on("Network.responseReceived", (params) => {
+      if (params.response && params.response.status >= 400) {
+        browserErrors.push(`HTTP ${params.response.status} for ${params.response.url}`);
+      }
+    });
+
+    await cdp.send("Page.enable");
+    await cdp.send("Runtime.enable");
+    await cdp.send("Network.enable");
+
+    // Navigate to GitHub Pages subpath URL to verify relative ./vendor/playground_bridge.js
+    await cdp.send("Page.navigate", { url: `http://127.0.0.1:${port}/moon-gbnf/` });
+
+    await waitFor(async () => {
+      const state = await cdp.evalExpr(
+        'document.getElementById("engine-status")?.getAttribute("data-state")',
+      );
+      return state === "ready";
+    }, 15000, "ESM bridge ready");
+
+    // 1. Verify schema-regex-pattern initial compile & allOf schema edit
+    const initOk = await cdp.evalExpr(
+      'document.getElementById("compile-status").getAttribute("data-ok")',
+    );
+    assert.equal(initOk, "true");
+
+    await cdp.evalExpr(`(() => {
+      const src = document.getElementById("source-input");
+      src.value = JSON.stringify({
+        allOf: [
+          { type: "object", properties: { tag: { type: "string", pattern: "^[A-Z]{2}$" } }, required: ["tag"] },
+          { type: "object", properties: { count: { type: "integer", minimum: 1, maximum: 9 } }, required: ["count"] }
+        ],
+        additionalProperties: false
+      }, null, 2);
+      src.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    const schemaGbnf = await cdp.evalExpr(
+      'document.getElementById("compiled-gbnf-preview").textContent',
+    );
+    assert.ok(schemaGbnf.includes("root ::="));
+
+    // 2. Switch to GBNF mode & verify LeftRecursion + UndefinedRule diagnostics
+    await cdp.evalExpr(`(() => {
+      document.getElementById("mode-gbnf").click();
+      const src = document.getElementById("source-input");
+      src.value = 'root ::= expr " " missing_rule\\nexpr ::= expr "+" term | term\\nterm ::= [0-9]+';
+      src.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    const diagCodes = await cdp.evalExpr(
+      'Array.from(document.querySelectorAll(".diagnostic-card")).map(el => el.getAttribute("data-code"))',
+    );
+    assert.ok(diagCodes.includes("LeftRecursion"));
+    assert.ok(diagCodes.includes("UndefinedRule"));
+    const gutterHasErr = await cdp.evalExpr(
+      'document.querySelector(\'.gutter-line[data-line="2"]\').classList.contains("has-error")',
+    );
+    assert.equal(gutterHasErr, true);
+
+    // 3. Switch to valid GBNF and test char-by-char incremental decoding + token mask
+    await cdp.evalExpr(`(() => {
+      const sel = document.getElementById("preset-select");
+      sel.value = "gbnf-arithmetic";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+
+    // Partial prefix "12 +" -> valid-prefix
+    await cdp.evalExpr(`(() => {
+      const inp = document.getElementById("decode-input");
+      inp.value = "12 +";
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "valid-prefix",
+    );
+    const nextSummary = await cdp.evalExpr(
+      'document.getElementById("next-chars-summary").textContent',
+    );
+    assert.ok(nextSummary.includes("0-9"));
+
+    // Complete input "12 + 34" -> complete + EOS allowed
+    await cdp.evalExpr(`(() => {
+      const inp = document.getElementById("decode-input");
+      inp.value = "12 + 34";
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "complete",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="0"]\').getAttribute("data-allowed")',
+      ),
+      "true",
+    );
+
+    // Rejected input "12 + x" -> rejected at index 5
+    await cdp.evalExpr(`(() => {
+      const inp = document.getElementById("decode-input");
+      inp.value = "12 + x";
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "rejected",
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("decode-status-badge").textContent'),
+      "Rejected at index 5",
+    );
+
+    // 4. Regression BUG-1: Edit #source-input away from preset, reset, Step +1 char -> "h" (valid-prefix)
+    await cdp.evalExpr(`(() => {
+      const sel = document.getElementById("preset-select");
+      sel.value = "gbnf-arithmetic";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      const src = document.getElementById("source-input");
+      src.value = 'root ::= "hello"';
+      src.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("btn-reset-decode").click();
+      document.getElementById("btn-step-char").click();
+    })()`);
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("btn-load-sample").disabled'),
+      true,
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("decode-input").value'),
+      "h",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "valid-prefix",
+    );
+
+    // 5. Regression BUG-2: Custom EOS token "</s>" at id 0 click does not append text
+    await cdp.evalExpr(`(() => {
+      const vocab = document.getElementById("vocab-input");
+      vocab.value = '{"tokens":["</s>","hello"],"eos_token_id":0}';
+      vocab.dispatchEvent(new Event("input", { bubbles: true }));
+      const inp = document.getElementById("decode-input");
+      inp.value = "hello";
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="0"]\').getAttribute("data-allowed")',
+      ),
+      "true",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="0"]\').getAttribute("data-eos")',
+      ),
+      "true",
+    );
+    await cdp.evalExpr('document.querySelector(\'.token-chip[data-id="0"]\').click()');
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("decode-input").value'),
+      "hello",
+    );
+
+    // 6. Regression MINOR-UX (a): Valid grammar + invalid vocab -> data-status="vocab-invalid"
+    await cdp.evalExpr(`(() => {
+      const vocab = document.getElementById("vocab-input");
+      vocab.value = "[broken json";
+      vocab.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "vocab-invalid",
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("decode-status-badge").textContent'),
+      "Vocab Invalid",
+    );
+
+    // 7. Regression MINOR-UX (b): 300-token vocab where only #299 is allowed renders #299 and lets user click it
+    await cdp.evalExpr(`(() => {
+      document.getElementById("btn-reset-decode").click();
+      const bigVocab = Array.from({ length: 300 }, (_, i) => (i === 299 ? "hello" : "tok_" + i));
+      const vocab = document.getElementById("vocab-input");
+      vocab.value = JSON.stringify(bigVocab);
+      vocab.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.ok(
+      (
+        await cdp.evalExpr('document.getElementById("mask-summary").textContent')
+      ).includes("showing 256 of 300"),
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'Boolean(document.querySelector(\'.token-chip[data-id="299"][data-allowed="true"]\'))',
+      ),
+      true,
+    );
+    await cdp.evalExpr(
+      'document.querySelector(\'.token-chip[data-id="299"][data-allowed="true"]\').click()',
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("decode-input").value'),
+      "hello",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "complete",
+    );
+
+    // 8. Regression R3: Error after >256-token vocab resets data-truncated="false",
+    // string eos_token_id triggers vocab-invalid, and newline/bare array "<eos>\nhello"
+    // marks <eos> with data-eos="true", disallows before completion, and allows (non-clickable) on completion.
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("mask-summary").getAttribute("data-truncated")'),
+      "true",
+    );
+    await cdp.evalExpr(`(() => {
+      const vocab = document.getElementById("vocab-input");
+      vocab.value = JSON.stringify({ tokens: ["<eos>", "hello"], eos_token_id: "0" });
+      vocab.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "vocab-invalid",
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("mask-summary").getAttribute("data-truncated")'),
+      "false",
+    );
+
+    await cdp.evalExpr(`(() => {
+      document.getElementById("btn-reset-decode").click();
+      const vocab = document.getElementById("vocab-input");
+      vocab.value = "<eos>\\nhello";
+      vocab.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="0"]\').getAttribute("data-eos")',
+      ),
+      "true",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="0"]\').getAttribute("data-allowed")',
+      ),
+      "false",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="1"]\').getAttribute("data-allowed")',
+      ),
+      "true",
+    );
+    await cdp.evalExpr('document.querySelector(\'.token-chip[data-id="1"]\').click()');
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "complete",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="0"]\').getAttribute("data-eos")',
+      ),
+      "true",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="0"]\').getAttribute("data-allowed")',
+      ),
+      "true",
+    );
+    await cdp.evalExpr('document.querySelector(\'.token-chip[data-id="0"]\').click()');
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("decode-input").value'),
+      "hello",
+    );
+
+    // 9. Regression R4 (Chromium CDP): Invalid JSON vocab objects/elements/overflow must yield
+    // "Vocab Invalid", while plain newline/comma vocabs starting with '{' or '[' parse as token lists.
+    await cdp.evalExpr(`(() => {
+      const src = document.getElementById("source-input");
+      src.value = 'root ::= "{" "a" "}"';
+      src.dispatchEvent(new Event("input", { bubbles: true }));
+      document.getElementById("btn-reset-decode").click();
+    })()`);
+    const browserInvalidVocabs = [
+      "{}",
+      '{"eos_token_id": 0}',
+      '{"tokens": "hello"}',
+      '{"tokens": ["a"], "eos_token_id": 1e309}',
+      '["a", 123]',
+      "[broken json",
+      '["a", "b"',
+      '[\n"a",\n"b",\n]',
+      '{"tokens": ["a", }',
+      '[\n"a", "b",\n]',
+      '[\n"a", "b"\n',
+      '[\n"hello\\"world",\n]',
+      '[\n  "\\"",\n]',
+      '[\n"a" "b"\n]',
+      '[\n1,\n2,\n]',
+      '[\n123,\n456',
+      '[\n{"a": 1},\n]',
+      '[\n  true,\n  false,\n]',
+      '[\n  null,\n]',
+      '[\n  1,\n  2\n]\ntrailing',
+    ];
+    for (const badVocab of browserInvalidVocabs) {
+      await cdp.evalExpr(`(() => {
+        const vocab = document.getElementById("vocab-input");
+        vocab.value = ${JSON.stringify(badVocab)};
+        vocab.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      assert.equal(
+        await cdp.evalExpr(
+          'document.getElementById("decode-status-badge").getAttribute("data-status")',
+        ),
+        "vocab-invalid",
+        `Browser expected vocab-invalid for ${badVocab}`,
+      );
+      assert.equal(
+        await cdp.evalExpr('document.getElementById("decode-status-badge").textContent'),
+        "Vocab Invalid",
+        `Browser expected Vocab Invalid text for ${badVocab}`,
+      );
+    }
+
+    await cdp.evalExpr(`(() => {
+      const vocab = document.getElementById("vocab-input");
+      vocab.value = ${JSON.stringify("{\n<eos>\na\n}")};
+      vocab.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.notEqual(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "vocab-invalid",
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("mask-summary").getAttribute("data-total")'),
+      "4",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="1"]\').getAttribute("data-eos")',
+      ),
+      "true",
+    );
+
+    await cdp.evalExpr(`(() => {
+      const vocab = document.getElementById("vocab-input");
+      vocab.value = ${JSON.stringify("{, }, <eos>")};
+      vocab.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.notEqual(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "vocab-invalid",
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("mask-summary").getAttribute("data-total")'),
+      "3",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="2"]\').getAttribute("data-eos")',
+      ),
+      "true",
+    );
+
+    await cdp.evalExpr(`(() => {
+      const vocab = document.getElementById("vocab-input");
+      vocab.value = ${JSON.stringify('{\n}\n[\n]\n"\n:\n,\n<eos>')};
+      vocab.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.notEqual(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "vocab-invalid",
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("mask-summary").getAttribute("data-total")'),
+      "8",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="7"]\').getAttribute("data-eos")',
+      ),
+      "true",
+    );
+
+    await cdp.evalExpr(`(() => {
+      const vocab = document.getElementById("vocab-input");
+      vocab.value = ${JSON.stringify("[, ], <eos>")};
+      vocab.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.notEqual(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "vocab-invalid",
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("mask-summary").getAttribute("data-total")'),
+      "3",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="2"]\').getAttribute("data-eos")',
+      ),
+      "true",
+    );
+
+    await cdp.evalExpr(`(() => {
+      const vocab = document.getElementById("vocab-input");
+      vocab.value = ${JSON.stringify("[\n<eos>\n]\n")};
+      vocab.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.notEqual(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "vocab-invalid",
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("mask-summary").getAttribute("data-total")'),
+      "3",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="1"]\').getAttribute("data-eos")',
+      ),
+      "true",
+    );
+
+    await cdp.evalExpr(`(() => {
+      const vocab = document.getElementById("vocab-input");
+      vocab.value = ${JSON.stringify("{\n1\n2")};
+      vocab.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.notEqual(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "vocab-invalid",
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("mask-summary").getAttribute("data-total")'),
+      "3",
+    );
+
+    assert.deepEqual(browserErrors, []);
+    console.log("[Suite B4] PASS");
+  } finally {
+    if (cdp) {
+      try {
+        await cdp.send("Browser.close");
+      } catch {
+        // Ignore close error if already closing
+      }
+      cdp.close();
+    }
+    const killTimer = setTimeout(() => {
+      if (!proc.killed) proc.kill("SIGKILL");
+    }, 2000);
+    await exitPromise;
+    clearTimeout(killTimer);
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+async function main() {
+  const bridgePath = resolveBridgePath();
+  const stageDir = resolveStageDir();
+  const bridge = await import(pathToFileURL(bridgePath).href);
+
+  await runSuiteA(bridge);
+  runSuiteB1();
+  await runSuiteB2(stageDir);
+  await runSuiteB3(bridge);
+  await runSuiteB4(stageDir);
+  console.log("ALL PLAYGROUND VERIFICATION SUITES PASSED.");
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
