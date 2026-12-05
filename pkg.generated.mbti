@@ -46,6 +46,7 @@ pub(all) struct CompiledGrammar {
   rules : Array[IrRule]
   rule_index : Map[String, Int32]
 }
+pub fn CompiledGrammar::matches(Self, String) -> Bool
 
 #derive(Eq, @debug.Debug)
 pub(all) enum Expr {
@@ -71,6 +72,17 @@ pub fn Grammar::nullable_rules(Self) -> Map[String, Bool]
 pub fn Grammar::rule_dependencies(Self) -> Map[String, Array[String]]
 pub fn Grammar::to_gbnf(Self) -> String
 pub fn Grammar::validate(Self) -> ValidationReport
+
+pub struct GrammarState {
+  grammar : CompiledGrammar
+  // private fields
+}
+pub fn GrammarState::accept_char(Self, Char) -> Bool
+pub fn GrammarState::accept_codepoint(Self, Int32) -> Bool
+pub fn GrammarState::accept_str(Self, String) -> Bool
+pub fn GrammarState::active_stack_count(Self) -> Int32
+pub fn GrammarState::is_complete(Self) -> Bool
+pub fn GrammarState::new(CompiledGrammar) -> Self
 
 #derive(Eq, @debug.Debug)
 pub(all) enum IrElement {
