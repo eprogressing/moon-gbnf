@@ -1,0 +1,60 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "eprogressing/moon-gbnf"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn parse(String) -> Result[Grammar, ParseError]
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct CharRange {
+  start : Int32
+  end : Int32
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Expr {
+  Literal(Array[Int32])
+  CharClass(Array[CharRange], Bool)
+  RuleRef(String)
+  AnyChar
+  Seq(Array[Expr])
+  Alt(Array[Expr])
+  Repeat(Expr, Int32, Int32?)
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Grammar {
+  rules : Array[Rule]
+}
+pub fn Grammar::get_rule(Self, String) -> Rule?
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ParseError {
+  message : String
+  span : Span
+}
+pub impl Show for ParseError
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Rule {
+  name : String
+  expr : Expr
+  span : Span
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Span {
+  line : Int32
+  col : Int32
+  offset : Int32
+}
+
+// Type aliases
+
+// Traits
