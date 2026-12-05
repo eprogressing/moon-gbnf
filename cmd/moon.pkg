@@ -1,0 +1,5 @@
+import {
+  "eprogressing/moon-gbnf" @gbnf,
+}
+
+pkgtype(kind: "executable")

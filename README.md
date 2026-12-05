@@ -11,7 +11,7 @@
 
 在本地大模型推理与 AI Agent 开发中，**结构化输出（Structured Outputs）** 是让 LLM 稳定输出合法 JSON、SQL、函数调用参数或自定义 DSL 的关键技术。由 `llama.cpp` 提出的 **GBNF（GGML BNF）** 已成为开源大模型生态中事实上的语法约束标准。
 
-`moon-gbnf` 使用纯 MoonBit 编写、**零外部 FFI 依赖**，可同时编译至 **Native / WebAssembly (WASM / WASM-GC) / JavaScript** 后端，为 MoonBit AI 生态补齐语法约束与受限解码基础组件。
+`moon-gbnf` 使用纯 MoonBit 编写、**零外部 FFI 依赖**，可同时编译至 **Native / WebAssembly (WASM / WASM-GC) / JavaScript** 后端，为 MoonBit AI 生态补齐语法约束与受限解码核心组件。
 
 ---
 
@@ -23,34 +23,36 @@
   GBNF Text   ──▶ [Lexer & Parser] ──▶ [AST & Static Validator]
                                            │
                                            ▼
-                                  [Normalized IR / Rules]
+                                  [Normalized Flat IR]
                                            │
                                            ▼
                        [Incremental Constrained Decoding Engine]
-                       ├── accept_char / accept_str (增量校验)
-                       ├── allowed_chars / token_mask (词表掩码)
-                       └── clone / backtrack (快照与 Beam Search)
+                       ├── accept_codepoint / accept_str (事务式增量校验)
+                       ├── allowed_ranges (合法 Unicode 码点区间并集)
+                       ├── mask_vocab / allowed_token_ids (词表级 Token 掩码)
+                       └── clone (O(1) 尾递归优化 + Beam Search 快照回溯)
 ```
 
-### 开发路线图（2026 年 12 月赛程）
+### 已实现模块
 
-- [x] **Milestone 1：GBNF 词法分析器、AST 与递归下降解析器**
-  - 完整支持规则定义 (`::=`)、选择 (`|`)、序列、分组 (`(...)`)、量词 (`*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`)
+- [x] **词法分析器、AST 与递归下降解析器**（`ast.mbt`, `lexer.mbt`, `parser.mbt`）
+  - 支持规则定义 (`::=`)、选择 (`|`)、序列、分组 (`(...)`)、量词 (`*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`)
   - 支持字符串字面量、字符类 `[a-z]`、否定字符类 `[^...]`、Unicode 转义 (`\xHH`, `\uHHHH`, `\UHHHHHHHH`) 与 `#` 注释
   - 精准行列号诊断错误信息
-- [ ] **Milestone 2：静态分析与文法校验器**
-  - 缺失 `root` 规则检测、未定义引用检测、重复规则检测
-  - 直接/间接左递归检测与无限空循环检测
-  - 文法规范化（展开嵌套分组与量词为标准扁平规则 IR）
-- [ ] **Milestone 3：增量受限解码状态机（Constrained Decoding Engine）**
-  - 字符级/UTF-8 增量推进与合法性判定（兼容 `llama.cpp` 栈式状态机语义）
-  - 词表级 Token 掩码生成（可直接接入本地/云端推理采样层）
-  - 状态快照与回溯支持
-- [ ] **Milestone 4：JSON Schema → GBNF 自动编译器**
-  - 支持 `object` / `array` / `string` / `number` / `integer` / `boolean` / `null` / `enum` / `const` / `$ref` / `anyOf` / `oneOf` / `required` / `minLength` / `maxLength` / `minItems` / `maxItems`
-- [ ] **Milestone 5：兼容测试套件、CLI 与性能基准**
-  - 对齐 `llama.cpp` 官方标准 `.gbnf` 文法库（JSON、Arithmetic、C、List 等）
-  - 提供 CLI 校验/模拟工具与性能 Benchmark
+- [x] **GBNF 规范化格式化打印**（`format.mbt`）：支持最小括号优先级打印与往返一致解析
+- [x] **静态语义校验与文法分析**（`validate.mbt`, `analysis.mbt`）
+  - 缺失 `root`、重复定义、未定义引用、不可达规则警告
+  - 不动点 Nullable 分析、直接/间接左递归检测与零消耗空循环检测
+- [x] **Unicode 字符集运算与扁平 IR 编译器**（`charset.mbt`, `ir.mbt`）
+  - 区间排序合并、合法 Unicode 标量值补集运算、二分查找
+  - 线性可选链与右递归展开，避免指数爆炸与左递归
+- [x] **增量受限解码状态机与词表 Token 掩码**（`engine.mbt`, `mask.mbt`）
+  - 栈式自动机 + 尾调用优化（长序列恒定栈深）、事务式回滚、`clone()` 状态快照
+  - `allowed_ranges()`、`mask_vocab()`、`allowed_token_ids()`（含 EOS 门控）
+- [x] **JSON Schema → GBNF 自动编译器**（`json_schema.mbt`）
+  - 支持 `object` / `array` / `string` / `number` / `integer` / `boolean` / `null` / `enum` / `const` / `required` / 全可选属性链
+  - 支持递归 `$ref`（`#/$defs/...`）、`anyOf` / `oneOf`、联合类型 `type: [...]`、`minLength` / `maxLength`、`minItems` / `maxItems` 及内置 `format`（`date`、`date-time`、`uuid`、`email`）
+- [x] **`llama.cpp` 官方标准语法兼容测试与可运行 CLI Demo**（`compat_test.mbt`, `cmd/main.mbt`）
 
 ---
 
@@ -59,29 +61,45 @@
 ### 环境要求
 - [MoonBit 工具链](https://www.moonbitlang.com/download/)
 
-### 运行检查与测试
+### 运行检查、测试与交互 Demo
 
 ```bash
 moon check
 moon test
+moon run cmd
 ```
 
-### 使用示例
+### 核心 API 示例
+
+#### 1. 解析、校验并增量解码 GBNF
 
 ```moonbit
-let src =
-  #|root   ::= object
-  #|object ::= "{" ws pair ("," ws pair)* "}" ws
-  #|pair   ::= string ":" ws value
-  #|string ::= "\"" [^"\\]* "\"" ws
-  #|value  ::= string | number
-  #|number ::= [0-9]+ ws
-  #|ws     ::= [ \t\n]*
+let gbnf =
+  #|root ::= "{\"ok\":" ("true" | "false") "}"
 
-match @moon-gbnf.parse(src) {
-  Ok(grammar) => println("Parsed rules: \{grammar.rules.length()}")
-  Err(err) => println("Syntax error: \{err}")
-}
+let compiled = @moon-gbnf.compile(gbnf).unwrap()
+let state = @moon-gbnf.GrammarState::new(compiled)
+
+let vocab = ["<eos>", "{\"ok\":", "true", "false", "null", "}"]
+let allowed = state.allowed_token_ids(vocab, eos_token_id=0) // [1]
+```
+
+#### 2. 直接从 JSON Schema 编译受限解码器
+
+```moonbit
+let schema =
+  #|{
+  #|  "type": "object",
+  #|  "properties": {
+  #|    "tool": { "enum": ["search", "calc"] },
+  #|    "query": { "type": "string", "minLength": 1 }
+  #|  },
+  #|  "required": ["tool", "query"]
+  #|}
+
+let cg = @moon-gbnf.compile_json_schema(schema).unwrap()
+assert_eq(cg.matches("{\"tool\": \"search\", \"query\": \"moonbit\"}"), true)
+assert_eq(cg.matches("{\"tool\": \"delete\", \"query\": \"x\"}"), false)
 ```
 
 ---
@@ -89,4 +107,4 @@ match @moon-gbnf.parse(src) {
 ## 开源合规与参考来源
 
 - 本项目遵循 [Apache-2.0](LICENSE) 开源协议，全部代码由纯 MoonBit 原创实现。
-- GBNF 语法规范参考开源项目 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 的 `grammars/README.md` 规范说明（MIT License）。
+- GBNF 语法规范与兼容测试样例参考开源项目 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) 的 `grammars/` 规范说明（MIT License）。
