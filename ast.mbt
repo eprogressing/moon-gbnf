@@ -77,3 +77,13 @@ pub fn Grammar::get_rule(self : Grammar, name : String) -> Rule? {
   }
   None
 }
+
+///|
+/// Return the ordered list of rule names defined in this grammar.
+pub fn Grammar::rule_names(self : Grammar) -> Array[String] {
+  let names : Array[String] = Array(capacity=self.rules.length())
+  for rule in self.rules {
+    names.push(rule.name)
+  }
+  names
+}

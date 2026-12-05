@@ -221,3 +221,32 @@ test "engine preserves cache, rollback, allowed_ranges copy, and clone isolation
   assert_eq(st.can_accept_codepoint('b'.to_int()), false)
   assert_eq(st.allowed_ranges(), before_ranges)
 }
+
+///|
+test "grammar rule_names returns ordered rule identifiers" {
+  let src =
+    #|root ::= greeting " " target
+    #|greeting ::= "hi" | "hello"
+    #|target ::= [a-z]+
+  let g = @moon-gbnf.parse(src).unwrap()
+  assert_eq(g.rule_names(), ["root", "greeting", "target"])
+}
+
+///|
+test "grammar state reset restores initial state and invalidates cached masks" {
+  let src =
+    #|root ::= "ok" [0-9]
+  let cg = @moon-gbnf.compile(src).unwrap()
+  let vocab = ["<eos>", "ok", "5", "bad"]
+  let st = @moon-gbnf.GrammarState::new(cg)
+  assert_eq(st.allowed_token_ids(vocab, eos_token_id=0), [1])
+  assert_eq(st.accept_str("ok5"), true)
+  assert_eq(st.is_complete(), true)
+  assert_eq(st.allowed_token_ids(vocab, eos_token_id=0), [0])
+
+  st.reset()
+  assert_eq(st.is_complete(), false)
+  assert_eq(st.allowed_token_ids(vocab, eos_token_id=0), [1])
+  assert_eq(st.accept_str("ok"), true)
+  assert_eq(st.allowed_token_ids(vocab, eos_token_id=0), [2])
+}

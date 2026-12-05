@@ -703,6 +703,20 @@ pub fn GrammarState::accept_str(self : GrammarState, s : String) -> Bool {
 }
 
 ///|
+/// Reset this decoding state back to the initial `root` state, reusing internal scratch buffers.
+pub fn GrammarState::reset(self : GrammarState) -> Unit {
+  self.scratch.work.clear()
+  let root_alts = self.grammar.rules[self.grammar.root_id].alts
+  for alt_i = 0; alt_i < root_alts.length(); alt_i = alt_i + 1 {
+    self.scratch.work.push([
+      { rule_id: self.grammar.root_id, alt_idx: alt_i, elem_idx: 0, },
+    ])
+  }
+  self.stacks = expand_work(self.grammar, self.scratch)
+  self.invalidate_cache()
+}
+
+///|
 /// Return true iff the entire string `s` is a complete valid sentence of this grammar.
 pub fn CompiledGrammar::matches(self : CompiledGrammar, s : String) -> Bool {
   let state = GrammarState::new(self)

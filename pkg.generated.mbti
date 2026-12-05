@@ -79,6 +79,7 @@ pub fn Grammar::get_rule(Self, String) -> Rule?
 pub fn Grammar::issue_span(Self, ValidationIssue) -> Span?
 pub fn Grammar::nullable_rules(Self) -> Map[String, Bool]
 pub fn Grammar::rule_dependencies(Self) -> Map[String, Array[String]]
+pub fn Grammar::rule_names(Self) -> Array[String]
 pub fn Grammar::to_gbnf(Self) -> String
 pub fn Grammar::validate(Self) -> ValidationReport
 
@@ -98,6 +99,7 @@ pub fn GrammarState::clone(Self) -> Self
 pub fn GrammarState::is_complete(Self) -> Bool
 pub fn GrammarState::mask_vocab(Self, Array[String], eos_token_id? : Int32) -> Array[Bool]
 pub fn GrammarState::new(CompiledGrammar) -> Self
+pub fn GrammarState::reset(Self) -> Unit
 
 #derive(Eq, @debug.Debug)
 pub(all) enum IrElement {
