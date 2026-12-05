@@ -1,0 +1,12 @@
+# Derived from ggml-org/llama.cpp (https://github.com/ggml-org/llama.cpp, grammars/english.gbnf)
+# Copyright (c) 2023-2026 The ggml authors
+# Licensed under the MIT License (see ../../licenses/LICENSE-llama.cpp-MIT.txt,
+# ../../THIRD_PARTY_LICENSES.md, and ./LICENSE_ATTRIBUTIONS.md).
+# Verbatim upstream grammar rules follow below.
+
+# note: this might be incomplete, mostly an example
+root        ::= en-char+ ([ \t\n] en-char+)*
+en-char     ::= letter | digit | punctuation
+letter      ::= [a-zA-Z]
+digit       ::= [0-9]
+punctuation ::= [!"#$%&'()*+,-./:;<=>?@[\\\]^_`{|}~]

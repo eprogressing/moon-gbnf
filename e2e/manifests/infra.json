@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "manifest_id": "infra",
+  "milestone": "E1",
+  "order": 10,
+  "description": "Milestone E1 E2E infrastructure, workspace isolation, MIT fixture attribution, vocab parity, and CLI baseline smoke checks",
+  "defaults": {
+    "package": "eprogressing/moon-gbnf-e2e/harness",
+    "targets": ["wasm-gc", "native", "js"],
+    "module": "tests/infra_e2e.mjs",
+    "timeout_ms": 60000
+  },
+  "tests": [
+    {
+      "id": "E1-INFRA-01",
+      "title": "Harness compiles and asserts GBNF and JSON Schema via public API",
+      "tier": 1,
+      "features": ["INFRA"],
+      "kind": "moon_test",
+      "file": "harness_test.mbt",
+      "test_name": "E1-INFRA-01 harness compiles and asserts GBNF and JSON Schema via public API",
+      "tags": ["smoke", "harness"]
+    },
+    {
+      "id": "E1-INFRA-02",
+      "title": "Harness trajectory and masked decoding helpers",
+      "tier": 1,
+      "features": ["INFRA"],
+      "kind": "moon_test",
+      "file": "harness_test.mbt",
+      "test_name": "E1-INFRA-02 harness trajectory and masked decoding helpers",
+      "tags": ["smoke", "harness"]
+    },
+    {
+      "id": "E1-INFRA-03",
+      "title": "Harness build_vocab 32768, 65536, and 128000 invariants",
+      "tier": 1,
+      "features": ["INFRA"],
+      "kind": "moon_test",
+      "file": "harness_test.mbt",
+      "test_name": "E1-INFRA-03 harness build_vocab 32768 65536 128000 invariants",
+      "tags": ["vocab", "harness"]
+    },
+    {
+      "id": "E1-INFRA-04",
+      "title": "Harness compiles and accepts all 8 verbatim llama.cpp fixtures",
+      "tier": 1,
+      "features": ["INFRA"],
+      "kind": "moon_test",
+      "file": "harness_test.mbt",
+      "test_name": "E1-INFRA-04 harness compiles all 8 verbatim llama.cpp fixtures",
+      "tags": ["fixtures", "mit-attribution"]
+    },
+    {
+      "id": "E1-INFRA-05",
+      "title": "Root moon check/test isolation and moon package --list exclude e2e/",
+      "tier": 1,
+      "features": ["INFRA"],
+      "kind": "node_test",
+      "export": "test_root_isolation_and_package_list",
+      "tags": ["isolation", "packaging"]
+    },
+    {
+      "id": "E1-INFRA-06",
+      "title": "buildVocab 32k/64k/128k invariants and 1:1 parity with MoonBit build_vocab",
+      "tier": 1,
+      "features": ["INFRA"],
+      "kind": "node_test",
+      "export": "test_vocab_invariants_and_parity",
+      "tags": ["vocab", "parity"]
+    },
+    {
+      "id": "E1-INFRA-07",
+      "title": "e2e/fixtures/*.gbnf MIT attributions and byte-for-byte parity with fixtures.mbt",
+      "tier": 1,
+      "features": ["INFRA"],
+      "kind": "node_test",
+      "export": "test_fixtures_attributions_and_parity",
+      "tags": ["fixtures", "mit-attribution", "parity"]
+    },
+    {
+      "id": "E1-INFRA-08",
+      "title": "moon run cmd CLI smoke check and e2e/run_e2e.mjs --list --json contract",
+      "tier": 1,
+      "features": ["INFRA"],
+      "kind": "node_test",
+      "export": "test_cli_and_runner_list_contract",
+      "tags": ["cli", "runner"]
+    }
+  ]
+}

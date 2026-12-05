@@ -1,0 +1,10 @@
+# Derived from ggml-org/llama.cpp (https://github.com/ggml-org/llama.cpp, grammars/list.gbnf)
+# Copyright (c) 2023-2026 The ggml authors
+# Licensed under the MIT License (see ../../licenses/LICENSE-llama.cpp-MIT.txt,
+# ../../THIRD_PARTY_LICENSES.md, and ./LICENSE_ATTRIBUTIONS.md).
+# Verbatim upstream grammar rules follow below.
+
+root ::= item+
+
+# Excludes various line break characters
+item ::= "- " [^\r\n\x0b\x0c\x85\u2028\u2029]+ "\n"

@@ -1,0 +1,95 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "eprogressing/moon-gbnf-e2e/harness"
+
+import {
+  "eprogressing/moon-gbnf",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn all_fixture_names() -> Array[String]
+
+#callsite(autofill(loc))
+pub fn assert_gbnf_accepts(String, String, loc~ : SourceLoc) -> Unit raise
+
+#callsite(autofill(loc))
+pub fn assert_gbnf_compile_error(String, loc~ : SourceLoc) -> @moon-gbnf.CompileError raise
+
+#callsite(autofill(loc))
+pub fn assert_gbnf_rejects(String, String, loc~ : SourceLoc) -> Unit raise
+
+#callsite(autofill(loc))
+pub fn assert_schema_accepts(String, String, loc~ : SourceLoc) -> Unit raise
+
+#callsite(autofill(loc))
+pub fn assert_schema_error(String, loc~ : SourceLoc) -> @moon-gbnf.SchemaError raise
+
+#callsite(autofill(loc))
+pub fn assert_schema_rejects(String, String, loc~ : SourceLoc) -> Unit raise
+
+pub fn build_vocab(Int32) -> Array[String]
+
+#callsite(autofill(loc))
+pub fn compile_gbnf_ok(String, loc~ : SourceLoc) -> @moon-gbnf.CompiledGrammar raise
+
+#callsite(autofill(loc))
+pub fn compile_schema_ok(String, loc~ : SourceLoc) -> @moon-gbnf.CompiledGrammar raise
+
+#callsite(autofill(loc))
+pub fn decode_masked_trajectory(String, Array[String], Array[Int32], eos_token_id? : Int32, loc~ : SourceLoc) -> MaskedTrajectoryResult raise
+
+#callsite(autofill(loc))
+pub fn decode_schema_trajectory(String, Array[String], loc~ : SourceLoc) -> TrajectoryResult raise
+
+#callsite(autofill(loc))
+pub fn decode_trajectory(String, Array[String], loc~ : SourceLoc) -> TrajectoryResult raise
+
+pub fn fixture_arithmetic() -> String
+
+pub fn fixture_c() -> String
+
+pub fn fixture_chess() -> String
+
+pub fn fixture_english() -> String
+
+pub fn fixture_japanese() -> String
+
+pub fn fixture_json() -> String
+
+pub fn fixture_json_arr() -> String
+
+pub fn fixture_list() -> String
+
+pub fn get_fixture_gbnf(String) -> String?
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) struct MaskedTrajectoryResult {
+  all_allowed_and_accepted : Bool
+  accepted_count : Int32
+  failed_step : Int32?
+  failed_token_id : Int32?
+  eos_allowed_at_end : Bool
+  is_complete : Bool
+  consumed : String
+  step_allowed_counts : Array[Int32]
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TrajectoryResult {
+  all_accepted : Bool
+  accepted_count : Int32
+  rejected_at : Int32?
+  rejected_token : String?
+  is_complete : Bool
+  consumed : String
+  step_complete : Array[Bool]
+  step_stacks : Array[Int32]
+  final_allowed_ranges : Array[@moon-gbnf.CharRange]
+}
+
+// Type aliases
+
+// Traits

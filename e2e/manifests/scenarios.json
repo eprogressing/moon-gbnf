@@ -1,0 +1,226 @@
+{
+  "schema_version": 1,
+  "manifest_id": "scenarios",
+  "milestone": "E4",
+  "order": 40,
+  "description": "Milestone E4 Tier 3 (pairwise cross-feature) and Tier 4 (real-world application scenarios) E2E tests",
+  "defaults": {
+    "package": "eprogressing/moon-gbnf-e2e/scenarios",
+    "targets": ["wasm-gc", "native", "js"],
+    "module": "tests/scenarios_e2e.mjs",
+    "timeout_ms": 120000
+  },
+  "tests": [
+    {
+      "id": "E4-T3-01",
+      "title": "allOf and pattern merging with $defs/$ref, minLength/maxLength, conflict detection, and negated shorthands",
+      "tier": 3,
+      "features": ["F1", "F2"],
+      "kind": "moon_test",
+      "file": "tier3_pairwise_test.mbt",
+      "test_name": "E4-T3-01 allOf and pattern merging with defs ref minLength maxLength and negated shorthands",
+      "match_mode": "exact",
+      "tags": ["pairwise", "pattern", "allOf"]
+    },
+    {
+      "id": "E4-T3-02",
+      "title": "pattern combined with integer minimum/maximum/exclusive bounds and -0 rejection",
+      "tier": 3,
+      "features": ["F1", "F3"],
+      "kind": "moon_test",
+      "file": "tier3_pairwise_test.mbt",
+      "test_name": "E4-T3-02 pattern combined with integer bounds and exclusive boundaries",
+      "match_mode": "exact",
+      "tags": ["pairwise", "pattern", "integer-bounds"]
+    },
+    {
+      "id": "E4-T3-03",
+      "title": "pattern combined with additionalProperties false, typed extra-key pattern, and declared-key exclusion",
+      "tier": 3,
+      "features": ["F1", "F4"],
+      "kind": "moon_test",
+      "file": "tier3_pairwise_test.mbt",
+      "test_name": "E4-T3-03 pattern combined with additionalProperties false and typed extra keys",
+      "match_mode": "exact",
+      "tags": ["pairwise", "pattern", "additionalProperties"]
+    },
+    {
+      "id": "E4-T3-04",
+      "title": "allOf narrowing integer bounds across branches/$ref with fractional rounding and conflict errors",
+      "tier": 3,
+      "features": ["F2", "F3"],
+      "kind": "moon_test",
+      "file": "tier3_pairwise_test.mbt",
+      "test_name": "E4-T3-04 allOf narrowing integer bounds with fractional rounding and conflict errors",
+      "match_mode": "exact",
+      "tags": ["pairwise", "allOf", "integer-bounds"]
+    },
+    {
+      "id": "E4-T3-05",
+      "title": "allOf with inner additionalProperties: false conflict vs outer closed/typed and cross-branch propagation",
+      "tier": 3,
+      "features": ["F2", "F4"],
+      "kind": "moon_test",
+      "file": "tier3_pairwise_test.mbt",
+      "test_name": "E4-T3-05 allOf with additionalProperties conflict vs outer closed and typed schemas",
+      "match_mode": "exact",
+      "tags": ["pairwise", "allOf", "additionalProperties"]
+    },
+    {
+      "id": "E4-T3-06",
+      "title": "Compound M1 schema (allOf + pattern + int bounds + additionalProperties) mask_vocab and allowed_token_ids on 32768 vocab",
+      "tier": 3,
+      "features": ["F1", "F2", "F3", "F4", "F6"],
+      "kind": "moon_test",
+      "file": "tier3_pairwise_test.mbt",
+      "test_name": "E4-T3-06 compound M1 schema mask_vocab and allowed_token_ids on 32768 vocab",
+      "match_mode": "exact",
+      "tags": ["pairwise", "m1", "mask_vocab", "32k"]
+    },
+    {
+      "id": "E4-T3-07",
+      "title": "llama.cpp c.gbnf and json_arr.gbnf 32768 mask_vocab with ParseError.span and Grammar::issue_span",
+      "tier": 3,
+      "features": ["F5", "F6"],
+      "kind": "moon_test",
+      "file": "tier3_pairwise_test.mbt",
+      "test_name": "E4-T3-07 llama.cpp c.gbnf and json_arr.gbnf mask_vocab with ParseError and issue_span",
+      "match_mode": "exact",
+      "tags": ["pairwise", "llama.cpp", "mask_vocab", "spans"]
+    },
+    {
+      "id": "E4-T3-08",
+      "title": "llama.cpp chess.gbnf and japanese.gbnf UTF-8 mask_vocab with multi-byte ParseError.span.offset",
+      "tier": 3,
+      "features": ["F5", "F6"],
+      "kind": "moon_test",
+      "file": "tier3_pairwise_test.mbt",
+      "test_name": "E4-T3-08 llama.cpp chess.gbnf and japanese.gbnf utf8 mask_vocab with multibyte ParseError offset",
+      "match_mode": "exact",
+      "tags": ["pairwise", "llama.cpp", "utf8", "mask_vocab"]
+    },
+    {
+      "id": "E4-T3-09",
+      "title": "32768, 65536, and 128000 mask_vocab vs allowed_token_ids vs can_accept_str equivalence across trajectories",
+      "tier": 3,
+      "features": ["F6", "F7"],
+      "kind": "moon_test",
+      "file": "tier3_pairwise_test.mbt",
+      "test_name": "E4-T3-09 large vocab 32768 65536 128000 mask_vocab allowed_token_ids and can_accept_str equivalence",
+      "match_mode": "exact",
+      "tags": ["pairwise", "mask_vocab", "benchmark", "128k"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E4-T3-10",
+      "title": "Playground ESM bridge compiling and stepping M1 compound schema with allowed_ranges and masked_tokens",
+      "tier": 3,
+      "features": ["F8", "F1", "F2", "F3", "F4"],
+      "kind": "node_test",
+      "export": "test_e4_t3_playground_m1_schema_decode",
+      "match_mode": "exact",
+      "tags": ["pairwise", "playground", "m1"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E4-T3-11",
+      "title": "Playground ESM bridge compiling/stepping chess.gbnf and japanese.gbnf plus LeftRecursion and UndefinedRule spans",
+      "tier": 3,
+      "features": ["F8", "F5", "F6"],
+      "kind": "node_test",
+      "export": "test_e4_t3_playground_llama_and_diagnostics",
+      "match_mode": "exact",
+      "tags": ["pairwise", "playground", "llama.cpp", "diagnostics"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E4-T3-12",
+      "title": "CLI schema, validate, decode, demo, and bench pipeline across M1 schema, c.gbnf, and arithmetic.gbnf",
+      "tier": 3,
+      "features": ["F9", "F1", "F2", "F3", "F4", "F5", "F6"],
+      "kind": "node_test",
+      "export": "test_e4_t3_cli_m1_and_llama_workflow",
+      "match_mode": "exact",
+      "tags": ["pairwise", "cli", "m1", "llama.cpp"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E4-T3-13",
+      "title": "Multi-target builds, +missing_doc, zero-FFI, bench/README consistency, CI workflow, packaging, and license checks",
+      "tier": 3,
+      "features": ["F7", "F9", "F10", "F11"],
+      "kind": "node_test",
+      "export": "test_e4_t3_bench_readme_ci_package_consistency",
+      "match_mode": "exact",
+      "tags": ["pairwise", "ci", "packaging", "bench"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E4-T4-01",
+      "title": "Scenario 1: Multi-tool API function calling with allOf, pattern, integer bounds, additionalProperties, and 32k mask",
+      "tier": 4,
+      "features": ["F1", "F2", "F3", "F4", "F6"],
+      "kind": "moon_test",
+      "file": "tier4_realworld_test.mbt",
+      "test_name": "E4-T4-01 Scenario 1 multi-tool API function calling with allOf pattern bounds additionalProperties and 32k mask",
+      "match_mode": "exact",
+      "tags": ["scenario", "tool-calling", "m1", "mask_vocab"]
+    },
+    {
+      "id": "E4-T4-02",
+      "title": "Scenario 2: C and arithmetic constrained code generation with GrammarState::clone and 32k masking",
+      "tier": 4,
+      "features": ["F5", "F6"],
+      "kind": "moon_test",
+      "file": "tier4_realworld_test.mbt",
+      "test_name": "E4-T4-02 Scenario 2 C and arithmetic constrained code generation with clone and masking",
+      "match_mode": "exact",
+      "tags": ["scenario", "c.gbnf", "arithmetic.gbnf", "clone"]
+    },
+    {
+      "id": "E4-T4-03",
+      "title": "Scenario 3: Chess PGN 4-turn game and structured JSON array streaming with EOS gating",
+      "tier": 4,
+      "features": ["F5", "F6"],
+      "kind": "moon_test",
+      "file": "tier4_realworld_test.mbt",
+      "test_name": "E4-T4-03 Scenario 3 chess PGN 4-turn game and structured JSON array streaming",
+      "match_mode": "exact",
+      "tags": ["scenario", "chess.gbnf", "json_arr.gbnf", "streaming"]
+    },
+    {
+      "id": "E4-T4-04",
+      "title": "Scenario 4: Japanese Unicode structured generation on 65536 vocab with UTF-8 masking",
+      "tier": 4,
+      "features": ["F5", "F6"],
+      "kind": "moon_test",
+      "file": "tier4_realworld_test.mbt",
+      "test_name": "E4-T4-04 Scenario 4 Japanese Unicode structured generation on 65536 vocab",
+      "match_mode": "exact",
+      "tags": ["scenario", "japanese.gbnf", "utf8", "64k"]
+    },
+    {
+      "id": "E4-T4-05",
+      "title": "Scenario 5: High-throughput 32k, 64k, and 128k autoregressive constrained decoding loop",
+      "tier": 4,
+      "features": ["F6", "F7"],
+      "kind": "moon_test",
+      "file": "tier4_realworld_test.mbt",
+      "test_name": "E4-T4-05 Scenario 5 high-throughput 32k 64k 128k autoregressive decoding loop",
+      "match_mode": "exact",
+      "tags": ["scenario", "autoregressive", "128k", "benchmark"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E4-T4-06",
+      "title": "Scenario 6: Interactive Browser Playground, CLI, CI, and Packaging end-to-end workflow",
+      "tier": 4,
+      "features": ["F7", "F8", "F9", "F10", "F11"],
+      "kind": "node_test",
+      "export": "test_e4_t4_playground_cli_ci_release_e2e",
+      "match_mode": "exact",
+      "tags": ["scenario", "playground", "cli", "ci", "packaging"],
+      "timeout_ms": 180000
+    }
+  ]
+}

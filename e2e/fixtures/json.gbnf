@@ -1,0 +1,31 @@
+# Derived from ggml-org/llama.cpp (https://github.com/ggml-org/llama.cpp, grammars/json.gbnf)
+# Copyright (c) 2023-2026 The ggml authors
+# Licensed under the MIT License (see ../../licenses/LICENSE-llama.cpp-MIT.txt,
+# ../../THIRD_PARTY_LICENSES.md, and ./LICENSE_ATTRIBUTIONS.md).
+# Verbatim upstream grammar rules follow below.
+
+root   ::= object
+value  ::= object | array | string | number | ("true" | "false" | "null") ws
+
+object ::=
+  "{" ws (
+            string ":" ws value
+    ("," ws string ":" ws value)*
+  )? "}" ws
+
+array  ::=
+  "[" ws (
+            value
+    ("," ws value)*
+  )? "]" ws
+
+string ::=
+  "\"" (
+    [^"\\\x7F\x00-\x1F] |
+    "\\" (["\\bfnrt] | "u" [0-9a-fA-F]{4}) # escapes
+  )* "\"" ws
+
+number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9] [1-9]{0,15})? ws
+
+# Optional space: by convention, applied in this grammar after literal chars when allowed
+ws ::= | " " | "\n" [ \t]{0,20}

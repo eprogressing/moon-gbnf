@@ -1,0 +1,4 @@
+import {
+  "eprogressing/moon-gbnf" @gbnf,
+  "eprogressing/moon-gbnf-e2e/harness",
+} for "test"

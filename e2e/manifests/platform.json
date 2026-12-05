@@ -1,0 +1,674 @@
+{
+  "schema_version": 1,
+  "manifest_id": "platform",
+  "milestone": "E3",
+  "order": 30,
+  "description": "Milestone E3 Tier 1 & Tier 2 opaque-box E2E tests for F6-F11 (mask_vocab, benchmarks, Playground, CLI/docs, CI, packaging)",
+  "defaults": {
+    "package": "eprogressing/moon-gbnf-e2e/platform",
+    "targets": ["wasm-gc", "native", "js"],
+    "module": "tests/platform_e2e.mjs",
+    "timeout_ms": 120000
+  },
+  "tests": [
+    {
+      "id": "E3-F6-T1-01",
+      "title": "mask_vocab and allowed_token_ids 32768 equivalence across JSON, JSON Schema, and arithmetic grammars",
+      "tier": 1,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier1_f6_f7_test.mbt",
+      "test_name": "E3-F6-T1-01 mask_vocab and allowed_token_ids 32768 equivalence across JSON schema and arithmetic",
+      "tags": ["mask_vocab", "equivalence", "32k"]
+    },
+    {
+      "id": "E3-F6-T1-02",
+      "title": "mask_vocab 65536 shared-prefix subword discrimination",
+      "tier": 1,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier1_f6_f7_test.mbt",
+      "test_name": "E3-F6-T1-02 mask_vocab 65536 shared-prefix subword discrimination",
+      "tags": ["mask_vocab", "prefix-cache", "64k"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E3-F6-T1-03",
+      "title": "mask_vocab 128000 full vocab ASCII bitmap and UTF-8 parity",
+      "tier": 1,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier1_f6_f7_test.mbt",
+      "test_name": "E3-F6-T1-03 mask_vocab 128000 full vocab ASCII bitmap and UTF-8 parity",
+      "tags": ["mask_vocab", "ascii-bitmap", "utf8", "128k"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E3-F6-T1-04",
+      "title": "mask_vocab non-mutating invariant and clone isolation on 32768 vocab",
+      "tier": 1,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier1_f6_f7_test.mbt",
+      "test_name": "E3-F6-T1-04 mask_vocab non-mutating invariant and clone isolation on 32768 vocab",
+      "tags": ["mask_vocab", "clone", "immutability"]
+    },
+    {
+      "id": "E3-F6-T1-05",
+      "title": "mask_vocab EOS gating across incomplete, extensible, and terminal states",
+      "tier": 1,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier1_f6_f7_test.mbt",
+      "test_name": "E3-F6-T1-05 mask_vocab EOS gating across incomplete extensible and terminal states",
+      "tags": ["mask_vocab", "eos"]
+    },
+    {
+      "id": "E3-F6-T1-06",
+      "title": "mask_vocab 32768 negated char class and escape boundary equivalence",
+      "tier": 1,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier1_f6_f7_test.mbt",
+      "test_name": "E3-F6-T1-06 mask_vocab 32768 negated char class and escape boundary equivalence",
+      "tags": ["mask_vocab", "char-class", "32k"]
+    },
+    {
+      "id": "E3-F6-T2-01",
+      "title": "mask_vocab empty, single-token, empty-string vocab, and terminal zero-allowed boundaries",
+      "tier": 2,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier2_f6_f7_test.mbt",
+      "test_name": "E3-F6-T2-01 mask_vocab empty single-token and empty-string vocab boundaries",
+      "tags": ["mask_vocab", "boundary"]
+    },
+    {
+      "id": "E3-F6-T2-02",
+      "title": "mask_vocab ASCII bitmap 127 vs 128, UTF-8, and surrogate plane boundaries",
+      "tier": 2,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier2_f6_f7_test.mbt",
+      "test_name": "E3-F6-T2-02 mask_vocab ASCII bitmap 127 vs 128 and surrogate plane boundaries",
+      "tags": ["mask_vocab", "ascii-bitmap", "utf8", "boundary"]
+    },
+    {
+      "id": "E3-F6-T2-03",
+      "title": "mask_vocab multi-char prefix trap and UTF-8 partial failure rollback",
+      "tier": 2,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier2_f6_f7_test.mbt",
+      "test_name": "E3-F6-T2-03 mask_vocab multi-char prefix trap and UTF-8 partial failure rollback",
+      "tags": ["mask_vocab", "rollback", "negative"]
+    },
+    {
+      "id": "E3-F6-T2-04",
+      "title": "mask_vocab EOS index boundaries and text-colliding EOS token",
+      "tier": 2,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier2_f6_f7_test.mbt",
+      "test_name": "E3-F6-T2-04 mask_vocab EOS index boundaries and text-colliding EOS token",
+      "tags": ["mask_vocab", "eos", "boundary"]
+    },
+    {
+      "id": "E3-F6-T2-05",
+      "title": "decode_masked_trajectory over 32768 vocab and invalid step rejection",
+      "tier": 2,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier2_f6_f7_test.mbt",
+      "test_name": "E3-F6-T2-05 decode_masked_trajectory over 32768 vocab and invalid step rejection",
+      "tags": ["mask_vocab", "trajectory", "32k"]
+    },
+    {
+      "id": "E3-F6-T2-06",
+      "title": "mask_vocab duplicate vocab slots, bounded quantifiers, and repeated cache isolation",
+      "tier": 2,
+      "features": ["F6"],
+      "kind": "moon_test",
+      "file": "tier2_f6_f7_test.mbt",
+      "test_name": "E3-F6-T2-06 mask_vocab duplicate vocab slots bounded quantifiers and repeated cache isolation",
+      "tags": ["mask_vocab", "cache-isolation", "boundary"]
+    },
+
+    {
+      "id": "E3-F7-T1-01",
+      "title": "Repeated multi-rule GBNF and complex JSON Schema compilation determinism across 10 rounds",
+      "tier": 1,
+      "features": ["F7"],
+      "kind": "moon_test",
+      "file": "tier1_f6_f7_test.mbt",
+      "test_name": "E3-F7-T1-01 repeated multi-rule GBNF and complex JSON Schema compilation determinism",
+      "tags": ["benchmark", "determinism"]
+    },
+    {
+      "id": "E3-F7-T1-02",
+      "title": "Large-vocab 32768, 65536, and 128000 mask_vocab and allowed_token_ids consistency",
+      "tier": 1,
+      "features": ["F7"],
+      "kind": "moon_test",
+      "file": "tier1_f6_f7_test.mbt",
+      "test_name": "E3-F7-T1-02 large-vocab 32768 65536 128000 mask_vocab and allowed_token_ids consistency",
+      "tags": ["benchmark", "32k", "64k", "128k"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E3-F7-T1-03",
+      "title": "CLI cmd bench outputs compile, per-step validation, and mask throughput for 32k-128k",
+      "tier": 1,
+      "features": ["F7"],
+      "kind": "node_test",
+      "export": "test_f7_cli_bench_outputs_metrics",
+      "tags": ["benchmark", "cli"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E3-F7-T1-04",
+      "title": "README.md contains measured benchmark results table covering 32k-128k",
+      "tier": 1,
+      "features": ["F7"],
+      "kind": "node_test",
+      "export": "test_f7_readme_benchmark_table_present",
+      "tags": ["benchmark", "readme"]
+    },
+    {
+      "id": "E3-F7-T1-05",
+      "title": "Interactive benchmark timing and executable repository benchmark suite pass",
+      "tier": 1,
+      "features": ["F7"],
+      "kind": "node_test",
+      "export": "test_f7_repo_benchmark_suite_passes",
+      "tags": ["benchmark", "suite"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E3-F7-T2-01",
+      "title": "Complex nested schema compile, step, and mask on 128000 vocab without OOM",
+      "tier": 2,
+      "features": ["F7"],
+      "kind": "moon_test",
+      "file": "tier2_f6_f7_test.mbt",
+      "test_name": "E3-F7-T2-01 complex nested schema compile step and mask on 128000 vocab",
+      "tags": ["benchmark", "schema", "128k"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E3-F7-T2-02",
+      "title": "Repeated minimal grammar mask_vocab state and cache determinism across 5 rounds",
+      "tier": 2,
+      "features": ["F7"],
+      "kind": "moon_test",
+      "file": "tier2_f6_f7_test.mbt",
+      "test_name": "E3-F7-T2-02 repeated minimal grammar mask_vocab state and cache determinism across 5 rounds",
+      "tags": ["benchmark", "cache-isolation", "determinism"]
+    },
+    {
+      "id": "E3-F7-T2-03",
+      "title": "README.md benchmark table contains non-placeholder positive numeric measurements",
+      "tier": 2,
+      "features": ["F7"],
+      "kind": "node_test",
+      "export": "test_f7_readme_table_non_placeholder",
+      "tags": ["benchmark", "readme", "negative"]
+    },
+    {
+      "id": "E3-F7-T2-04",
+      "title": "CLI cmd bench determinism and zero NaN/Infinity/negative timings across consecutive runs",
+      "tier": 2,
+      "features": ["F7"],
+      "kind": "node_test",
+      "export": "test_f7_cli_bench_determinism_and_no_nan",
+      "tags": ["benchmark", "cli", "determinism"],
+      "timeout_ms": 180000
+    },
+    {
+      "id": "E3-F7-T2-05",
+      "title": "Executable benchmark target exists and README table metrics are dimensionally consistent",
+      "tier": 2,
+      "features": ["F7"],
+      "kind": "node_test",
+      "export": "test_f7_cli_and_readme_metric_consistency",
+      "tags": ["benchmark", "consistency"],
+      "timeout_ms": 180000
+    },
+
+    {
+      "id": "E3-F8-T1-01",
+      "title": "playground_bridge builds as JS ESM foreign_library and exports 3 bridge functions",
+      "tier": 1,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_bridge_esm_build_and_exports",
+      "tags": ["playground", "esm", "bridge"]
+    },
+    {
+      "id": "E3-F8-T1-02",
+      "title": "compile_gbnf_playground compiles valid GBNF and returns rules and formatted GBNF",
+      "tier": 1,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_compile_gbnf_valid",
+      "tags": ["playground", "gbnf"]
+    },
+    {
+      "id": "E3-F8-T1-03",
+      "title": "compile_schema_playground compiles M1 JSON Schema features into valid GBNF",
+      "tier": 1,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_compile_schema_valid_with_m1_features",
+      "tags": ["playground", "schema"]
+    },
+    {
+      "id": "E3-F8-T1-04",
+      "title": "step_decode_playground performs incremental stepping, next valid chars, and vocab masking",
+      "tier": 1,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_step_decode_incremental_and_mask",
+      "tags": ["playground", "decode", "mask"]
+    },
+    {
+      "id": "E3-F8-T1-05",
+      "title": "Static Playground UI and GitHub Pages workflow cover dual panels and 3 bridge APIs",
+      "tier": 1,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_static_playground_ui_and_pages_config",
+      "tags": ["playground", "ui", "pages"]
+    },
+    {
+      "id": "E3-F8-T1-06",
+      "title": "compile_gbnf_playground reports LeftRecursion and UndefinedRule with accurate line/col spans",
+      "tier": 1,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_compile_gbnf_left_recursion_and_undefined_rule_spans",
+      "tags": ["playground", "validation", "spans"]
+    },
+    {
+      "id": "E3-F8-T2-01",
+      "title": "compile_gbnf_playground handles syntax, empty grammar, missing root, and empty char class without throwing",
+      "tier": 2,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_compile_gbnf_syntax_and_empty_errors_no_throw",
+      "tags": ["playground", "negative", "boundary"]
+    },
+    {
+      "id": "E3-F8-T2-02",
+      "title": "compile_schema_playground rejects invalid JSON, backreferences, lookaheads, and unsatisfiable bounds cleanly",
+      "tier": 2,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_compile_schema_invalid_and_unsupported_no_throw",
+      "tags": ["playground", "schema", "negative"]
+    },
+    {
+      "id": "E3-F8-T2-03",
+      "title": "step_decode_playground reports rejected characters and exact valid_prefix_len",
+      "tier": 2,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_step_decode_rejected_char_and_valid_prefix_len",
+      "tags": ["playground", "decode", "negative"]
+    },
+    {
+      "id": "E3-F8-T2-04",
+      "title": "step_decode_playground rejects invalid inputs/vocab_json cleanly and handles empty vocab",
+      "tier": 2,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_step_decode_bad_inputs_and_vocab_json_boundary",
+      "tags": ["playground", "boundary", "negative"]
+    },
+    {
+      "id": "E3-F8-T2-05",
+      "title": "step_decode_playground handles UTF-8 multi-byte character stepping and masking accurately",
+      "tier": 2,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_step_decode_unicode_multibyte_stepping",
+      "tags": ["playground", "utf8", "boundary"]
+    },
+    {
+      "id": "E3-F8-T2-06",
+      "title": "playground_bridge maintains zero FFI and clean moon package --list output",
+      "tier": 2,
+      "features": ["F8"],
+      "kind": "node_test",
+      "export": "test_f8_playground_zero_ffi_and_package_cleanliness",
+      "tags": ["playground", "zero-ffi", "packaging"]
+    },
+
+    {
+      "id": "E3-F9-T1-01",
+      "title": "CLI default and demo subcommand output demo banner, ACCEPT/REJECT, and allowed token IDs",
+      "tier": 1,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_cli_default_and_demo_subcommand",
+      "tags": ["cli", "demo"]
+    },
+    {
+      "id": "E3-F9-T1-02",
+      "title": "CLI validate subcommand accepts valid GBNF without demo fallback",
+      "tier": 1,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_cli_validate_valid_gbnf",
+      "tags": ["cli", "validate"]
+    },
+    {
+      "id": "E3-F9-T1-03",
+      "title": "CLI schema subcommand compiles M1 JSON Schema features to GBNF",
+      "tier": 1,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_cli_schema_valid_m1_keywords",
+      "tags": ["cli", "schema"]
+    },
+    {
+      "id": "E3-F9-T1-04",
+      "title": "CLI decode subcommand accepts valid constrained text",
+      "tier": 1,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_cli_decode_accepts_valid_text",
+      "tags": ["cli", "decode"]
+    },
+    {
+      "id": "E3-F9-T1-05",
+      "title": "moon check +missing_doc passes with zero warnings and public items have /// docs",
+      "tier": 1,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_missing_doc_warning_check_and_pub_docs",
+      "tags": ["docs", "missing_doc"]
+    },
+    {
+      "id": "E3-F9-T1-06",
+      "title": "README.md documents CLI, Playground, benchmarks, and Apache-2.0 / MIT attributions",
+      "tier": 1,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_readme_completeness_and_attributions",
+      "tags": ["readme", "attribution"]
+    },
+    {
+      "id": "E3-F9-T2-01",
+      "title": "CLI validate subcommand exits non-zero with diagnostics on LeftRecursion and UndefinedRule",
+      "tier": 2,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_cli_validate_rejects_invalid_gbnf",
+      "tags": ["cli", "validate", "negative"]
+    },
+    {
+      "id": "E3-F9-T2-02",
+      "title": "CLI schema subcommand exits non-zero on invalid JSON and unsupported regex backreference",
+      "tier": 2,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_cli_schema_rejects_bad_json_and_unsupported_regex",
+      "tags": ["cli", "schema", "negative"]
+    },
+    {
+      "id": "E3-F9-T2-03",
+      "title": "CLI decode subcommand rejects invalid and incomplete text without ACCEPT",
+      "tier": 2,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_cli_decode_rejects_invalid_and_incomplete_text",
+      "tags": ["cli", "decode", "negative"]
+    },
+    {
+      "id": "E3-F9-T2-04",
+      "title": "CLI rejects unknown subcommands and missing required arguments with non-zero exit",
+      "tier": 2,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_cli_unknown_subcommand_and_missing_args",
+      "tags": ["cli", "negative"]
+    },
+    {
+      "id": "E3-F9-T2-05",
+      "title": "Zero extern FFI declarations across all non-e2e MoonBit files (comment/string stripped)",
+      "tier": 2,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_zero_extern_ffi_scan_across_repo",
+      "tags": ["zero-ffi"]
+    },
+    {
+      "id": "E3-F9-T2-06",
+      "title": "CLI --help lists subcommands and native target validate parity succeeds",
+      "tier": 2,
+      "features": ["F9"],
+      "kind": "node_test",
+      "export": "test_f9_cli_help_and_native_target_parity",
+      "tags": ["cli", "native"]
+    },
+
+    {
+      "id": "E3-F10-T1-01",
+      "title": "Root moon fmt --check and moon check --deny-warn pass with zero warnings",
+      "tier": 1,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t1_fmt_and_check_deny_warn",
+      "tags": ["ci", "fmt", "check"]
+    },
+    {
+      "id": "E3-F10-T1-02",
+      "title": "Root moon test passes on wasm-gc target with >=36 tests and 0 failures",
+      "tier": 1,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t1_test_wasm_gc",
+      "tags": ["ci", "wasm-gc"]
+    },
+    {
+      "id": "E3-F10-T1-03",
+      "title": "Root moon test passes on native target with >=36 tests and 0 failures",
+      "tier": 1,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t1_test_native",
+      "tags": ["ci", "native"]
+    },
+    {
+      "id": "E3-F10-T1-04",
+      "title": "Root moon test passes on js target with >=36 tests and 0 failures",
+      "tier": 1,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t1_test_js",
+      "tags": ["ci", "js"]
+    },
+    {
+      "id": "E3-F10-T1-05",
+      "title": "moon build --target js produces valid syntax-checked JS artifact",
+      "tier": 1,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t1_build_js_artifact",
+      "tags": ["ci", "js", "build"]
+    },
+    {
+      "id": "E3-F10-T1-06",
+      "title": ".github/workflows/ci.yml covers fmt, check, wasm-gc/native/js tests, cmd, and moon package",
+      "tier": 1,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t1_ci_workflow_coverage",
+      "tags": ["ci", "workflow"]
+    },
+    {
+      "id": "E3-F10-T2-01",
+      "title": ".github/workflows/ci.yml triggers on main and forbids error suppression",
+      "tier": 2,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t2_ci_triggers_and_strictness",
+      "tags": ["ci", "strictness"]
+    },
+    {
+      "id": "E3-F10-T2-02",
+      "title": "e2e/ workspace stays strictly isolated from root moon check and moon test",
+      "tier": 2,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t2_e2e_isolation_from_root",
+      "tags": ["ci", "isolation"]
+    },
+    {
+      "id": "E3-F10-T2-03",
+      "title": ".gitignore excludes _build/, .mooncakes/, and target/",
+      "tier": 2,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t2_gitignore_excludes_build_and_deps",
+      "tags": ["ci", "gitignore"]
+    },
+    {
+      "id": "E3-F10-T2-04",
+      "title": "git ls-files contains zero tracked build artifacts, archives, binaries, or secret files",
+      "tier": 2,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t2_tracked_files_clean_no_artifacts_or_secrets",
+      "tags": ["ci", "hygiene", "security"]
+    },
+    {
+      "id": "E3-F10-T2-05",
+      "title": "Tracked repository file contents contain zero leaked tokens or private keys",
+      "tier": 2,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t2_tracked_content_no_leaked_secrets",
+      "tags": ["ci", "security"]
+    },
+    {
+      "id": "E3-F10-T2-06",
+      "title": "Non-e2e codebase maintains pure MoonBit with zero FFI stubs or extern declarations",
+      "tier": 2,
+      "features": ["F10"],
+      "kind": "node_test",
+      "export": "test_f10_t2_pure_moonbit_zero_ffi",
+      "tags": ["ci", "zero-ffi"]
+    },
+
+    {
+      "id": "E3-F11-T1-01",
+      "title": "moon.mod contains complete valid mooncakes.io package metadata",
+      "tier": 1,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t1_moon_mod_metadata",
+      "tags": ["packaging", "metadata"]
+    },
+    {
+      "id": "E3-F11-T1-02",
+      "title": "moon package --list includes required source/license files and excludes e2e/ and _build/",
+      "tier": 1,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t1_package_list_clean",
+      "tags": ["packaging", "package-list"]
+    },
+    {
+      "id": "E3-F11-T1-03",
+      "title": "moon package builds a valid non-empty ZIP archive verified via EOCD and unzip -t",
+      "tier": 1,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t1_package_builds_archive",
+      "tags": ["packaging", "zip"]
+    },
+    {
+      "id": "E3-F11-T1-04",
+      "title": "Apache-2.0 LICENSE, NOTICE, MIT llama.cpp license, and THIRD_PARTY_LICENSES.md are intact",
+      "tier": 1,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t1_license_and_notice_files",
+      "tags": ["packaging", "license"]
+    },
+    {
+      "id": "E3-F11-T1-05",
+      "title": "mooncakes.io publish checklist is documented with ordered pre-flight, login, dry-run, and publish steps",
+      "tier": 1,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t1_publish_checklist_documented",
+      "tags": ["packaging", "release"]
+    },
+    {
+      "id": "E3-F11-T1-06",
+      "title": "Generated ZIP archive entries match moon package --list 1:1 and include license files",
+      "tier": 1,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t1_archive_matches_package_list",
+      "tags": ["packaging", "zip", "parity"]
+    },
+    {
+      "id": "E3-F11-T2-01",
+      "title": "moon package --list excludes e2e/, .agents/, _build/, .DS_Store, and secret files",
+      "tier": 2,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t2_package_list_zero_excluded_paths",
+      "tags": ["packaging", "hygiene"]
+    },
+    {
+      "id": "E3-F11-T2-02",
+      "title": "moon.mod version satisfies SemVer 2.0, archive naming matches, and e2e/moon.mod stays in sync",
+      "tier": 2,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t2_semver_and_archive_naming",
+      "tags": ["packaging", "semver"]
+    },
+    {
+      "id": "E3-F11-T2-03",
+      "title": "Package ZIP size stays within sane bounds with zero symlinks or path traversal entries",
+      "tier": 2,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t2_archive_bounds_and_no_symlinks",
+      "tags": ["packaging", "security", "boundary"]
+    },
+    {
+      "id": "E3-F11-T2-04",
+      "title": "Release checklist exists and contains zero leaked credentials or moon login bypasses",
+      "tier": 2,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t2_checklist_no_secrets_or_login_bypass",
+      "tags": ["packaging", "security"]
+    },
+    {
+      "id": "E3-F11-T2-05",
+      "title": "Zero legacy moon.mod.json/moon.pkg.json manifests and valid README/repository links",
+      "tier": 2,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t2_no_legacy_json_manifests_and_valid_links",
+      "tags": ["packaging", "metadata"]
+    },
+    {
+      "id": "E3-F11-T2-06",
+      "title": "All llama.cpp-referencing MoonBit files preserve MIT copyright notice and THIRD_PARTY_LICENSES.md listing",
+      "tier": 2,
+      "features": ["F11"],
+      "kind": "node_test",
+      "export": "test_f11_t2_third_party_mit_attribution_intact",
+      "tags": ["packaging", "license", "mit-attribution"]
+    }
+  ]
+}

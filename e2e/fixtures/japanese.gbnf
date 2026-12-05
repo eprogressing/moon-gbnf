@@ -1,0 +1,13 @@
+# Derived from ggml-org/llama.cpp (https://github.com/ggml-org/llama.cpp, grammars/japanese.gbnf)
+# Copyright (c) 2023-2026 The ggml authors
+# Licensed under the MIT License (see ../../licenses/LICENSE-llama.cpp-MIT.txt,
+# ../../THIRD_PARTY_LICENSES.md, and ./LICENSE_ATTRIBUTIONS.md).
+# Verbatim upstream grammar rules follow below.
+
+# A probably incorrect grammar for Japanese
+root        ::= jp-char+ ([ \t\n] jp-char+)*
+jp-char     ::= hiragana | katakana | punctuation | cjk
+hiragana    ::= [ぁ-ゟ]
+katakana    ::= [ァ-ヿ]
+punctuation ::= [、-〾]
+cjk         ::= [一-鿿]
