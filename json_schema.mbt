@@ -20,15 +20,24 @@ pub impl Show for SchemaError with fn output(self, logger) {
 
 ///|
 priv struct SchemaCompiler {
+  root_doc : Json
   rules : Map[String, String]
   rule_order : Array[String]
   mut counter : Int32
   used_primitives : Map[String, Bool]
+  ref_rules : Map[String, String]
 }
 
 ///|
-fn SchemaCompiler::new() -> SchemaCompiler {
-  { rules: Map([]), rule_order: [], counter: 0, used_primitives: Map([]), }
+fn SchemaCompiler::new(root_doc : Json) -> SchemaCompiler {
+  {
+    root_doc,
+    rules: Map([]),
+    rule_order: [],
+    counter: 0,
+    used_primitives: Map([]),
+    ref_rules: Map([]),
+  }
 }
 
 ///|
@@ -245,6 +254,100 @@ fn SchemaCompiler::need_generic_value(self : SchemaCompiler) -> Unit {
 }
 
 ///|
+fn json_int_opt(obj : Map[String, Json], key : String) -> Int32? {
+  match obj.get(key) {
+    Some(Number(n, ..)) => Some(n.to_int())
+    _ => None
+  }
+}
+
+///|
+fn format_quant(min_v : Int32, max_v : Int32?) -> String {
+  match (min_v, max_v) {
+    (0, None) => "*"
+    (1, None) => "+"
+    (0, Some(1)) => "?"
+    (m, Some(n)) if m == n => "{\{m}}"
+    (m, Some(n)) => "{\{m},\{n}}"
+    (m, None) => "{\{m},}"
+  }
+}
+
+///|
+fn SchemaCompiler::compile_string(
+  self : SchemaCompiler,
+  obj : Map[String, Json],
+  name_hint : String,
+) -> Result[String, SchemaError] {
+  self.need_ws()
+  match obj.get("format") {
+    Some(String("date")) => {
+      if !self.used_primitives.contains("fmt-date") {
+        self.used_primitives["fmt-date"] = true
+        let _ = self.add_rule(
+          "fmt-date", "\"\\\"\" [0-9]{4} \"-\" (\"0\" [1-9] | \"1\" [0-2]) \"-\" (\"0\" [1-9] | [12] [0-9] | \"3\" [01]) \"\\\"\" ws",
+        )
+      }
+      return Ok("fmt-date")
+    }
+    Some(String("uuid")) => {
+      if !self.used_primitives.contains("fmt-uuid") {
+        self.used_primitives["fmt-uuid"] = true
+        let _ = self.add_rule(
+          "fmt-uuid", "\"\\\"\" [0-9a-fA-F]{8} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{4} \"-\" [0-9a-fA-F]{12} \"\\\"\" ws",
+        )
+      }
+      return Ok("fmt-uuid")
+    }
+    Some(String("date-time")) => {
+      if !self.used_primitives.contains("fmt-datetime") {
+        self.used_primitives["fmt-datetime"] = true
+        let _ = self.add_rule(
+          "fmt-datetime", "\"\\\"\" [0-9]{4} \"-\" (\"0\" [1-9] | \"1\" [0-2]) \"-\" (\"0\" [1-9] | [12] [0-9] | \"3\" [01]) \"T\" ([01] [0-9] | \"2\" [0-3]) \":\" [0-5] [0-9] \":\" [0-5] [0-9] (\".\" [0-9]+)? (\"Z\" | [+-] ([01] [0-9] | \"2\" [0-3]) \":\" [0-5] [0-9]) \"\\\"\" ws",
+        )
+      }
+      return Ok("fmt-datetime")
+    }
+    Some(String("email")) => {
+      if !self.used_primitives.contains("fmt-email") {
+        self.used_primitives["fmt-email"] = true
+        let _ = self.add_rule(
+          "fmt-email", "\"\\\"\" [a-zA-Z0-9._%+-]+ \"@\" [a-zA-Z0-9.-]+ \".\" [a-zA-Z]{2,} \"\\\"\" ws",
+        )
+      }
+      return Ok("fmt-email")
+    }
+    _ => ()
+  }
+  let min_len = json_int_opt(obj, "minLength")
+  let max_len = json_int_opt(obj, "maxLength")
+  match (min_len, max_len) {
+    (None, None) => {
+      self.need_string()
+      Ok("string")
+    }
+    _ => {
+      self.need_char()
+      let lo = min_len.unwrap_or(0)
+      if lo < 0 {
+        return Err(UnsupportedSchema("minLength must be non-negative"))
+      }
+      match max_len {
+        Some(hi) if hi < lo =>
+          return Err(
+            UnsupportedSchema("maxLength cannot be smaller than minLength"),
+          )
+        _ => ()
+      }
+      let q = format_quant(lo, max_len)
+      let rule_name = self.fresh_name("\{name_hint}-str")
+      let _ = self.add_rule(rule_name, "\"\\\"\" char\{q} \"\\\"\" ws")
+      Ok(rule_name)
+    }
+  }
+}
+
+///|
 fn SchemaCompiler::compile_object(
   self : SchemaCompiler,
   obj : Map[String, Json],
@@ -304,7 +407,6 @@ fn SchemaCompiler::compile_object(
       buf.write_string(" (\",\" ws \{opt})?")
     }
   } else {
-    // All properties optional: build right-to-left suffix chain without dangling commas.
     let mut tail_rule = opt_kv_rules[opt_kv_rules.length() - 1]
     for i = opt_kv_rules.length() - 2; i >= 0; i = i - 1 {
       let cur = opt_kv_rules[i]
@@ -341,11 +443,174 @@ fn SchemaCompiler::compile_array(
       "value"
     }
   }
+  let min_items = json_int_opt(obj, "minItems").unwrap_or(0)
+  let max_items = json_int_opt(obj, "maxItems")
+  if min_items < 0 {
+    return Err(UnsupportedSchema("minItems must be non-negative"))
+  }
+  match max_items {
+    Some(hi) if hi < min_items =>
+      return Err(UnsupportedSchema("maxItems cannot be smaller than minItems"))
+    _ => ()
+  }
+  let body = match (min_items, max_items) {
+    (0, Some(0)) => "\"[\" ws \"]\" ws"
+    (0, None) => "\"[\" ws (\{item_expr} (\",\" ws \{item_expr})*)? \"]\" ws"
+    (0, Some(1)) => "\"[\" ws (\{item_expr})? \"]\" ws"
+    (0, Some(hi)) => {
+      let tail_q = format_quant(0, Some(hi - 1))
+      "\"[\" ws (\{item_expr} (\",\" ws \{item_expr})\{tail_q})? \"]\" ws"
+    }
+    (1, Some(1)) => "\"[\" ws \{item_expr} \"]\" ws"
+    (lo, None) => {
+      let tail_q = format_quant(lo - 1, None)
+      "\"[\" ws \{item_expr} (\",\" ws \{item_expr})\{tail_q} \"]\" ws"
+    }
+    (lo, Some(hi)) => {
+      let tail_q = format_quant(lo - 1, Some(hi - 1))
+      "\"[\" ws \{item_expr} (\",\" ws \{item_expr})\{tail_q} \"]\" ws"
+    }
+  }
   let rule_name = self.fresh_name(name_hint)
-  let _ = self.add_rule(
-    rule_name,
-    "\"[\" ws (\{item_expr} (\",\" ws \{item_expr})*)? \"]\" ws",
-  )
+  let _ = self.add_rule(rule_name, body)
+  Ok(rule_name)
+}
+
+///|
+fn split_pointer(ptr : String) -> Array[String] {
+  let parts : Array[String] = []
+  let buf = StringBuilder()
+  let mut idx = 0
+  for c in ptr {
+    if idx < 2 {
+      idx += 1
+      continue
+    }
+    if c == '/' {
+      parts.push(buf.to_string())
+      buf.reset()
+    } else {
+      buf.write_char(c)
+    }
+    idx += 1
+  }
+  parts.push(buf.to_string())
+  parts
+}
+
+///|
+fn resolve_json_pointer(
+  root : Json,
+  ref_str : String,
+) -> Result[Json, SchemaError] {
+  if ref_str == "#" {
+    return Ok(root)
+  }
+  if !ref_str.has_prefix("#/") {
+    return Err(
+      InvalidRef("only internal '#/' $ref pointers are supported: \{ref_str}"),
+    )
+  }
+  let segments = split_pointer(ref_str)
+  let mut cur = root
+  for seg in segments {
+    match cur {
+      Object(m) =>
+        match m.get(seg) {
+          Some(next) => cur = next
+          None =>
+            return Err(InvalidRef("segment '\{seg}' not found in \{ref_str}"))
+        }
+      _ => return Err(InvalidRef("cannot traverse '\{seg}' in \{ref_str}"))
+    }
+  }
+  Ok(cur)
+}
+
+///|
+fn SchemaCompiler::compile_ref(
+  self : SchemaCompiler,
+  ref_str : String,
+) -> Result[String, SchemaError] {
+  match self.ref_rules.get(ref_str) {
+    Some(existing_rule) => return Ok(existing_rule)
+    None => ()
+  }
+  let target = match resolve_json_pointer(self.root_doc, ref_str) {
+    Ok(node) => node
+    Err(e) => return Err(e)
+  }
+  // Reserve a deterministic rule name BEFORE recursing so self-referential schemas work!
+  let segs = split_pointer(ref_str)
+  let hint = if segs.length() > 0 { segs[segs.length() - 1] } else { "ref" }
+  let rule_name = self.fresh_name("ref-\{hint}")
+  let _ = self.add_rule(rule_name, "")
+  self.ref_rules[ref_str] = rule_name
+  let expr = match self.compile_node(target, hint) {
+    Ok(e) => e
+    Err(e) => return Err(e)
+  }
+  let _ = self.add_rule(rule_name, expr)
+  Ok(rule_name)
+}
+
+///|
+fn SchemaCompiler::compile_type_name(
+  self : SchemaCompiler,
+  type_name : String,
+  obj : Map[String, Json],
+  name_hint : String,
+) -> Result[String, SchemaError] {
+  match type_name {
+    "string" => self.compile_string(obj, name_hint)
+    "integer" => {
+      self.need_integer()
+      Ok("integer")
+    }
+    "number" => {
+      self.need_number()
+      Ok("number")
+    }
+    "boolean" => {
+      self.need_boolean()
+      Ok("boolean")
+    }
+    "null" => {
+      self.need_null()
+      Ok("null")
+    }
+    "object" => self.compile_object(obj, name_hint)
+    "array" => self.compile_array(obj, name_hint)
+    _ => Err(UnsupportedSchema("unsupported schema type: \{type_name}"))
+  }
+}
+
+///|
+fn SchemaCompiler::compile_union(
+  self : SchemaCompiler,
+  variants : Array[Json],
+  name_hint : String,
+) -> Result[String, SchemaError] {
+  if variants.length() == 0 {
+    return Err(UnsupportedSchema("anyOf/oneOf cannot be empty"))
+  }
+  let parts : Array[String] = []
+  for i = 0; i < variants.length(); i = i + 1 {
+    let e = match self.compile_node(variants[i], "\{name_hint}-v\{i}") {
+      Ok(expr) => expr
+      Err(err) => return Err(err)
+    }
+    parts.push(e)
+  }
+  let buf = StringBuilder()
+  for i = 0; i < parts.length(); i = i + 1 {
+    if i > 0 {
+      buf.write_string(" | ")
+    }
+    buf.write_string(parts[i])
+  }
+  let rule_name = self.fresh_name(name_hint)
+  let _ = self.add_rule(rule_name, buf.to_string())
   Ok(rule_name)
 }
 
@@ -358,6 +623,10 @@ fn SchemaCompiler::compile_node(
   let obj = match node {
     Object(m) => m
     _ => return Err(UnsupportedSchema("JSON Schema node must be a JSON object"))
+  }
+  match obj.get("$ref") {
+    Some(String(ref_str)) => return self.compile_ref(ref_str)
+    _ => ()
   }
   match obj.get("const") {
     Some(val) => return Ok("(\{json_value_to_gbnf(val, self)})")
@@ -381,29 +650,47 @@ fn SchemaCompiler::compile_node(
     }
     _ => ()
   }
+  match obj.get("anyOf") {
+    Some(Array(variants)) =>
+      return self.compile_union(variants, "\{name_hint}-anyof")
+    _ => ()
+  }
+  match obj.get("oneOf") {
+    Some(Array(variants)) =>
+      return self.compile_union(variants, "\{name_hint}-oneof")
+    _ => ()
+  }
   match obj.get("type") {
-    Some(String("string")) => {
-      self.need_string()
-      Ok("string")
+    Some(String(t)) => self.compile_type_name(t, obj, name_hint)
+    Some(Array(types)) => {
+      if types.length() == 0 {
+        return Err(UnsupportedSchema("type array cannot be empty"))
+      }
+      let parts : Array[String] = []
+      for i = 0; i < types.length(); i = i + 1 {
+        match types[i] {
+          String(t) =>
+            match self.compile_type_name(t, obj, "\{name_hint}-\{t}") {
+              Ok(e) => parts.push(e)
+              Err(err) => return Err(err)
+            }
+          _ =>
+            return Err(
+              UnsupportedSchema("entries in type array must be strings"),
+            )
+        }
+      }
+      let buf = StringBuilder()
+      for i = 0; i < parts.length(); i = i + 1 {
+        if i > 0 {
+          buf.write_string(" | ")
+        }
+        buf.write_string(parts[i])
+      }
+      let rule_name = self.fresh_name("\{name_hint}-union")
+      let _ = self.add_rule(rule_name, buf.to_string())
+      Ok(rule_name)
     }
-    Some(String("integer")) => {
-      self.need_integer()
-      Ok("integer")
-    }
-    Some(String("number")) => {
-      self.need_number()
-      Ok("number")
-    }
-    Some(String("boolean")) => {
-      self.need_boolean()
-      Ok("boolean")
-    }
-    Some(String("null")) => {
-      self.need_null()
-      Ok("null")
-    }
-    Some(String("object")) => self.compile_object(obj, name_hint)
-    Some(String("array")) => self.compile_array(obj, name_hint)
     None => {
       if obj.contains("properties") {
         return self.compile_object(obj, name_hint)
@@ -422,7 +709,7 @@ pub fn json_schema_to_gbnf(schema_str : String) -> Result[String, SchemaError] {
   let doc = @json.parse(schema_str) catch {
     e => return Err(InvalidJson("\{e}"))
   }
-  let compiler = SchemaCompiler::new()
+  let compiler = SchemaCompiler::new(doc)
   let root_expr = match compiler.compile_node(doc, "root-body") {
     Ok(e) => e
     Err(err) => return Err(err)
