@@ -33,7 +33,11 @@ pub fn Expr::to_gbnf(Self) -> String
 pub(all) struct Grammar {
   rules : Array[Rule]
 }
+pub fn Grammar::find_empty_cycles(Self) -> Array[String]
+pub fn Grammar::find_left_recursion(Self) -> Array[String]
 pub fn Grammar::get_rule(Self, String) -> Rule?
+pub fn Grammar::nullable_rules(Self) -> Map[String, Bool]
+pub fn Grammar::rule_dependencies(Self) -> Map[String, Array[String]]
 pub fn Grammar::to_gbnf(Self) -> String
 pub fn Grammar::validate(Self) -> ValidationReport
 

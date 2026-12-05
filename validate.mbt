@@ -153,7 +153,7 @@ pub fn Grammar::validate(self : Grammar) -> ValidationReport {
     })
     return { issues, }
   }
-  let defined : Map[String, Bool] = {}
+  let defined : Map[String, Bool] = Map([])
   for rule in self.rules {
     if defined.contains(rule.name) {
       issues.push({
@@ -175,14 +175,14 @@ pub fn Grammar::validate(self : Grammar) -> ValidationReport {
       message: "Grammar must define an entry rule named 'root'",
     })
   }
-  let adj : Map[String, Array[String]] = {}
+  let adj : Map[String, Array[String]] = Map([])
   for rule in self.rules {
     let refs : Array[String] = []
     collect_expr_checks(rule.expr, rule.name, defined, refs, issues)
     adj[rule.name] = refs
   }
   if has_root {
-    let reachable : Map[String, Bool] = {}
+    let reachable : Map[String, Bool] = Map([])
     let queue : Array[String] = ["root"]
     reachable["root"] = true
     let mut head = 0
@@ -200,7 +200,7 @@ pub fn Grammar::validate(self : Grammar) -> ValidationReport {
         None => ()
       }
     }
-    let warned : Map[String, Bool] = {}
+    let warned : Map[String, Bool] = Map([])
     for rule in self.rules {
       if !reachable.contains(rule.name) && !warned.contains(rule.name) {
         warned[rule.name] = true
@@ -212,6 +212,22 @@ pub fn Grammar::validate(self : Grammar) -> ValidationReport {
         })
       }
     }
+  }
+  for name in self.find_left_recursion() {
+    issues.push({
+      severity: Error,
+      code: LeftRecursion,
+      rule_name: name,
+      message: "Left recursion detected involving rule '\{name}'",
+    })
+  }
+  for name in self.find_empty_cycles() {
+    issues.push({
+      severity: Error,
+      code: EmptyCycle,
+      rule_name: name,
+      message: "Zero-consuming (empty) cycle detected involving rule '\{name}'",
+    })
   }
   { issues, }
 }
