@@ -3188,7 +3188,7 @@ fn SchemaCompiler::compile_object_or_type(
   }
   match obj.get("oneOf") {
     Some(Array(variants)) =>
-      return self.compile_union(variants, "\{name_hint}-oneof")
+      return self.compile_oneof(obj, variants, "\{name_hint}-oneof")
     Some(_) => return Err(UnsupportedSchema("'oneOf' must be an array"))
     None => ()
   }

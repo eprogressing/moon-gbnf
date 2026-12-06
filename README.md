@@ -71,15 +71,33 @@
 - [x] **Regex `pattern` → GBNF 编译器**（`regex.mbt`）
   - 支持字面量、转义、`\d`/`\D`/`\w`/`\W`/`\s`/`\S`、`.`、`[...]`/`[^...]`、`^`/`$` 锚点、量词 (`*`/`+`/`?`/`{m,n}`)、分组与选择 (`|`)，以及 RFC 8259 JSON 字符串安全转义
   - 对非上下文无关特性（如反向引用 backreferences、环视 lookarounds）返回显式 `RegexError::UnsupportedFeature` 错误
-- [x] **JSON Schema → GBNF 自动编译器**（`json_schema.mbt`）
+- [x] **JSON Schema → GBNF 自动编译器（对齐 Draft 2020-12）**（`json_schema.mbt`, `json_schema_oneof.mbt`）
   - 支持 `object` / `array` / `string` / `number` / `integer` / `boolean` / `null` / `enum` / `const` / `required` / 全可选属性链
-  - 支持递归 `$ref`（`#/$defs/...`、内部 JSON Pointer）、`allOf` 递归合并与冲突检测、整数 `minimum` / `maximum`（及 `exclusiveMinimum` / `exclusiveMaximum`）、`additionalProperties`（`false` / `true` / schema 对象）、`pattern`、`anyOf` / `oneOf`、联合类型 `type: [...]`、`minLength` / `maxLength`、`minItems` / `maxItems` 及内置 `format`（`date`、`date-time`、`uuid`、`email`）
+  - 支持递归 `$ref`（`#/$defs/...`、内部 JSON Pointer）、`allOf` 递归合并与冲突检测、整数 `minimum` / `maximum`（及 `exclusiveMinimum` / `exclusiveMaximum`）、`additionalProperties`（`false` / `true` / schema 对象）、`pattern`、`anyOf`、**严格排他语义 `oneOf`**（有限集 XOR、整数区间 XOR、静态两两互斥证明与重叠 Fail-Closed 拒编）、联合类型 `type: [...]`、`minLength` / `maxLength`、`minItems` / `maxItems` 及内置 `format`（`date`、`date-time`、`uuid`、`email`）
 - [x] **大词表优化增量受限解码状态机**（`engine.mbt`, `mask.mbt`）
-  - 紧凑非字符串 `StackSet` 去重 + 尾调用优化（长序列恒定栈深）、事务式回滚、`clone()` 状态快照
+  - 紧凑非字符串 `StackSet` 去重 + 尾调用优化（长序列恒定栈深）、事务式回滚、`clone()` 状态快照、`reset()` 状态复用
   - 128 项 ASCII 位图 + `VocabStepCache` 状态前缀缓存，面向 32k–128k 词表优化 `mask_vocab()` / `allowed_token_ids()`（含 EOS 门控）
 - [x] **跨后端 CLI 工具、基准套件与浏览器桥接**（`cmd/`, `bench/`, `playground_bridge/`, `web/`）
   - 实用纯 MoonBit 零 FFI CLI 子命令（`demo`, `validate`, `schema`, `decode`, `mask`, `bench`, `help`）
   - 32k / 64k / 128k 确定性基准测试套件与全套 `llama.cpp` 标准语法兼容测试（`compat_test.mbt`）
+
+---
+
+## JSON Schema Draft 2020-12 规范对齐与兼容矩阵
+
+`moon-gbnf` 的 JSON Schema 编译器以 **[JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/schema)** 作为最终对齐标准版本（同时向后兼容 Draft-07 的 `definitions` 与 Draft-04 的布尔型 `exclusiveMinimum` / `exclusiveMaximum`），并坚持 **Fail-Closed（语义精确优先）** 原则：**凡是无法在纯 GBNF 中无损表达的约束，一律返回明确的 `SchemaError::UnsupportedSchema`，绝不静默降级为更宽松的语法放行非法输出。**
+
+| 关键词 / 特性 | 对齐状态 | 语义说明与边界 |
+| :--- | :--- | :--- |
+| `type`（单类型与联合类型数组）、`const`、`enum`、布尔 Schema（`true`/`false`） | **完全对齐** | 严格区分 `integer` 与 `number`，`const`/`enum` 按精确 JSON 字面量编译 |
+| `properties`、`required`、`additionalProperties`（`true`/`false`/Schema） | **完全对齐** | 支持必填+可选组合、全可选无悬空逗号链，以及排除已声明键前缀树（Trie）的 `additionalProperties` |
+| `items`、`minItems`、`maxItems` | **完全对齐** | 展开为精确线性重复边界 |
+| `minLength`、`maxLength`、`pattern`、`format`（`date`/`date-time`/`uuid`/`email`） | **精确子集 + Fail-Closed** | `pattern` 支持核心正则/CFG 特性；对反向引用、环视等非 CFG 特性显式报 `RegexError::UnsupportedFeature` |
+| `minimum`、`maximum`、`exclusiveMinimum`、`exclusiveMaximum` | **整数精确对齐 + Fail-Closed** | 支持 64 位整数任意闭/开/半开区间（含负数与无界端）；浮点范围或矛盾区间显式报错 |
+| `$defs` / `definitions` + 内部 JSON Pointer `$ref`（含递归引用） | **完全对齐** | 支持递归树/链表 Schema；外部远程 `$ref` 与 `$dynamicRef` 显式报 `InvalidRef` |
+| `allOf`、`anyOf` | **精确合并 + Fail-Closed** | `allOf` 支持递归交集合并与冲突检测；`anyOf` 编译为并集 |
+| **`oneOf`（严格排他 / 仅命中 1 个分支）** | **严格排他 + Fail-Closed** | **绝不降级为普通并集**：① 全有限集分支做精确 XOR 过滤；② 纯整数区间分支做精确分段计数（仅保留覆盖数 = 1 的区间）；③ 通用分支做静态两两互斥证明（类型掩码、有限值排除、区间不交、共同必填判别字段 `discriminator`、`required` 与 `additionalProperties: false` 互斥）；无法证明互斥的重叠分支直接报 `UnsupportedSchema` 拒编 |
+| `not`、`if`/`then`/`else`、`dependentRequired`、`uniqueItems`、`multipleOf`、`prefixItems`、`contains`、`patternProperties` | **显式不支持（规划/边界外）** | 非上下文无关或需通用文法补集/计数状态，不做静默放行 |
 
 ---
 

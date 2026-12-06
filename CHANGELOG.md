@@ -2,6 +2,12 @@
 
 All notable changes to `eprogressing/moon-gbnf` are documented in this file.
 
+## [0.1.2] - 2026-12-06
+
+### Fixed & Improved
+- **Exact JSON Schema Draft 2020-12 `oneOf` exclusive-or semantics** (`json_schema_oneof.mbt`): replaced union fallback with three sound compilation strategies — exact finite-set XOR, exact integer-interval XOR (handling 2-way, 3-way, and unbounded overlaps), and sound pairwise disjointness proof (types, bounds, finite exclusion, discriminated objects, `required` vs `additionalProperties: false`). Any `oneOf` with potentially overlapping branches that cannot be represented losslessly in pure GBNF now fails closed with `SchemaError::UnsupportedSchema` instead of silently accepting overlapping values.
+- Documented explicit **JSON Schema Draft 2020-12** target version and keyword-level compatibility matrix in `README.md`.
+
 ## [0.1.1] - 2026-12-05
 
 ### Added
