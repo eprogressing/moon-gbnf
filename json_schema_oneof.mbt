@@ -11,6 +11,41 @@
 /// Otherwise compilation fails closed with `SchemaError::UnsupportedSchema`.
 
 ///|
+/// Reject unsupported JSON Schema Draft 2020-12 / Draft-07 validation keywords
+/// rather than silently dropping them and relaxing constrained decoding semantics.
+fn reject_unsupported_keywords(
+  obj : Map[String, Json],
+) -> Result[Unit, SchemaError] {
+  let unsupported : Array[String] = [
+    "not", "if", "then", "else", "multipleOf", "prefixItems", "contains", "minContains",
+    "maxContains", "unevaluatedItems", "minProperties", "maxProperties", "patternProperties",
+    "dependentRequired", "dependentSchemas", "dependencies", "propertyNames", "unevaluatedProperties",
+    "$dynamicRef", "$dynamicAnchor", "$recursiveRef", "$recursiveAnchor", "contentEncoding",
+    "contentMediaType", "contentSchema",
+  ]
+  for k in unsupported {
+    if obj.contains(k) {
+      return Err(
+        UnsupportedSchema(
+          "unsupported JSON Schema keyword '\{k}' cannot be compiled losslessly to pure GBNF (fail-closed)",
+        ),
+      )
+    }
+  }
+  match obj.get("uniqueItems") {
+    Some(False) | None => ()
+    Some(True) =>
+      return Err(
+        UnsupportedSchema(
+          "unsupported JSON Schema keyword 'uniqueItems: true' cannot be enforced in pure GBNF (fail-closed)",
+        ),
+      )
+    Some(_) => return Err(UnsupportedSchema("'uniqueItems' must be a boolean"))
+  }
+  Ok(())
+}
+
+///|
 fn is_metadata_keyword(k : String) -> Bool {
   k == "title" ||
   k == "description" ||

@@ -594,7 +594,8 @@ test "json schema allOf: additionalProperties conflict detection and propagation
     #|  "allOf": [
     #|    { "type": "object", "properties": { "a": { "type": "integer" } }, "additionalProperties": { "minimum": 10 } },
     #|    { "properties": { "b": { "type": "integer" } }, "required": ["a", "b"] }
-    #|  ]
+    #|  ],
+    #|  "additionalProperties": false
     #|}
   let prop_ap = @moon-gbnf.compile_json_schema(prop_schema).unwrap()
   assert_eq(prop_ap.matches("{\"a\": 1, \"b\": 12}"), true)

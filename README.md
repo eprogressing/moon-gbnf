@@ -90,14 +90,14 @@
 | 关键词 / 特性 | 对齐状态 | 语义说明与边界 |
 | :--- | :--- | :--- |
 | `type`（单类型与联合类型数组）、`const`、`enum`、布尔 Schema（`true`/`false`） | **完全对齐** | 严格区分 `integer` 与 `number`，`const`/`enum` 按精确 JSON 字面量编译 |
-| `properties`、`required`、`additionalProperties`（`true`/`false`/Schema） | **完全对齐** | 支持必填+可选组合、全可选无悬空逗号链，以及排除已声明键前缀树（Trie）的 `additionalProperties` |
+| `properties`、`required`、`additionalProperties`（`true`/`false`/Schema） | **完全对齐（规范键序）** | 支持必填+可选组合、全可选无悬空逗号链，以及排除已声明键前缀树（Trie）的 `additionalProperties`；与 `llama.cpp` `json-schema-to-grammar` 一致，对象属性按 Schema 声明顺序生成以保证采样无歧义 |
 | `items`、`minItems`、`maxItems` | **完全对齐** | 展开为精确线性重复边界 |
 | `minLength`、`maxLength`、`pattern`、`format`（`date`/`date-time`/`uuid`/`email`） | **精确子集 + Fail-Closed** | `pattern` 支持核心正则/CFG 特性；对反向引用、环视等非 CFG 特性显式报 `RegexError::UnsupportedFeature` |
-| `minimum`、`maximum`、`exclusiveMinimum`、`exclusiveMaximum` | **整数精确对齐 + Fail-Closed** | 支持 64 位整数任意闭/开/半开区间（含负数与无界端）；浮点范围或矛盾区间显式报错 |
-| `$defs` / `definitions` + 内部 JSON Pointer `$ref`（含递归引用） | **完全对齐** | 支持递归树/链表 Schema；外部远程 `$ref` 与 `$dynamicRef` 显式报 `InvalidRef` |
-| `allOf`、`anyOf` | **精确合并 + Fail-Closed** | `allOf` 支持递归交集合并与冲突检测；`anyOf` 编译为并集 |
-| **`oneOf`（严格排他 / 仅命中 1 个分支）** | **严格排他 + Fail-Closed** | **绝不降级为普通并集**：① 全有限集分支做精确 XOR 过滤；② 纯整数区间分支做精确分段计数（仅保留覆盖数 = 1 的区间）；③ 通用分支做静态两两互斥证明（类型掩码、有限值排除、区间不交、共同必填判别字段 `discriminator`、`required` 与 `additionalProperties: false` 互斥）；无法证明互斥的重叠分支直接报 `UnsupportedSchema` 拒编 |
-| `not`、`if`/`then`/`else`、`dependentRequired`、`uniqueItems`、`multipleOf`、`prefixItems`、`contains`、`patternProperties` | **显式不支持（规划/边界外）** | 非上下文无关或需通用文法补集/计数状态，不做静默放行 |
+| `minimum`、`maximum`、`exclusiveMinimum`、`exclusiveMaximum` | **整数精确对齐 + Fail-Closed** | 支持 64 位整数任意闭/开/半开区间（含负数与无界端）；浮点 `number` 范围、无类型数值边界或矛盾区间显式报 `UnsupportedSchema` |
+| `$defs` / `definitions` + 内部 JSON Pointer `$ref`（含递归引用） | **完全对齐** | 支持递归树/链表 Schema；外部远程 `$ref` 与 `$dynamicRef` 显式报错 |
+| `allOf`、`anyOf` | **精确合并 + Fail-Closed** | `allOf` 支持递归交集合并与冲突检测；`anyOf` 编译为并集（若带同级约束显式报错，不静默丢弃同级条件） |
+| **`oneOf`（严格排他 / 仅命中 1 个分支）** | **严格排他 + Fail-Closed** | **绝不降级为普通并集**：① 全有限集分支做精确 XOR 过滤；② 纯整数区间分支做精确分段计数（仅保留覆盖数 = 1 的区间）；③ 通用分支做静态两两互斥证明（类型掩码、有限值排除、区间不交、共同必填判别字段 `discriminator`、`required` 与 `additionalProperties: false` 互斥）；无法证明互斥的重叠分支或含同级约束直接报 `UnsupportedSchema` 拒编 |
+| `not`、`if`/`then`/`else`、`dependentRequired`、`uniqueItems: true`、`multipleOf`、`prefixItems`、`contains`、`minProperties`/`maxProperties`、`patternProperties`、`propertyNames`、`unevaluatedProperties`/`unevaluatedItems` | **显式 Fail-Closed 拒编** | 编译器在遇到上述任意关键词时直接返回 `SchemaError::UnsupportedSchema`，绝不静默放行 |
 
 ---
 

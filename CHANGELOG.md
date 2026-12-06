@@ -2,6 +2,13 @@
 
 All notable changes to `eprogressing/moon-gbnf` are documented in this file.
 
+## [0.1.3] - 2026-12-06
+
+### Fixed & Hardened
+- **Strict fail-closed enforcement for unsupported Draft 2020-12 keywords**: explicitly reject `not`, `if`/`then`/`else`, `multipleOf`, `uniqueItems: true`, `prefixItems`, `contains`, `minProperties`/`maxProperties`, `patternProperties`, `dependentRequired`/`dependentSchemas`/`dependencies`, `propertyNames`, `unevaluatedProperties`/`unevaluatedItems`, `$dynamicRef`, floating-point `number` range bounds, untyped numeric bounds, `anyOf` with sibling constraints, and `const`/`enum` values violating sibling constraints.
+- Documented canonical property declaration order for object schemas (aligned with `llama.cpp` `json-schema-to-grammar`).
+- Hardened headless Chrome CDP flags (`--disable-dev-shm-usage`, 30s startup timeout) for GitHub Actions Ubuntu runners.
+
 ## [0.1.2] - 2026-12-06
 
 ### Fixed & Improved

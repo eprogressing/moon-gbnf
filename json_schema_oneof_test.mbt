@@ -266,3 +266,38 @@ test "oneOf rejects unsatisfiable identical branches and sibling constraints" {
     _ => abort("Expected fail-closed error for oneOf with sibling constraints")
   }
 }
+
+///|
+test "fail-closed rejects unsupported Draft 2020-12 keywords instead of silently dropping them" {
+  let unsupported_schemas = [
+    "{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"uniqueItems\":true}",
+    "{\"type\":\"integer\",\"multipleOf\":5}", "{\"not\":{\"const\":\"admin\"}}",
+    "{\"if\":{\"type\":\"integer\"},\"then\":{\"minimum\":0}}", "{\"type\":\"number\",\"minimum\":1.5}",
+    "{\"type\":\"object\",\"minProperties\":1}", "{\"type\":\"object\",\"patternProperties\":{\"^x-\":{\"type\":\"string\"}}}",
+    "{\"type\":\"object\",\"dependentRequired\":{\"a\":[\"b\"]}}", "{\"type\":\"array\",\"prefixItems\":[{\"type\":\"integer\"}]}",
+    "{\"type\":\"array\",\"contains\":{\"type\":\"integer\"}}", "{\"type\":\"object\",\"propertyNames\":{\"minLength\":2}}",
+    "{\"type\":\"object\",\"unevaluatedProperties\":false}", "{\"minimum\":1}", "{\"type\":\"string\",\"anyOf\":[{\"minLength\":2},{\"maxLength\":5}]}",
+    "{\"type\":\"integer\",\"const\":1.5}",
+  ]
+  for s in unsupported_schemas {
+    match @moon-gbnf.compile_json_schema(s) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+      Ok(_) => abort("Expected fail-closed error for unsupported schema: \{s}")
+      Err(e) => abort("Unexpected error for \{s}: \{e}")
+    }
+  }
+}
+
+///|
+test "enum with sibling type filters out incompatible values" {
+  let schema =
+    #|{
+    #|  "type": "integer",
+    #|  "enum": [1, 2, "three", 4.5]
+    #|}
+  let cg = @moon-gbnf.compile_json_schema(schema).unwrap()
+  assert_eq(cg.matches("1"), true)
+  assert_eq(cg.matches("2"), true)
+  assert_eq(cg.matches("\"three\""), false)
+  assert_eq(cg.matches("4.5"), false)
+}

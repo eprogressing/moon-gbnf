@@ -3105,6 +3105,16 @@ fn SchemaCompiler::compile_type_name(
     "string" => self.compile_string(obj, name_hint)
     "integer" => self.compile_integer(obj, name_hint)
     "number" => {
+      if obj.contains("minimum") ||
+        obj.contains("maximum") ||
+        obj.contains("exclusiveMinimum") ||
+        obj.contains("exclusiveMaximum") {
+        return Err(
+          UnsupportedSchema(
+            "numeric range bounds ('minimum'/'maximum') are only supported for 'integer', not floating-point 'number'",
+          ),
+        )
+      }
       self.need_number()
       Ok("number")
     }
@@ -3157,8 +3167,34 @@ fn SchemaCompiler::compile_object_or_type(
   obj : Map[String, Json],
   name_hint : String,
 ) -> Result[String, SchemaError] {
+  match reject_unsupported_keywords(obj) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   match obj.get("const") {
-    Some(val) => return Ok("(\{json_value_to_gbnf(val, self)})")
+    Some(val) => {
+      if has_non_metadata_siblings(obj, "const") {
+        let visiting : Map[String, Bool] = Map([])
+        match
+          validate_json_against_schema(
+            val,
+            Json::object(obj),
+            self.root_doc,
+            visiting,
+            0,
+          ) {
+          Ok(true) => ()
+          Ok(false) =>
+            return Err(
+              UnsupportedSchema(
+                "const value violates sibling schema constraints",
+              ),
+            )
+          Err(e) => return Err(e)
+        }
+      }
+      return Ok("(\{json_value_to_gbnf(val, self)})")
+    }
     None => ()
   }
   match obj.get("enum") {
@@ -3166,12 +3202,43 @@ fn SchemaCompiler::compile_object_or_type(
       if vals.length() == 0 {
         return Err(UnsupportedSchema("enum cannot be empty"))
       }
+      let check_siblings = has_non_metadata_siblings(obj, "enum")
+      let valid_vals : Array[Json] = []
+      for v in vals {
+        if check_siblings {
+          let visiting : Map[String, Bool] = Map([])
+          match
+            validate_json_against_schema(
+              v,
+              Json::object(obj),
+              self.root_doc,
+              visiting,
+              0,
+            ) {
+            Ok(true) =>
+              if !json_array_contains_struct(valid_vals, v) {
+                valid_vals.push(v)
+              }
+            Ok(false) => ()
+            Err(e) => return Err(e)
+          }
+        } else if !json_array_contains_struct(valid_vals, v) {
+          valid_vals.push(v)
+        }
+      }
+      if valid_vals.length() == 0 {
+        return Err(
+          UnsupportedSchema(
+            "enum has no values satisfying sibling schema constraints",
+          ),
+        )
+      }
       let buf = StringBuilder()
-      for i = 0; i < vals.length(); i = i + 1 {
+      for i = 0; i < valid_vals.length(); i = i + 1 {
         if i > 0 {
           buf.write_string(" | ")
         }
-        buf.write_string(json_value_to_gbnf(vals[i], self))
+        buf.write_string(json_value_to_gbnf(valid_vals[i], self))
       }
       let rule_name = self.fresh_name("\{name_hint}-enum")
       let _ = self.add_rule(rule_name, buf.to_string())
@@ -3181,8 +3248,16 @@ fn SchemaCompiler::compile_object_or_type(
     None => ()
   }
   match obj.get("anyOf") {
-    Some(Array(variants)) =>
+    Some(Array(variants)) => {
+      if has_non_metadata_siblings(obj, "anyOf") {
+        return Err(
+          UnsupportedSchema(
+            "combining 'anyOf' with sibling schema constraints is not supported directly; wrap with 'allOf' or push shared constraints into each branch",
+          ),
+        )
+      }
       return self.compile_union(variants, "\{name_hint}-anyof")
+    }
     Some(_) => return Err(UnsupportedSchema("'anyOf' must be an array"))
     None => ()
   }
@@ -3239,6 +3314,16 @@ fn SchemaCompiler::compile_object_or_type(
         obj.contains("minLength") ||
         obj.contains("maxLength") {
         return self.compile_string(obj, name_hint)
+      }
+      if obj.contains("minimum") ||
+        obj.contains("maximum") ||
+        obj.contains("exclusiveMinimum") ||
+        obj.contains("exclusiveMaximum") {
+        return Err(
+          UnsupportedSchema(
+            "numeric range bounds require explicit '\"type\": \"integer\"'",
+          ),
+        )
       }
       self.need_generic_value()
       Ok("value")
