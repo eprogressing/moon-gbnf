@@ -1019,6 +1019,7 @@ async function runSuiteB4(stageDir) {
       "--headless=new",
       "--no-sandbox",
       "--disable-gpu",
+      "--disable-dev-shm-usage",
       "--remote-debugging-port=0",
       `--user-data-dir=${userDataDir}`,
       "about:blank",
@@ -1036,7 +1037,7 @@ async function runSuiteB4(stageDir) {
     const wsBaseUrl = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         reject(new Error(`Timed out waiting for DevTools URL. stderr:\n${stderrBuf}`));
-      }, 10000);
+      }, 30000);
       proc.stderr.on("data", (chunk) => {
         stderrBuf += chunk.toString("utf8");
         const m = stderrBuf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
