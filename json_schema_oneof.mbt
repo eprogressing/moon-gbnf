@@ -73,7 +73,8 @@ fn has_non_metadata_siblings(obj : Map[String, Json], primary : String) -> Bool 
 }
 
 ///|
-/// Dereference simple top-level `$ref` chains for semantic analysis.
+/// Dereference pure top-level `$ref` chains (without non-metadata sibling constraints)
+/// so sibling keywords are never silently discarded during Draft 2020-12 analysis.
 fn resolve_schema_node(
   node : Json,
   root_doc : Json,
@@ -87,6 +88,9 @@ fn resolve_schema_node(
       Object(m) =>
         match m.get("$ref") {
           Some(String(ref_str)) => {
+            if has_non_metadata_siblings(m, "$ref") {
+              return Ok(cur)
+            }
             if visited.contains(ref_str) {
               return Ok(cur)
             }
@@ -108,12 +112,26 @@ fn resolve_schema_node(
 }
 
 ///|
-/// Extract an exact integer bound `(lo, hi)` if `obj` is a pure integer range schema.
+/// Extract an exact integer bound `(lo, hi)` if `node` is a pure integer range schema
+/// (including Draft 2020-12 `$ref` combined with sibling integer bounds).
 /// Returns `Ok(None)` if the schema is not a pure integer range schema.
 fn extract_pure_int_interval(
   node : Json,
   root_doc : Json,
 ) -> Result[(Int64?, Int64?)?, SchemaError] {
+  extract_pure_int_interval_inner(node, root_doc, Map([]), 0)
+}
+
+///|
+fn extract_pure_int_interval_inner(
+  node : Json,
+  root_doc : Json,
+  visiting : Map[String, Bool],
+  depth : Int32,
+) -> Result[(Int64?, Int64?)?, SchemaError] {
+  if depth > 16 {
+    return Ok(None)
+  }
   let resolved = match resolve_schema_node(node, root_doc, 16) {
     Ok(r) => r
     Err(e) => return Err(e)
@@ -122,13 +140,54 @@ fn extract_pure_int_interval(
     Object(m) => m
     _ => return Ok(None)
   }
-  match obj.get("type") {
-    Some(String("integer")) => ()
+  match reject_unsupported_keywords(obj) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let mut has_int_type = match obj.get("type") {
+    Some(String("integer")) => true
+    None => false
     _ => return Ok(None)
+  }
+  let mut ref_lo : Int64? = None
+  let mut ref_hi : Int64? = None
+  match obj.get("$ref") {
+    Some(String(ref_str)) => {
+      if visiting.contains(ref_str) {
+        return Err(InvalidRef("cyclic $ref: \{ref_str}"))
+      }
+      let target = match resolve_json_pointer(root_doc, ref_str) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
+      visiting[ref_str] = true
+      let sub_res = extract_pure_int_interval_inner(
+        target,
+        root_doc,
+        visiting,
+        depth + 1,
+      )
+      visiting.remove(ref_str)
+      match sub_res {
+        Ok(Some((rlo, rhi))) => {
+          has_int_type = true
+          ref_lo = rlo
+          ref_hi = rhi
+        }
+        Ok(None) => return Ok(None)
+        Err(e) => return Err(e)
+      }
+    }
+    Some(_) => return Err(InvalidRef("$ref must be a string"))
+    None => ()
+  }
+  if !has_int_type {
+    return Ok(None)
   }
   let mut pure = true
   obj.each(fn(k, _) {
     if k != "type" &&
+      k != "$ref" &&
       k != "minimum" &&
       k != "maximum" &&
       k != "exclusiveMinimum" &&
@@ -194,8 +253,8 @@ fn extract_pure_int_interval(
         UnsupportedSchema("'exclusiveMaximum' must be a number or boolean"),
       )
   }
-  let eff_min = max_i64_opt(min_incl, min_excl)
-  let eff_max = min_i64_opt(max_incl, max_excl)
+  let eff_min = max_i64_opt(ref_lo, max_i64_opt(min_incl, min_excl))
+  let eff_max = min_i64_opt(ref_hi, min_i64_opt(max_incl, max_excl))
   Ok(Some((eff_min, eff_max)))
 }
 
@@ -599,6 +658,16 @@ fn infer_possible_type_mask(
     True => type_bit_all
     Object(obj) => {
       let mut mask = type_bit_all
+      match obj.get("$ref") {
+        Some(String(ref_str)) =>
+          match resolve_json_pointer(root_doc, ref_str) {
+            Ok(target) =>
+              mask = mask &
+                infer_possible_type_mask(target, root_doc, depth + 1)
+            Err(_) => ()
+          }
+        _ => ()
+      }
       match obj.get("type") {
         Some(tv) =>
           match parse_type_mask(tv) {
@@ -778,7 +847,30 @@ fn schemas_provably_disjoint(
     (Object(ma), Object(mb)) => (ma, mb)
     _ => return false
   }
-  // 3a. allOf decomposition: A is disjoint from B if any clause of A.allOf is disjoint from B
+  // 3a. `$ref` with siblings & `allOf` decomposition:
+  // If A = ref(T) ∧ S, A is disjoint from B whenever T is disjoint from B.
+  match oa.get("$ref") {
+    Some(String(ref_str)) =>
+      match resolve_json_pointer(root_doc, ref_str) {
+        Ok(target) =>
+          if schemas_provably_disjoint(target, rb, root_doc, depth + 1) {
+            return true
+          }
+        Err(_) => ()
+      }
+    _ => ()
+  }
+  match ob.get("$ref") {
+    Some(String(ref_str)) =>
+      match resolve_json_pointer(root_doc, ref_str) {
+        Ok(target) =>
+          if schemas_provably_disjoint(ra, target, root_doc, depth + 1) {
+            return true
+          }
+        Err(_) => ()
+      }
+    _ => ()
+  }
   match oa.get("allOf") {
     Some(Array(subs)) =>
       for sub in subs {

@@ -1556,6 +1556,10 @@ fn SchemaCompiler::flatten_allof(
     False =>
       return Err(UnsupportedSchema("schema contains 'false' (unsatisfiable)"))
     Object(m) => {
+      match reject_unsupported_keywords(m) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
       match m.get("$ref") {
         Some(String(ref_str)) => {
           if visiting_refs.contains(ref_str) {
@@ -1895,6 +1899,10 @@ fn validate_json_against_schema(
     False => return Ok(false)
     Object(obj) => obj
     _ => return Err(UnsupportedSchema("JSON Schema node must be a JSON object"))
+  }
+  match reject_unsupported_keywords(m) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
   match m.get("$ref") {
     Some(String(ref_str)) => {
@@ -2279,6 +2287,10 @@ fn collect_allof_declared_inner(
     True | False => return Ok(())
     Object(obj) => obj
     _ => return Err(UnsupportedSchema("JSON Schema node must be a JSON object"))
+  }
+  match reject_unsupported_keywords(m) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
   match m.get("$ref") {
     Some(String(ref_str)) => {
@@ -3352,7 +3364,13 @@ fn SchemaCompiler::compile_node(
     return self.compile_allof(node, name_hint)
   }
   match obj.get("$ref") {
-    Some(String(ref_str)) => return self.compile_ref(ref_str)
+    Some(String(ref_str)) =>
+      if has_non_metadata_siblings(obj, "$ref") {
+        // Draft 2020-12: `$ref` MUST be evaluated in conjunction with all sibling keywords.
+        return self.compile_allof(node, name_hint)
+      } else {
+        return self.compile_ref(ref_str)
+      }
     Some(_) => return Err(InvalidRef("$ref must be a string"))
     None => ()
   }

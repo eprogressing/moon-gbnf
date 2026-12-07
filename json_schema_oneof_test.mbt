@@ -301,3 +301,139 @@ test "enum with sibling type filters out incompatible values" {
   assert_eq(cg.matches("\"three\""), false)
   assert_eq(cg.matches("4.5"), false)
 }
+
+///|
+test "$ref with sibling constraints enforces Draft 2020-12 conjunction (numeric & object)" {
+  // Case 1: $ref + sibling upper bound
+  let num_schema =
+    #|{
+    #|  "$defs": {
+    #|    "PositiveInt": { "type": "integer", "minimum": 1 }
+    #|  },
+    #|  "$ref": "#/$defs/PositiveInt",
+    #|  "maximum": 10
+    #|}
+  let cg_num = @moon-gbnf.compile_json_schema(num_schema).unwrap()
+  assert_eq(cg_num.matches("1"), true)
+  assert_eq(cg_num.matches("7"), true)
+  assert_eq(cg_num.matches("10"), true)
+  assert_eq(cg_num.matches("0"), false)
+  assert_eq(cg_num.matches("11"), false)
+  assert_eq(cg_num.matches("\"7\""), false)
+
+  // Case 2: $ref + sibling required and additional property
+  let obj_schema =
+    #|{
+    #|  "$defs": {
+    #|    "UserBase": {
+    #|      "type": "object",
+    #|      "properties": {
+    #|        "name": { "type": "string", "minLength": 1 }
+    #|      }
+    #|    }
+    #|  },
+    #|  "$ref": "#/$defs/UserBase",
+    #|  "properties": {
+    #|    "role": { "enum": ["admin", "member"] }
+    #|  },
+    #|  "required": ["name", "role"]
+    #|}
+  let cg_obj = @moon-gbnf.compile_json_schema(obj_schema).unwrap()
+  assert_eq(cg_obj.matches("{\"name\": \"alice\", \"role\": \"admin\"}"), true)
+  // Missing sibling-required fields or invalid enum value MUST be rejected
+  assert_eq(cg_obj.matches("{}"), false)
+  assert_eq(cg_obj.matches("{\"name\": \"alice\"}"), false)
+  assert_eq(cg_obj.matches("{\"name\": \"alice\", \"role\": \"guest\"}"), false)
+}
+
+///|
+test "$ref with recursive definition + sibling required at root" {
+  let schema =
+    #|{
+    #|  "$defs": {
+    #|    "Node": {
+    #|      "type": "object",
+    #|      "properties": {
+    #|        "val": { "type": "integer" },
+    #|        "label": { "type": "string", "minLength": 1 },
+    #|        "children": {
+    #|          "type": "array",
+    #|          "items": { "$ref": "#/$defs/Node" }
+    #|        }
+    #|      },
+    #|      "required": ["val", "children"]
+    #|    }
+    #|  },
+    #|  "$ref": "#/$defs/Node",
+    #|  "required": ["label"]
+    #|}
+  let cg = @moon-gbnf.compile_json_schema(schema).unwrap()
+  assert_eq(
+    cg.matches(
+      "{\"val\": 1, \"label\": \"root\", \"children\": [{\"val\": 2, \"children\": []}]}",
+    ),
+    true,
+  )
+  // Root MUST have sibling-required "label"
+  assert_eq(cg.matches("{\"val\": 1, \"children\": []}"), false)
+}
+
+///|
+test "$ref with sibling constraints inside oneOf preserves exact XOR" {
+  let schema =
+    #|{
+    #|  "$defs": {
+    #|    "PositiveInt": { "type": "integer", "minimum": 1 }
+    #|  },
+    #|  "oneOf": [
+    #|    { "$ref": "#/$defs/PositiveInt", "maximum": 10 },
+    #|    { "type": "integer", "minimum": 5, "maximum": 15 }
+    #|  ]
+    #|}
+  let cg = @moon-gbnf.compile_json_schema(schema).unwrap()
+  assert_eq(cg.matches("3"), true)
+  assert_eq(cg.matches("12"), true)
+  // Overlapping [5..10] matches BOTH branches -> MUST be rejected!
+  assert_eq(cg.matches("7"), false)
+  // 16 matches neither branch (would have passed if sibling maximum: 10 was dropped!)
+  assert_eq(cg.matches("16"), false)
+  assert_eq(cg.matches("0"), false)
+}
+
+///|
+test "$ref and allOf with conflicting or unsupported sibling constraints fail closed" {
+  let conflict_bounds =
+    #|{
+    #|  "$defs": { "Big": { "type": "integer", "minimum": 10 } },
+    #|  "$ref": "#/$defs/Big",
+    #|  "maximum": 5
+    #|}
+  match @moon-gbnf.compile_json_schema(conflict_bounds) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+    _ => abort("Expected UnsupportedSchema for conflicting $ref + maximum")
+  }
+
+  let unsupported_ref_sibling =
+    #|{
+    #|  "$defs": { "Pos": { "type": "integer", "minimum": 1 } },
+    #|  "$ref": "#/$defs/Pos",
+    #|  "multipleOf": 2
+    #|}
+  match @moon-gbnf.compile_json_schema(unsupported_ref_sibling) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+    _ => abort("Expected fail-closed error for $ref + unsupported multipleOf")
+  }
+
+  let unsupported_allof_branch =
+    #|{
+    #|  "allOf": [
+    #|    { "type": "integer", "minimum": 1 },
+    #|    { "not": { "const": 5 } }
+    #|  ]
+    #|}
+  match @moon-gbnf.compile_json_schema(unsupported_allof_branch) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+    _ =>
+      abort("Expected fail-closed error for unsupported keyword inside allOf")
+  }
+}

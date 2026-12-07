@@ -2,6 +2,14 @@
 
 All notable changes to `eprogressing/moon-gbnf` are documented in this file.
 
+## [0.1.4] - 2026-12-07
+
+### Fixed & Improved
+- **Draft 2020-12 `$ref` + sibling keyword conjunction (`json_schema.mbt`, `json_schema_oneof.mbt`)**: `$ref` nodes with non-metadata sibling constraints (e.g., `maximum`, `required`, `properties`, `const`, `enum`) are now compiled as an intersection with the referenced target instead of silently discarding siblings; recursive `$ref` with root-level sibling `required` is also supported.
+- **Preserved `$ref` siblings during `oneOf` analysis**: `resolve_schema_node`, `extract_pure_int_interval`, `infer_possible_type_mask`, and `schemas_provably_disjoint` now preserve and intersect `$ref` targets with sibling keywords instead of stripping them.
+- **Hardened fail-closed guards in combinator flattening & value validation**: `flatten_allof`, `collect_allof_declared_inner`, and `validate_json_against_schema` now call `reject_unsupported_keywords`, preventing unsupported keywords inside `allOf` or alongside `$ref` from ever being silently dropped.
+- **Clarified complete Draft 2020-12 two-layer endpoint & combinator semantics**: documented the full Draft 2020-12 Core + Applicator + Validation target (Layer 1 pure CFG/GBNF fail-closed compiler + Layer 2 planned stateful semantic guard & complete `JSON-Schema-Test-Suite draft2020-12` validator) along with concrete verified Input/Output examples in `README.md`.
+
 ## [0.1.3] - 2026-12-06
 
 ### Fixed & Hardened
