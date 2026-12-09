@@ -89,36 +89,51 @@
 
 `moon-gbnf` 的最终目标为**完整对齐 [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/schema)（Core + Applicator + Validation 全部必选语义）**，并以官方 `JSON-Schema-Test-Suite`（`draft2020-12` 必选测试集）作为最终验收终点（同时向后兼容 Draft-07 `definitions` 与 Draft-04 布尔型 `exclusiveMinimum`/`exclusiveMaximum`）。由于完整的 Draft 2020-12 语义严格强于上下文无关文法（CFG），项目采用**双层架构**实现无损语义承诺：
 
-1. **Layer 1 — 纯 GBNF 上下文无关编译层（当前 `v0.1.4` 已落地，严格 Fail-Closed）**：将所有上下文无关可无损表达的 Draft 2020-12 约束直接编译为纯 GBNF 状态机与 128k 词表 Token 掩码；`compile_json_schema` 入口对尚未完成或超出纯 CFG 无损表达范围的关键词与组合一律显式返回 `SchemaError::UnsupportedSchema`（绝不静默丢弃或降级放行）。
+1. **Layer 1 — 纯 GBNF 上下文无关编译层（当前 `v0.1.5` 已落地，严格 Fail-Closed）**：将所有上下文无关可无损表达的 Draft 2020-12 约束直接编译为纯 GBNF 状态机与 128k 词表 Token 掩码；`compile_json_schema` 入口对尚未完成或超出纯 CFG 无损表达范围的关键词与组合一律显式返回 `SchemaError::UnsupportedSchema`（绝不静默丢弃或降级放行）。
 2. **Layer 2 — 完整 Draft 2020-12 语义校验与有状态增量门控层（决赛阶段补齐）**：针对理论上非上下文无关或依赖跨分支注解的 Draft 2020-12 必选行为（对象任意键序、`prefixItems`、`contains`/`minContains`/`maxContains`、`uniqueItems`、`minProperties`/`maxProperties`、`patternProperties`、`propertyNames`、`dependentRequired`/`dependentSchemas`、`unevaluatedProperties`/`unevaluatedItems`、浮点 `number` 范围与 `multipleOf`、以及通用 `not`/`if-then-else`/任意重叠 `oneOf`/`$dynamicRef`），构建纯 MoonBit 完整 Draft 2020-12 校验器（`validate_draft2020_12`）与有状态增量解码器（GBNF 合法 JSON/值域过近似 + 有状态语义门控拦截非法分支与 `<eos>`），最终完整通过 `JSON-Schema-Test-Suite (draft2020-12)` 必选用例。
 
 ### 组合约束实际语义与分阶段状态
 
-| 关键词 / 特性 | 当前 `v0.1.4`（Layer 1 纯 GBNF） | 最终终点（Layer 1 + Layer 2） | 实际语义说明 |
+| 关键词 / 特性 | 当前 `v0.1.5`（Layer 1 纯 GBNF） | 最终终点（Layer 1 + Layer 2） | 实际语义说明 |
 | :--- | :--- | :--- | :--- |
-| `type`（单类型与联合类型）、`const`、`enum`、布尔 Schema | **已实现（精确对齐）** | **完整对齐** | 严格区分 `integer` 与 `number`；`const`/`enum` 校验所有同级约束，冲突则拒编 |
-| **`$defs` + 内部 `$ref`（含递归与同级约束）** | **已实现（Draft 2020-12 合取）** | **完整对齐（含 `$dynamicRef`）** | **`$ref` 绝不丢弃同级关键字**：`$ref` 与所有同级约束按逻辑合取（交集）编译；支持递归树/链表及根节点附带同级 `required`；同级含未支持关键词直接 Fail-Closed |
+| `type`（单类型与联合类型）、`const`、`enum`、布尔 Schema | **已实现（精确对齐）** | **完整对齐** | 严格区分 `integer` 与 `number`；`const`/`enum` 校验所有同级约束（含 Unicode 码点长度、`format`、`pattern`），冲突则拒编；未声明 `type` 且混用多类型关键字时 Fail-Closed |
+| **`$defs` + 内部 `$ref`（含递归与同级约束）** | **已实现（Draft 2020-12 合取）** | **完整对齐（含 `$dynamicRef`）** | **`$ref` 绝不丢弃同级关键字**：`$ref` 与所有同级约束按逻辑合取（交集）编译；支持递归树/链表及根节点附带同级 `required`；同级含未支持关键词或不可满足组合直接 Fail-Closed |
 | **`allOf`** | **已实现（递归交集 + 冲突检测）** | **完整对齐** | 全部分支同时成立；合并类型、区间、长度、属性、必填与 `additionalProperties`，矛盾或含未支持关键词直接报错 |
 | **`anyOf`** | **已实现（逻辑析取）** | **完整对齐** | 至少命中 1 个分支；当前带同级约束可通过 `allOf` 包裹分发，直接同级混写 Fail-Closed 拒编 |
 | **`oneOf`** | **已实现（严格 XOR + Fail-Closed）** | **完整对齐（任意重叠精确计数）** | **恰命中 1 个分支（0 个或 ≥2 个均拒绝）**：Layer 1 支持有限域 XOR、整数区间分段计数 XOR 与静态两两互斥证明，无法纯 CFG 化时 Fail-Closed；Layer 2 对任意重叠分支做精确计数门控 |
 | `properties`、`required`、`additionalProperties` | **已实现（声明键序）** | **完整对齐（支持任意键序）** | Layer 1 按声明顺序生成无歧义高效 GBNF（含前缀树 Trie 排除防绕过）；Layer 2 补齐任意键序与 `unevaluatedProperties` |
-| `items`、`minItems`、`maxItems`、`minLength`、`maxLength`、`pattern`、`format`、`integer` 边界 | **已实现（精确子集）** | **完整对齐（含浮点与完整正则/数组）** | 支持 64 位整数任意闭/开/半开区间、核心正则/CFG `pattern` 与内置 `format`；非 CFG 正则与浮点范围当前 Fail-Closed，Layer 2 完整覆盖 |
+| **`format` 与 `minLength`/`maxLength`/`pattern` 组合** | **已实现（无损边界 + Fail-Closed）** | **完整对齐（含任意格式与长度交集）** | **绝不静默丢弃长度约束**：`date`（定长 10）与 `uuid`（定长 36）校验长度区间兼容性，越界即拒编；`date-time` 按 `Z`（20 / 21+f）与 `±HH:MM`（25 / 26+f）精确无损展开任意合法长度区间，不可满足（如 `maxLength<20` 或 `[21,21]`）拒编；`email`（最短 6）仅对空洞约束 `minLength<=6` 无 `maxLength` 无损放行，任意非空洞长度约束（`minLength>6` 或存在 `maxLength`）一律 Fail-Closed 拒编；`pattern` 与长度/内置 `format` 混用一律 Fail-Closed；非内置 `format`（如 `uri`）按 Draft 2020-12 §7.2.1 仅作注解，不覆盖长度或 `pattern` |
+| `items`、`minItems`、`maxItems`、`minLength`、`maxLength`、`pattern`、`integer` 边界 | **已实现（精确子集）** | **完整对齐（含浮点与完整正则/数组）** | 支持 64 位整数任意闭/开/半开区间、核心正则/CFG `pattern` 与数组/字符串长度上下界；非 CFG 正则、浮点范围与 `additionalItems` 当前 Fail-Closed，Layer 2 完整覆盖 |
 | `not`、`if`/`then`/`else`、`dependentRequired`/`dependentSchemas`、`prefixItems`、`contains`、`uniqueItems`、`multipleOf`、`minProperties`/`maxProperties`、`patternProperties`、`propertyNames`、`unevaluatedProperties`/`unevaluatedItems` | **显式 Fail-Closed 拒编** | **Layer 2 完整实现** | 当前 `compile_json_schema` 遇到即返回 `UnsupportedSchema` 绝不放行；决赛阶段由 Layer 2 有状态门控与校验器完整支持 |
+
+> **Layer 1 纯 CFG 无损边界补充说明**：内置 `date`/`date-time` 在 Layer 1 强制 RFC 3339 结构语法与精确长度边界（闰年/大小月历法校验由 Layer 2 补齐）；纯 GBNF 字符串长度按 JSON 字符单元计数（BMP 与常规 Unicode 标量值严格 1:1，UTF-16 代理对转义 `\uD800-\uDFFF` 的单码点归一化由 Layer 2 补齐）；对象动态附加键的全局去重与任意键序由 Layer 2 补齐。
 
 ### 实测输入输出案例（均由 `moon test` 直接断言验证）
 
-1. **`$ref` + 同级约束合取（不再丢弃同级关键字）**：
+1. **`format` + 长度约束组合（无损编译、词表掩码与 Fail-Closed 拒编）**：
+   - **案例 1a — `date-time` + `maxLength: 20`（精确无损 + Token 掩码拦截超长后缀）**：
+     - 输入 Schema：`{"type":"object","properties":{"ts":{"type":"string","format":"date-time","maxLength":20}},"required":["ts"],"additionalProperties":false}`
+     - 完整匹配校验：`matches("{\"ts\": \"2026-12-09T19:10:33Z\"}") == true`（长度 20）；**`matches("{\"ts\": \"2026-12-09T19:10:33+08:00\"}") == false`**（长度 25）、**`matches("{\"ts\": \"2026-12-09T19:10:33.1Z\"}") == false`**（长度 22）。
+     - 词表掩码实测（词表 `["<eos>", "{\"ts\": \"2026-12-09T19:10:33", "Z\"", "+08:00\"", ".123Z\"", "}"]`）：接收前缀 `"{\"ts\": \"2026-12-09T19:10:33"` 后，`allowed_token_ids` → **`[2]`**（仅放行 `"Z\""`，直接屏蔽超长 `"+08:00\""` 与 `".123Z\""`）；接收 `"Z\"}"` 后 `is_complete() == true`，仅放行 `[0]`（`<eos>`）。
+   - **案例 1b — `date-time` 精确长度 `[25, 25]` 与不可满足 `[21, 21]`**：
+     - 输入 Schema：`{"type":"string","format":"date-time","minLength":25,"maxLength":25}` → `matches("\"2026-12-09T19:10:33+08:00\"") == true`、`matches("\"2026-12-09T19:10:33.1234Z\"") == true`；`matches("\"2026-12-09T19:10:33Z\"") == false`、`matches("\"2026-12-09T19:10:33.1+08:00\"") == false`。
+     - 输入 Schema：`{"type":"string","format":"date-time","minLength":21,"maxLength":21}`（RFC 3339 不存在长度 21）→ 返回 `Err(UnsupportedSchema("unsatisfiable: format 'date-time' has no valid value matching minLength/maxLength"))`。
+   - **案例 1c — `date`/`uuid` 定长校验与 `email` + 长度 Fail-Closed（含 `$ref`/`allOf`）**：
+     - `{"type":"string","format":"date","minLength":10,"maxLength":10}` → 编译通过且精确匹配 10 位日期；`{"type":"string","format":"date","minLength":11}` 或 `maxLength: 9` → `Err(UnsupportedSchema(...))`。
+     - `{"type":"string","format":"email","maxLength":12}`、`{"$defs":{"Email":{"type":"string","format":"email"}},"$ref":"#/$defs/Email","maxLength":12}`、`{"allOf":[{"type":"string","format":"email"},{"maxLength":12}]}` → 均显式返回 **`Err(UnsupportedSchema("combining 'format' 'email' with 'minLength'/'maxLength' cannot be compiled losslessly to pure GBNF (fail-closed)"))`**，绝不静默放行超长邮箱。
+     - 有限枚举 `{"type":"string","format":"email","maxLength":10,"enum":["a@b.co","alice@example.com"]}` → 精确过滤为仅接受 `"a@b.co"`，拒绝 `"alice@example.com"`。
+2. **`$ref` + 同级约束合取（不再丢弃同级关键字）**：
    - 输入 Schema：`{"$defs":{"PositiveInt":{"type":"integer","minimum":1}},"$ref":"#/$defs/PositiveInt","maximum":10}`
    - 编译并校验输出：`matches("1") == true`、`matches("7") == true`、`matches("10") == true`；**`matches("0") == false`**、**`matches("11") == false`**、**`matches("\"7\"") == false`**。
    - 若同级含未支持约束（如 `"multipleOf": 2`）或冲突区间（`"maximum": 0`），`compile_json_schema` 返回 `Err(UnsupportedSchema(...))`。
-2. **对象 `$ref` + 同级 `required` / `properties` 合取**：
+3. **对象 `$ref` + 同级 `required` / `properties` 合取**：
    - 输入 Schema：`{"$defs":{"UserBase":{"type":"object","properties":{"name":{"type":"string","minLength":1}}}},"$ref":"#/$defs/UserBase","properties":{"role":{"enum":["admin","member"]}},"required":["name","role"]}`
    - 校验输出：`matches("{\"name\": \"alice\", \"role\": \"admin\"}") == true`；**`matches("{}") == false`**、**`matches("{\"name\": \"alice\"}") == false`**、**`matches("{\"name\": \"alice\", \"role\": \"guest\"}") == false`**。
-3. **`oneOf` 严格排他（XOR）语义（含 `$ref`+同级分支）**：
+4. **`oneOf` 严格排他（XOR）语义（含 `$ref`+同级分支）**：
    - 输入 Schema：`{"$defs":{"PositiveInt":{"type":"integer","minimum":1}},"oneOf":[{"$ref":"#/$defs/PositiveInt","maximum":10},{"type":"integer","minimum":5,"maximum":15}]}`
    - 校验输出：仅命中左分支 `matches("3") == true`，仅命中右分支 `matches("12") == true`；**重叠区 `[5,10]` 命中两分支故 `matches("7") == false`**，越界 `matches("16") == false`。
    - 若两个开放对象分支存在重叠可能（如 `required: ["a"]` 与 `required: ["b"]` 且未设 `additionalProperties: false`），`compile_json_schema` 拒绝降级为并集，直接返回 `Err(UnsupportedSchema("oneOf branches 0 and 1 may overlap ..."))`。
-4. **词表级受限解码 Token 掩码输出**：
+5. **词表级受限解码 Token 掩码输出**：
    - 输入 Schema：`{"type":"object","properties":{"code":{"type":"string","pattern":"^[A-Z]{2}[0-9]$"},"count":{"type":"integer","minimum":1,"maximum":12}},"required":["code","count"],"additionalProperties":false}`
    - 词表 `["<eos>", "{\"code\": \"", "AZ9", "az9", "\", \"count\": ", "12", "13", "}"]`：
      - 初始状态 `allowed_token_ids` → **`[1]`**；

@@ -17,11 +17,11 @@ fn reject_unsupported_keywords(
   obj : Map[String, Json],
 ) -> Result[Unit, SchemaError] {
   let unsupported : Array[String] = [
-    "not", "if", "then", "else", "multipleOf", "prefixItems", "contains", "minContains",
-    "maxContains", "unevaluatedItems", "minProperties", "maxProperties", "patternProperties",
-    "dependentRequired", "dependentSchemas", "dependencies", "propertyNames", "unevaluatedProperties",
-    "$dynamicRef", "$dynamicAnchor", "$recursiveRef", "$recursiveAnchor", "contentEncoding",
-    "contentMediaType", "contentSchema",
+    "not", "if", "then", "else", "multipleOf", "prefixItems", "additionalItems",
+    "contains", "minContains", "maxContains", "unevaluatedItems", "minProperties",
+    "maxProperties", "patternProperties", "dependentRequired", "dependentSchemas",
+    "dependencies", "propertyNames", "unevaluatedProperties", "$dynamicRef", "$dynamicAnchor",
+    "$recursiveRef", "$recursiveAnchor", "contentEncoding", "contentMediaType", "contentSchema",
   ]
   for k in unsupported {
     if obj.contains(k) {

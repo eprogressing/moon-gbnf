@@ -437,3 +437,193 @@ test "$ref and allOf with conflicting or unsupported sibling constraints fail cl
       abort("Expected fail-closed error for unsupported keyword inside allOf")
   }
 }
+
+///|
+test "format date and uuid with minLength/maxLength enforce exact fixed lengths" {
+  // date has fixed length 10: [10, 10] and [1, 12] are lossless; >10 or <10 fail closed
+  let cg_date = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"format\":\"date\",\"minLength\":10,\"maxLength\":10}",
+  ).unwrap()
+  assert_eq(cg_date.matches("\"2026-12-09\""), true)
+  assert_eq(cg_date.matches("\"2026-12-9\""), false)
+
+  let cg_date_wide = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"format\":\"date\",\"minLength\":1,\"maxLength\":12}",
+  ).unwrap()
+  assert_eq(cg_date_wide.matches("\"2026-12-09\""), true)
+
+  for
+    bad in [
+      "{\"type\":\"string\",\"format\":\"date\",\"minLength\":11}", "{\"type\":\"string\",\"format\":\"date\",\"maxLength\":9}",
+      "{\"$defs\":{\"D\":{\"type\":\"string\",\"format\":\"date\"}},\"$ref\":\"#/$defs/D\",\"maxLength\":8}",
+      "{\"allOf\":[{\"type\":\"string\",\"format\":\"date\"},{\"minLength\":12}]}",
+    ] {
+    match @moon-gbnf.compile_json_schema(bad) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+      _ =>
+        abort(
+          "Expected UnsupportedSchema for unsatisfiable date+length: \{bad}",
+        )
+    }
+  }
+
+  // uuid has fixed length 36
+  let cg_uuid = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"format\":\"uuid\",\"minLength\":36,\"maxLength\":36}",
+  ).unwrap()
+  assert_eq(cg_uuid.matches("\"550e8400-e29b-41d4-a716-446655440000\""), true)
+  for
+    bad in [
+      "{\"type\":\"string\",\"format\":\"uuid\",\"minLength\":37}", "{\"type\":\"string\",\"format\":\"uuid\",\"maxLength\":35}",
+    ] {
+    match @moon-gbnf.compile_json_schema(bad) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+      _ =>
+        abort(
+          "Expected UnsupportedSchema for unsatisfiable uuid+length: \{bad}",
+        )
+    }
+  }
+}
+
+///|
+test "format date-time with minLength/maxLength compiles losslessly to exact length bounds" {
+  // maxLength: 20 -> ONLY YYYY-MM-DDTHH:MM:SSZ (len 20)
+  let cg_20 = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"format\":\"date-time\",\"maxLength\":20}",
+  ).unwrap()
+  assert_eq(cg_20.matches("\"2026-12-09T19:10:33Z\""), true)
+  assert_eq(cg_20.matches("\"2026-12-09T19:10:33.1Z\""), false)
+  assert_eq(cg_20.matches("\"2026-12-09T19:10:33+08:00\""), false)
+
+  // [22, 24] -> ONLY fractional Z with 1..3 digits
+  let cg_22_24 = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"format\":\"date-time\",\"minLength\":22,\"maxLength\":24}",
+  ).unwrap()
+  assert_eq(cg_22_24.matches("\"2026-12-09T19:10:33Z\""), false)
+  assert_eq(cg_22_24.matches("\"2026-12-09T19:10:33.5Z\""), true)
+  assert_eq(cg_22_24.matches("\"2026-12-09T19:10:33.123Z\""), true)
+  assert_eq(cg_22_24.matches("\"2026-12-09T19:10:33.1234Z\""), false)
+  assert_eq(cg_22_24.matches("\"2026-12-09T19:10:33+08:00\""), false)
+
+  // [25, 25] -> exact len 25: either +HH:MM (no frac) or .ddddZ (4 frac digits)
+  let cg_25 = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"format\":\"date-time\",\"minLength\":25,\"maxLength\":25}",
+  ).unwrap()
+  assert_eq(cg_25.matches("\"2026-12-09T19:10:33+08:00\""), true)
+  assert_eq(cg_25.matches("\"2026-12-09T19:10:33.1234Z\""), true)
+  assert_eq(cg_25.matches("\"2026-12-09T19:10:33Z\""), false)
+  assert_eq(cg_25.matches("\"2026-12-09T19:10:33.1+08:00\""), false)
+
+  // [26, 26] -> exact len 26: ONLY .dddddZ (offset without frac is 25, with frac >= 27)
+  let cg_26 = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"format\":\"date-time\",\"minLength\":26,\"maxLength\":26}",
+  ).unwrap()
+  assert_eq(cg_26.matches("\"2026-12-09T19:10:33.12345Z\""), true)
+  assert_eq(cg_26.matches("\"2026-12-09T19:10:33+08:00\""), false)
+  assert_eq(cg_26.matches("\"2026-12-09T19:10:33.1+08:00\""), false)
+
+  // Unsatisfiable date-time lengths: maxLength 19, or exact length 21 (impossible in RFC 3339)
+  for
+    bad in [
+      "{\"type\":\"string\",\"format\":\"date-time\",\"maxLength\":19}", "{\"type\":\"string\",\"format\":\"date-time\",\"minLength\":21,\"maxLength\":21}",
+    ] {
+    match @moon-gbnf.compile_json_schema(bad) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+      _ =>
+        abort(
+          "Expected UnsupportedSchema for unsatisfiable date-time+length: \{bad}",
+        )
+    }
+  }
+}
+
+///|
+test "format email with nontrivial minLength/maxLength fails closed (never silently drops length)" {
+  // Vacuous minLength <= 6 with no maxLength is lossless (all fmt-email matches have len >= 6)
+  let cg_ok = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"format\":\"email\",\"minLength\":6}",
+  ).unwrap()
+  assert_eq(cg_ok.matches("\"a@b.co\""), true)
+  assert_eq(cg_ok.matches("\"alice@example.com\""), true)
+
+  // Nontrivial length bounds on email MUST fail closed (direct, $ref sibling, and allOf)
+  for
+    bad in [
+      "{\"type\":\"string\",\"format\":\"email\",\"maxLength\":5}", "{\"type\":\"string\",\"format\":\"email\",\"maxLength\":12}",
+      "{\"type\":\"string\",\"format\":\"email\",\"minLength\":10}", "{\"type\":\"string\",\"format\":\"email\",\"minLength\":8,\"maxLength\":20}",
+      "{\"$defs\":{\"Email\":{\"type\":\"string\",\"format\":\"email\"}},\"$ref\":\"#/$defs/Email\",\"maxLength\":12}",
+      "{\"allOf\":[{\"type\":\"string\",\"format\":\"email\"},{\"maxLength\":12}]}",
+    ] {
+    match @moon-gbnf.compile_json_schema(bad) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+      _ =>
+        abort("Expected fail-closed UnsupportedSchema for email+length: \{bad}")
+    }
+  }
+}
+
+///|
+test "token mask enforces format date-time + maxLength without leaking overlong suffixes" {
+  let schema =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "ts": { "type": "string", "format": "date-time", "maxLength": 20 }
+    #|  },
+    #|  "required": ["ts"],
+    #|  "additionalProperties": false
+    #|}
+  let cg = @moon-gbnf.compile_json_schema(schema).unwrap()
+  let vocab : Array[String] = [
+    "<eos>", "{\"ts\": \"2026-12-09T19:10:33", "Z\"", "+08:00\"", ".123Z\"", "}",
+  ]
+  let matcher = @moon-gbnf.GrammarState::new(cg)
+  assert_eq(matcher.allowed_token_ids(vocab, eos_token_id=0), [1])
+  assert_eq(matcher.accept_str(vocab[1]), true)
+  // Only "Z\"" (id 2, total len 20) is permitted; "+08:00\"" (len 25) and ".123Z\"" (len 24) MUST be masked out!
+  assert_eq(matcher.allowed_token_ids(vocab, eos_token_id=0), [2])
+  assert_eq(matcher.accept_str(vocab[2]), true)
+  assert_eq(matcher.allowed_token_ids(vocab, eos_token_id=0), [5])
+  assert_eq(matcher.accept_str(vocab[5]), true)
+  assert_eq(matcher.is_complete(), true)
+  assert_eq(matcher.allowed_token_ids(vocab, eos_token_id=0), [0])
+}
+
+///|
+test "const/enum with format + length filters strictly and untyped multi-group fails closed" {
+  // Finite enum with format: email + maxLength: 10 keeps only valid <=10 emails
+  let cg_enum = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"format\":\"email\",\"maxLength\":10,\"enum\":[\"a@b.co\",\"alice@example.com\",\"not-an-email\"]}",
+  ).unwrap()
+  assert_eq(cg_enum.matches("\"a@b.co\""), true)
+  assert_eq(cg_enum.matches("\"alice@example.com\""), false)
+  assert_eq(cg_enum.matches("\"not-an-email\""), false)
+
+  // Overlong const with format: email + maxLength: 10 MUST be rejected
+  match
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"string\",\"format\":\"email\",\"maxLength\":10,\"const\":\"alice@example.com\"}",
+    ) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+    _ => abort("Expected const violating format+maxLength to be rejected")
+  }
+
+  // Untyped schema mixing keywords from multiple JSON types fails closed
+  match
+    @moon-gbnf.compile_json_schema(
+      "{\"properties\":{\"a\":{\"type\":\"integer\"}},\"minLength\":5}",
+    ) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+    _ => abort("Expected untyped multi-group schema to fail closed")
+  }
+
+  // Legacy Draft-07 additionalItems fails closed
+  match
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"array\",\"additionalItems\":false}",
+    ) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+    _ => abort("Expected additionalItems to fail closed")
+  }
+}

@@ -297,6 +297,97 @@ fn is_enforced_format(fmt : String) -> Bool {
 }
 
 ///|
+fn len_in_bounds(n : Int32, lo : Int32, max_len : Int32?) -> Bool {
+  if n < lo {
+    return false
+  }
+  match max_len {
+    None => true
+    Some(hi) => n <= hi
+  }
+}
+
+///|
+/// Compile RFC 3339 `date-time` intersected with exact `[lo, max_len]` code-point length bounds.
+///
+/// Length anatomy of `fmt-datetime`:
+/// - `YYYY-MM-DDTHH:MM:SS` = 19 chars
+/// - `...Z` (no fractional seconds) = 20 chars
+/// - `....[0-9]{f}Z` (`f >= 1`) = `21 + f` chars (`>= 22`)
+/// - `...[+-]HH:MM` (no fractional seconds) = 25 chars
+/// - `....[0-9]{f}[+-]HH:MM` (`f >= 1`) = `26 + f` chars (`>= 27`)
+fn SchemaCompiler::compile_datetime_with_length(
+  self : SchemaCompiler,
+  lo : Int32,
+  max_len : Int32?,
+  name_hint : String,
+) -> Result[String, SchemaError] {
+  let dt_base = "[0-9]{4} \"-\" (\"0\" [1-9] | \"1\" [0-2]) \"-\" (\"0\" [1-9] | [12] [0-9] | \"3\" [01]) \"T\" ([01] [0-9] | \"2\" [0-3]) \":\" [0-5] [0-9] \":\" [0-5] [0-9]"
+  let dt_tz_off = "[+-] ([01] [0-9] | \"2\" [0-3]) \":\" [0-5] [0-9]"
+  let suffixes : Array[String] = []
+  // 1. Z without fractional seconds (length 20)
+  if len_in_bounds(20, lo, max_len) {
+    suffixes.push("\"Z\"")
+  }
+  // 2. Z with fractional seconds (length 21 + f, f >= 1)
+  let z_f_lo : Int32 = if lo - 21 > 1 { lo - 21 } else { 1 }
+  let z_f_hi : Int32? = match max_len {
+    None => None
+    Some(hi) => Some(hi - 21)
+  }
+  let z_frac_ok = match z_f_hi {
+    None => true
+    Some(h) => z_f_lo <= h
+  }
+  if z_frac_ok {
+    let q = format_quant(z_f_lo, z_f_hi)
+    suffixes.push("\".\" [0-9]\{q} \"Z\"")
+  }
+  // 3. Offset without fractional seconds (length 25)
+  if len_in_bounds(25, lo, max_len) {
+    suffixes.push(dt_tz_off)
+  }
+  // 4. Offset with fractional seconds (length 26 + f, f >= 1)
+  let o_f_lo : Int32 = if lo - 26 > 1 { lo - 26 } else { 1 }
+  let o_f_hi : Int32? = match max_len {
+    None => None
+    Some(hi) => Some(hi - 26)
+  }
+  let o_frac_ok = match o_f_hi {
+    None => true
+    Some(h) => o_f_lo <= h
+  }
+  if o_frac_ok {
+    let q = format_quant(o_f_lo, o_f_hi)
+    suffixes.push("\".\" [0-9]\{q} \{dt_tz_off}")
+  }
+  if suffixes.length() == 0 {
+    return Err(
+      UnsupportedSchema(
+        "unsatisfiable: format 'date-time' has no valid value matching minLength/maxLength",
+      ),
+    )
+  }
+  let tail = if suffixes.length() == 1 {
+    suffixes[0]
+  } else {
+    let buf = StringBuilder()
+    buf.write_char('(')
+    for i = 0; i < suffixes.length(); i = i + 1 {
+      if i > 0 {
+        buf.write_string(" | ")
+      }
+      buf.write_string(suffixes[i])
+    }
+    buf.write_char(')')
+    buf.to_string()
+  }
+  let rule_name = self.fresh_name("\{name_hint}-datetime")
+  let _ = self.add_rule(rule_name, "\"\\\"\" \{dt_base} \{tail} \"\\\"\" ws")
+  Ok(rule_name)
+}
+
+///|
 fn SchemaCompiler::compile_string(
   self : SchemaCompiler,
   obj : Map[String, Json],
@@ -340,6 +431,13 @@ fn SchemaCompiler::compile_string(
   }
   match fmt_opt {
     Some("date") => {
+      if !len_in_bounds(10, lo, max_len) {
+        return Err(
+          UnsupportedSchema(
+            "unsatisfiable: format 'date' has fixed length 10, incompatible with minLength/maxLength",
+          ),
+        )
+      }
       if !self.used_primitives.contains("fmt-date") {
         self.used_primitives["fmt-date"] = true
         let _ = self.add_rule(
@@ -349,6 +447,13 @@ fn SchemaCompiler::compile_string(
       return Ok("fmt-date")
     }
     Some("uuid") => {
+      if !len_in_bounds(36, lo, max_len) {
+        return Err(
+          UnsupportedSchema(
+            "unsatisfiable: format 'uuid' has fixed length 36, incompatible with minLength/maxLength",
+          ),
+        )
+      }
       if !self.used_primitives.contains("fmt-uuid") {
         self.used_primitives["fmt-uuid"] = true
         let _ = self.add_rule(
@@ -358,15 +463,34 @@ fn SchemaCompiler::compile_string(
       return Ok("fmt-uuid")
     }
     Some("date-time") => {
-      if !self.used_primitives.contains("fmt-datetime") {
-        self.used_primitives["fmt-datetime"] = true
-        let _ = self.add_rule(
-          "fmt-datetime", "\"\\\"\" [0-9]{4} \"-\" (\"0\" [1-9] | \"1\" [0-2]) \"-\" (\"0\" [1-9] | [12] [0-9] | \"3\" [01]) \"T\" ([01] [0-9] | \"2\" [0-3]) \":\" [0-5] [0-9] \":\" [0-5] [0-9] (\".\" [0-9]+)? (\"Z\" | [+-] ([01] [0-9] | \"2\" [0-3]) \":\" [0-5] [0-9]) \"\\\"\" ws",
-        )
+      if lo <= 20 && max_len is None {
+        if !self.used_primitives.contains("fmt-datetime") {
+          self.used_primitives["fmt-datetime"] = true
+          let _ = self.add_rule(
+            "fmt-datetime", "\"\\\"\" [0-9]{4} \"-\" (\"0\" [1-9] | \"1\" [0-2]) \"-\" (\"0\" [1-9] | [12] [0-9] | \"3\" [01]) \"T\" ([01] [0-9] | \"2\" [0-3]) \":\" [0-5] [0-9] \":\" [0-5] [0-9] (\".\" [0-9]+)? (\"Z\" | [+-] ([01] [0-9] | \"2\" [0-3]) \":\" [0-5] [0-9]) \"\\\"\" ws",
+          )
+        }
+        return Ok("fmt-datetime")
       }
-      return Ok("fmt-datetime")
+      return self.compile_datetime_with_length(lo, max_len, name_hint)
     }
     Some("email") => {
+      match max_len {
+        Some(hi) if hi < 6 =>
+          return Err(
+            UnsupportedSchema(
+              "unsatisfiable: format 'email' has minimum length 6, incompatible with maxLength",
+            ),
+          )
+        _ => ()
+      }
+      if lo > 6 || max_len is Some(_) {
+        return Err(
+          UnsupportedSchema(
+            "combining 'format' 'email' with 'minLength'/'maxLength' cannot be compiled losslessly to pure GBNF (fail-closed)",
+          ),
+        )
+      }
       if !self.used_primitives.contains("fmt-email") {
         self.used_primitives["fmt-email"] = true
         let _ = self.add_rule(
@@ -2019,36 +2143,70 @@ fn validate_json_against_schema(
     None => ()
   }
   match val {
-    String(_) =>
-      if m.contains("minLength") ||
-        m.contains("maxLength") ||
-        m.contains("format") ||
-        m.contains("pattern") {
-        let str_doc : Map[String, Json] = Map([("type", Json::string("string"))])
-        match m.get("minLength") {
-          Some(v) => str_doc["minLength"] = v
-          None => ()
+    String(s) => {
+      let min_len = match parse_non_neg_int_opt(m, "minLength") {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let max_len = match parse_non_neg_int_opt(m, "maxLength") {
+        Ok(v) => v
+        Err(e) => return Err(e)
+      }
+      let lo = min_len.unwrap_or(0)
+      match max_len {
+        Some(hi) if hi < lo =>
+          return Err(
+            UnsupportedSchema("maxLength cannot be smaller than minLength"),
+          )
+        _ => ()
+      }
+      if min_len is Some(_) || max_len is Some(_) {
+        let mut cp_len : Int32 = 0
+        for _ in s {
+          cp_len += 1
         }
-        match m.get("maxLength") {
-          Some(v) => str_doc["maxLength"] = v
-          None => ()
-        }
-        match m.get("format") {
-          Some(v) => str_doc["format"] = v
-          None => ()
-        }
-        match m.get("pattern") {
-          Some(v) => str_doc["pattern"] = v
-          None => ()
-        }
-        let cg = match compile_json_schema(Json::object(str_doc).stringify()) {
-          Ok(c) => c
-          Err(e) => return Err(e)
-        }
-        if !cg.matches(val.stringify()) {
+        if !len_in_bounds(cp_len, lo, max_len) {
           return Ok(false)
         }
       }
+      match m.get("format") {
+        None => ()
+        Some(String(fmt)) =>
+          if is_enforced_format(fmt) {
+            let fmt_doc : Map[String, Json] = Map([
+              ("type", Json::string("string")),
+              ("format", Json::string(fmt)),
+            ])
+            let cg = match
+              compile_json_schema(Json::object(fmt_doc).stringify()) {
+              Ok(c) => c
+              Err(e) => return Err(e)
+            }
+            if !cg.matches(val.stringify()) {
+              return Ok(false)
+            }
+          }
+        Some(_) => return Err(UnsupportedSchema("'format' must be a string"))
+      }
+      match m.get("pattern") {
+        None => ()
+        Some(String(pat)) => {
+          let pat_doc : Map[String, Json] = Map([
+            ("type", Json::string("string")),
+            ("pattern", Json::string(pat)),
+          ])
+          let cg = match
+            compile_json_schema(Json::object(pat_doc).stringify()) {
+            Ok(c) => c
+            Err(e) => return Err(e)
+          }
+          if !cg.matches(val.stringify()) {
+            return Ok(false)
+          }
+        }
+        Some(_) => return Err(UnsupportedSchema("'pattern' must be a string"))
+      }
+    }
     Number(n, repr~) => {
       let cand_b : NumBound = { val: n, repr, excl: false, }
       let d4_ex_min = m.get("exclusiveMinimum") == Some(Json::boolean(true))
@@ -3311,26 +3469,50 @@ fn SchemaCompiler::compile_object_or_type(
       Ok(rule_name)
     }
     None => {
-      if obj.contains("properties") ||
+      let has_obj = obj.contains("properties") ||
         obj.contains("required") ||
-        obj.contains("additionalProperties") {
-        return self.compile_object(obj, name_hint)
-      }
-      if obj.contains("items") ||
+        obj.contains("additionalProperties")
+      let has_arr = obj.contains("items") ||
         obj.contains("minItems") ||
-        obj.contains("maxItems") {
-        return self.compile_array(obj, name_hint)
-      }
-      if obj.contains("pattern") ||
+        obj.contains("maxItems")
+      let has_str = obj.contains("pattern") ||
         obj.contains("format") ||
         obj.contains("minLength") ||
-        obj.contains("maxLength") {
-        return self.compile_string(obj, name_hint)
-      }
-      if obj.contains("minimum") ||
+        obj.contains("maxLength")
+      let has_num = obj.contains("minimum") ||
         obj.contains("maximum") ||
         obj.contains("exclusiveMinimum") ||
-        obj.contains("exclusiveMaximum") {
+        obj.contains("exclusiveMaximum")
+      let mut groups : Int32 = 0
+      if has_obj {
+        groups += 1
+      }
+      if has_arr {
+        groups += 1
+      }
+      if has_str {
+        groups += 1
+      }
+      if has_num {
+        groups += 1
+      }
+      if groups > 1 {
+        return Err(
+          UnsupportedSchema(
+            "untyped schema combines constraints from multiple JSON types; specify explicit 'type'",
+          ),
+        )
+      }
+      if has_obj {
+        return self.compile_object(obj, name_hint)
+      }
+      if has_arr {
+        return self.compile_array(obj, name_hint)
+      }
+      if has_str {
+        return self.compile_string(obj, name_hint)
+      }
+      if has_num {
         return Err(
           UnsupportedSchema(
             "numeric range bounds require explicit '\"type\": \"integer\"'",

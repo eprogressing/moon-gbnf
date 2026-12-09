@@ -2,6 +2,17 @@
 
 All notable changes to `eprogressing/moon-gbnf` are documented in this file.
 
+## [0.1.5] - 2026-12-09
+
+### Fixed & Hardened
+- **Strict lossless & fail-closed enforcement for `format` + `minLength`/`maxLength` combinations (`json_schema.mbt`)**:
+  - `format: "date"` (fixed length `10`) and `format: "uuid"` (fixed length `36`) now verify `[minLength, maxLength]` compatibility and fail closed with `SchemaError::UnsupportedSchema` whenever length bounds are unsatisfiable (e.g., `date` with `minLength: 11` or `maxLength: 9`), instead of silently ignoring length keywords.
+  - `format: "date-time"` + `minLength`/`maxLength` now compiles **losslessly** to exact length-bounded RFC 3339 GBNF (`compile_datetime_with_length`), accurately distinguishing `Z` (`20` / `21+f`) vs `±HH:MM` (`25` / `26+f`) lengths and rejecting unsatisfiable ranges (`maxLength < 20` or `[21, 21]`).
+  - `format: "email"` (minimum length `6`) now accepts only vacuous `minLength <= 6` without `maxLength`, rejects unsatisfiable `maxLength < 6`, and **fails closed** (`SchemaError::UnsupportedSchema`) on any nontrivial `minLength > 6` or `maxLength` bound (both directly and via `$ref`/`allOf`), ensuring token masks never leak overlong emails.
+- **Exact code-point string validation for finite `const`/`enum` (`validate_json_against_schema`)**: checks Unicode code-point `minLength`/`maxLength`, enforced `format`, and `pattern` independently so finite `const`/`enum` schemas filter accurately without silently ignoring length.
+- **Additional fail-closed guards**: untyped schemas mixing constraints across multiple JSON type families (e.g., `properties` + `minLength` without `type`) and legacy Draft-07 `additionalItems` now explicitly return `SchemaError::UnsupportedSchema`.
+- **Rebuilt Playground bridge & expanded tests**: refreshed `web/vendor/playground_bridge.js` and added unit + token-mask tests covering all `format` + length combinations (`190` unit tests across `wasm-gc`/`native`/`js`).
+
 ## [0.1.4] - 2026-12-07
 
 ### Fixed & Improved
