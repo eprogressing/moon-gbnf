@@ -287,8 +287,54 @@ pub fn compile_gbnf_playground(gbnf : String) -> String {
 }
 
 ///|
+fn decoder_mode_name(mode : @gbnf.DecoderMode) -> String {
+  match mode {
+    PureGbnf => "layer1_pure_gbnf"
+    StatefulLayer2 => "layer2_stateful"
+  }
+}
+
+///|
+/// Validate a JSON `instance` string against a JSON Schema Draft 2020-12 `schema`
+/// string for the Playground, returning a JSON string
+/// `{ ok, valid, errors: [{ instance_path, schema_path, keyword, message }], error }`.
+#export_name("validate_draft2020_playground")
+pub fn validate_draft2020_playground(
+  schema : String,
+  instance : String,
+  format_assertion : Bool,
+) -> String {
+  let root : Map[String, Json] = Map([])
+  match @gbnf.validate_draft2020_12(schema, instance, format_assertion~) {
+    Ok(res) => {
+      let errs : Array[Json] = []
+      for d in res.errors {
+        let em : Map[String, Json] = Map([])
+        em["instance_path"] = Json::string(d.instance_path)
+        em["schema_path"] = Json::string(d.schema_path)
+        em["keyword"] = Json::string(d.keyword)
+        em["message"] = Json::string(d.message)
+        errs.push(Json::object(em))
+      }
+      root["ok"] = Json::boolean(true)
+      root["valid"] = Json::boolean(res.valid)
+      root["errors"] = Json::array(errs)
+      root["error"] = Json::null()
+    }
+    Err(e) => {
+      root["ok"] = Json::boolean(false)
+      root["valid"] = Json::boolean(false)
+      root["errors"] = Json::array([])
+      root["error"] = Json::string("\{e}")
+    }
+  }
+  Json::object(root).stringify()
+}
+
+///|
 /// Compile a JSON Schema string to GBNF, validate the generated grammar, and
-/// return a JSON string `{ ok, gbnf, errors, rules }`.
+/// probe dual-layer `SchemaDecoder` routing, returning a JSON string
+/// `{ ok, gbnf, errors, rules, layer2_supported, decoder_mode, domain_gbnf }`.
 #export_name("compile_schema_playground")
 pub fn compile_schema_playground(schema : String) -> String {
   let root : Map[String, Json] = Map([])
@@ -315,6 +361,27 @@ pub fn compile_schema_playground(schema : String) -> String {
           root["rules"] = Json::array(rules)
         }
       }
+  }
+  match @gbnf.SchemaDecoder::new(schema) {
+    Ok(dec) => {
+      let dec_mode = dec.mode()
+      root["layer2_supported"] = Json::boolean(true)
+      root["decoder_mode"] = Json::string(decoder_mode_name(dec_mode))
+      let domain_gbnf = match dec_mode {
+        StatefulLayer2 =>
+          match @gbnf.parse_json_exact(schema) {
+            Ok(doc) => @gbnf.build_layer2_domain_gbnf(doc)
+            Err(_) => ""
+          }
+        PureGbnf => ""
+      }
+      root["domain_gbnf"] = Json::string(domain_gbnf)
+    }
+    Err(_) => {
+      root["layer2_supported"] = Json::boolean(false)
+      root["decoder_mode"] = Json::string("invalid")
+      root["domain_gbnf"] = Json::string("")
+    }
   }
   Json::object(root).stringify()
 }
@@ -409,61 +476,29 @@ fn step_error_response(message : String) -> String {
   root["masked_tokens"] = Json::array([])
   root["allowed_token_ids"] = Json::array([])
   root["eos_token_id"] = Json::number(-1.0)
+  root["decoder_mode"] = Json::string("invalid")
+  root["layer2_error"] = Json::null()
+  root["eos_block_reason"] = Json::null()
   root["error"] = Json::string(message)
   Json::object(root).stringify()
 }
 
 ///|
-/// Compile a GBNF grammar or JSON Schema, step incrementally character-by-character
-/// over `text`, and return allowed character ranges and vocabulary token masks as JSON.
-#export_name("step_decode_playground")
-pub fn step_decode_playground(
-  source : String,
-  mode : String,
-  text : String,
-  vocab_json : String,
+fn build_step_response(
+  accepted : Bool,
+  valid_prefix_len : Int32,
+  rejection_index : Int32,
+  is_complete : Bool,
+  active_stacks : Int32,
+  ranges : Array[@gbnf.CharRange],
+  vocab : Array[String],
+  mask : Array[Bool],
+  eos_token_id : Int32,
+  decoder_mode : String,
+  layer2_err : Json,
+  eos_block_reason : Json,
+  step_err : Json,
 ) -> String {
-  let compiled = match mode {
-    "gbnf" =>
-      match @gbnf.compile(source) {
-        Ok(cg) => cg
-        Err(ce) => return step_error_response("\{ce}")
-      }
-    "schema" | "json_schema" =>
-      match @gbnf.compile_json_schema(source) {
-        Ok(cg) => cg
-        Err(se) => return step_error_response("\{se}")
-      }
-    _ =>
-      return step_error_response(
-        "Unsupported mode '\{mode}': expected 'gbnf' or 'schema'",
-      )
-  }
-  let (vocab, eos_token_id) = match parse_vocab_json(vocab_json) {
-    Ok(v) => v
-    Err(msg) => return step_error_response(msg)
-  }
-  let state = @gbnf.GrammarState::new(compiled)
-  let mut valid_prefix_len : Int32 = 0
-  let mut accepted = true
-  let mut rejection_index : Int32 = -1
-  let mut step_err : Json = Json::null()
-  for c in text {
-    if state.accept_char(c) {
-      valid_prefix_len += 1
-    } else {
-      accepted = false
-      rejection_index = valid_prefix_len
-      let desc = format_single_codepoint(c.to_int())
-      step_err = Json::string(
-        "Rejected character \{desc} at index \{valid_prefix_len}",
-      )
-      break
-    }
-  }
-  let is_complete = accepted && state.is_complete()
-  let active_stacks = state.active_stack_count()
-  let ranges = state.allowed_ranges()
   let ranges_json : Array[Json] = []
   for r in ranges {
     let rm : Map[String, Json] = Map([])
@@ -472,7 +507,6 @@ pub fn step_decode_playground(
     ranges_json.push(Json::object(rm))
   }
   let next_chars_preview = format_allowed_ranges(ranges)
-  let mask = state.mask_vocab(vocab, eos_token_id~)
   let masked_tokens_json : Array[Json] = []
   let allowed_ids_json : Array[Json] = []
   for i = 0; i < vocab.length(); i = i + 1 {
@@ -498,6 +532,154 @@ pub fn step_decode_playground(
   root["masked_tokens"] = Json::array(masked_tokens_json)
   root["allowed_token_ids"] = Json::array(allowed_ids_json)
   root["eos_token_id"] = Json::number(eos_token_id.to_double())
+  root["decoder_mode"] = Json::string(decoder_mode)
+  root["layer2_error"] = layer2_err
+  root["eos_block_reason"] = eos_block_reason
   root["error"] = step_err
   Json::object(root).stringify()
+}
+
+///|
+/// Compile a GBNF grammar or JSON Schema (supporting automatic Layer 1 / Layer 2
+/// routing via `SchemaDecoder`), step incrementally character-by-character over
+/// `text`, and return allowed character ranges, vocabulary token masks, and
+/// active decoder tier metadata as JSON.
+#export_name("step_decode_playground")
+pub fn step_decode_playground(
+  source : String,
+  mode : String,
+  text : String,
+  vocab_json : String,
+) -> String {
+  match mode {
+    "gbnf" => {
+      let compiled = match @gbnf.compile(source) {
+        Ok(cg) => cg
+        Err(ce) => return step_error_response("\{ce}")
+      }
+      let (vocab, eos_token_id) = match parse_vocab_json(vocab_json) {
+        Ok(v) => v
+        Err(msg) => return step_error_response(msg)
+      }
+      let state = @gbnf.GrammarState::new(compiled)
+      let mut valid_prefix_len : Int32 = 0
+      let mut accepted = true
+      let mut rejection_index : Int32 = -1
+      let mut step_err : Json = Json::null()
+      for c in text {
+        if state.accept_char(c) {
+          valid_prefix_len += 1
+        } else {
+          accepted = false
+          rejection_index = valid_prefix_len
+          let desc = format_single_codepoint(c.to_int())
+          step_err = Json::string(
+            "Rejected character \{desc} at index \{valid_prefix_len}",
+          )
+          break
+        }
+      }
+      let is_complete = accepted && state.is_complete()
+      let active_stacks = state.active_stack_count()
+      let ranges = state.allowed_ranges()
+      let mask = state.mask_vocab(vocab, eos_token_id~)
+      build_step_response(
+        accepted,
+        valid_prefix_len,
+        rejection_index,
+        is_complete,
+        active_stacks,
+        ranges,
+        vocab,
+        mask,
+        eos_token_id,
+        "gbnf",
+        Json::null(),
+        Json::null(),
+        step_err,
+      )
+    }
+    "schema" | "json_schema" | "schema_layer2" | "schema_strict_format" => {
+      let force_layer2 = mode == "schema_layer2"
+      let format_assertion = mode == "schema_strict_format"
+      let decoder = match
+        @gbnf.SchemaDecoder::new(source, format_assertion~, force_layer2~) {
+        Ok(d) => d
+        Err(se) => return step_error_response("\{se}")
+      }
+      let (vocab, eos_token_id) = match parse_vocab_json(vocab_json) {
+        Ok(v) => v
+        Err(msg) => return step_error_response(msg)
+      }
+      let dec_mode = decoder.mode()
+      let is_layer2 = dec_mode == @gbnf.DecoderMode::StatefulLayer2
+      let mut valid_prefix_len : Int32 = 0
+      let mut accepted = true
+      let mut rejection_index : Int32 = -1
+      let mut step_err : Json = Json::null()
+      let mut layer2_err : Json = Json::null()
+      for c in text {
+        if decoder.accept_char(c) {
+          valid_prefix_len += 1
+        } else {
+          accepted = false
+          rejection_index = valid_prefix_len
+          let desc = format_single_codepoint(c.to_int())
+          if is_layer2 {
+            match decoder.last_error() {
+              Some(reason) => {
+                layer2_err = Json::string(reason)
+                step_err = Json::string(
+                  "Rejected character \{desc} at index \{valid_prefix_len}: \{reason}",
+                )
+              }
+              None =>
+                step_err = Json::string(
+                  "Rejected character \{desc} at index \{valid_prefix_len}",
+                )
+            }
+          } else {
+            step_err = Json::string(
+              "Rejected character \{desc} at index \{valid_prefix_len}",
+            )
+          }
+          break
+        }
+      }
+      let is_complete = accepted && decoder.is_complete()
+      let mut eos_block_reason : Json = Json::null()
+      if accepted && !is_complete && is_layer2 {
+        match decoder.validate_current() {
+          Some(Ok(vr)) =>
+            if !vr.valid && vr.errors.length() > 0 {
+              let d = vr.errors[0]
+              eos_block_reason = Json::string("[\{d.keyword}] \{d.message}")
+            }
+          _ => ()
+        }
+      }
+      let active_stacks = decoder.active_stack_count()
+      let ranges = decoder.allowed_ranges()
+      let mask = decoder.mask_vocab(vocab, eos_token_id~)
+      build_step_response(
+        accepted,
+        valid_prefix_len,
+        rejection_index,
+        is_complete,
+        active_stacks,
+        ranges,
+        vocab,
+        mask,
+        eos_token_id,
+        decoder_mode_name(dec_mode),
+        layer2_err,
+        eos_block_reason,
+        step_err,
+      )
+    }
+    _ =>
+      step_error_response(
+        "Unsupported mode '\{mode}': expected 'gbnf', 'schema', 'schema_layer2', or 'schema_strict_format'",
+      )
+  }
 }

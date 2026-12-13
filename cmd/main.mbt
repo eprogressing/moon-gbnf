@@ -20,12 +20,14 @@ pub(all) enum CliCommand {
   Demo
   /// Parse, statically validate, and compile a GBNF grammar string.
   Validate(String)
+  /// Validate a JSON instance against a JSON Schema Draft 2020-12 schema.
+  ValidateJson(String, String, Bool)
   /// Compile a JSON Schema string into GBNF grammar text.
   Schema(String)
   /// Incrementally decode an input string against a GBNF grammar or JSON Schema.
-  Decode(String, String, Bool)
+  Decode(String, String, Bool, Bool, Bool)
   /// Compute allowed token IDs and character ranges for a prefix and JSON vocabulary.
-  Mask(String, String, String, Int32?, Bool)
+  Mask(String, String, String, Int32?, Bool, Bool, Bool)
   /// Run reproducible 32k / 64k / 128k pure-MoonBit benchmarks.
   Bench
   /// Print CLI usage and subcommand documentation.
@@ -182,6 +184,67 @@ pub fn parse_cli_args(args : Array[String]) -> Result[CliCommand, String] {
         )
     }
   }
+  if sub == "validate-json" {
+    let mut i = 1
+    let mut schema_src : String? = None
+    let mut instance_src : String? = None
+    let mut format_assertion = false
+    let mut after_sep = false
+    while i < args.length() {
+      let arg = args[i]
+      if !after_sep &&
+        (schema_src is None || instance_src is None) &&
+        arg == "--" {
+        after_sep = true
+        i += 1
+        continue
+      }
+      if !after_sep && schema_src is None && (arg == "--help" || arg == "-h") {
+        return Ok(Help)
+      }
+      if !after_sep && schema_src is None && (arg == "--file" || arg == "-f") {
+        return Err(file_flag_error())
+      }
+      if !after_sep && schema_src is None && arg == "--schema" {
+        if i + 1 >= args.length() {
+          return Err("--schema requires a JSON Schema string")
+        }
+        schema_src = Some(args[i + 1])
+        i += 2
+        continue
+      }
+      if (!after_sep || instance_src is Some(_)) && arg == "--format-assertion" {
+        format_assertion = true
+        i += 1
+        continue
+      }
+      match schema_src {
+        None => {
+          schema_src = Some(arg)
+          i += 1
+        }
+        Some(_) =>
+          match instance_src {
+            None => {
+              instance_src = Some(arg)
+              i += 1
+            }
+            Some(_) =>
+              return Err(
+                "unexpected extra argument for validate-json: '\{arg}'. Usage: moon run cmd -- validate-json <schema> <instance> [--format-assertion]",
+              )
+          }
+      }
+    }
+    match (schema_src, instance_src) {
+      (Some(schema), Some(instance)) =>
+        return Ok(ValidateJson(schema, instance, format_assertion))
+      _ =>
+        return Err(
+          "validate-json requires <schema> and <instance>.\nUsage: moon run cmd -- validate-json <schema> <instance> [--format-assertion]",
+        )
+    }
+  }
   if sub == "schema" {
     let mut i = 1
     let mut schema_src : String? = None
@@ -230,6 +293,8 @@ pub fn parse_cli_args(args : Array[String]) -> Result[CliCommand, String] {
     let mut i = 1
     let mut is_schema = false
     let mut mode_set = false
+    let mut force_layer2 = false
+    let mut format_assertion = false
     let mut source : String? = None
     let mut text : String? = None
     let mut after_sep = false
@@ -258,6 +323,24 @@ pub fn parse_cli_args(args : Array[String]) -> Result[CliCommand, String] {
         i += 2
         continue
       }
+      if (
+          (!after_sep && (source is None || (mode_set && text is None))) ||
+          text is Some(_)
+        ) &&
+        arg == "--layer2" {
+        force_layer2 = true
+        i += 1
+        continue
+      }
+      if (
+          (!after_sep && (source is None || (mode_set && text is None))) ||
+          text is Some(_)
+        ) &&
+        arg == "--format-assertion" {
+        format_assertion = true
+        i += 1
+        continue
+      }
       match source {
         None => {
           source = Some(arg)
@@ -271,16 +354,17 @@ pub fn parse_cli_args(args : Array[String]) -> Result[CliCommand, String] {
             }
             Some(_) =>
               return Err(
-                "unexpected extra argument for decode: '\{arg}'. Usage: moon run cmd -- decode [--gbnf <gbnf> | --schema <json>] <text>",
+                "unexpected extra argument for decode: '\{arg}'. Usage: moon run cmd -- decode [--gbnf <gbnf> | --schema <json>] <text> [--layer2] [--format-assertion]",
               )
           }
       }
     }
     match (source, text) {
-      (Some(src), Some(txt)) => return Ok(Decode(src, txt, is_schema))
+      (Some(src), Some(txt)) =>
+        return Ok(Decode(src, txt, is_schema, force_layer2, format_assertion))
       _ =>
         return Err(
-          "decode requires <grammar> and <text>.\nUsage: moon run cmd -- decode [--gbnf <gbnf> | --schema <json>] <text>",
+          "decode requires <grammar> and <text>.\nUsage: moon run cmd -- decode [--gbnf <gbnf> | --schema <json>] <text> [--layer2] [--format-assertion]",
         )
     }
   }
@@ -288,6 +372,8 @@ pub fn parse_cli_args(args : Array[String]) -> Result[CliCommand, String] {
     let mut i = 1
     let mut is_schema = false
     let mut mode_set = false
+    let mut force_layer2 = false
+    let mut format_assertion = false
     let mut source : String? = None
     let mut prefix : String? = None
     let mut vocab_json : String? = None
@@ -316,6 +402,24 @@ pub fn parse_cli_args(args : Array[String]) -> Result[CliCommand, String] {
         mode_set = true
         source = Some(args[i + 1])
         i += 2
+        continue
+      }
+      if (
+          (!after_sep && (source is None || (mode_set && prefix is None))) ||
+          vocab_json is Some(_)
+        ) &&
+        arg == "--layer2" {
+        force_layer2 = true
+        i += 1
+        continue
+      }
+      if (
+          (!after_sep && (source is None || (mode_set && prefix is None))) ||
+          vocab_json is Some(_)
+        ) &&
+        arg == "--format-assertion" {
+        format_assertion = true
+        i += 1
         continue
       }
       if ((!after_sep && source is None) || vocab_json is Some(_)) &&
@@ -349,7 +453,7 @@ pub fn parse_cli_args(args : Array[String]) -> Result[CliCommand, String] {
                 }
                 Some(_) =>
                   return Err(
-                    "unexpected extra argument for mask: '\{arg}'. Usage: moon run cmd -- mask [--gbnf <gbnf> | --schema <json>] <prefix> <vocab_json> [--eos <id>]",
+                    "unexpected extra argument for mask: '\{arg}'. Usage: moon run cmd -- mask [--gbnf <gbnf> | --schema <json>] <prefix> <vocab_json> [--eos <id>] [--layer2] [--format-assertion]",
                   )
               }
           }
@@ -357,10 +461,14 @@ pub fn parse_cli_args(args : Array[String]) -> Result[CliCommand, String] {
     }
     match (source, prefix, vocab_json) {
       (Some(src), Some(pfx), Some(vj)) =>
-        return Ok(Mask(src, pfx, vj, eos_override, is_schema))
+        return Ok(
+          Mask(
+            src, pfx, vj, eos_override, is_schema, force_layer2, format_assertion,
+          ),
+        )
       _ =>
         return Err(
-          "mask requires <grammar>, <prefix>, and <vocab_json>.\nUsage: moon run cmd -- mask [--gbnf <gbnf> | --schema <json>] <prefix> <vocab_json> [--eos <id>]",
+          "mask requires <grammar>, <prefix>, and <vocab_json>.\nUsage: moon run cmd -- mask [--gbnf <gbnf> | --schema <json>] <prefix> <vocab_json> [--eos <id>] [--layer2] [--format-assertion]",
         )
     }
   }
@@ -466,6 +574,14 @@ fn format_validation_errors(
     }
   }
   buf.to_string()
+}
+
+///|
+fn decoder_mode_line(mode : @gbnf.DecoderMode) -> String {
+  match mode {
+    PureGbnf => "MODE: Layer 1 (Pure GBNF)"
+    StatefulLayer2 => "MODE: Layer 2 (Stateful Draft 2020-12)"
+  }
 }
 
 ///|
@@ -665,17 +781,25 @@ fn run_help_output() -> String {
     #|Subcommands:
     #|  demo                                      Run the interactive structured-output & masking demo (default)
     #|  validate [--gbnf] <gbnf>                  Parse, statically validate, and compile inline GBNF grammar text
+    #|  validate-json <schema> <instance> [--format-assertion]
+    #|                                            Validate a JSON instance against a JSON Schema Draft 2020-12 schema
     #|  schema [--schema] <json_schema>           Compile a JSON Schema string into raw GBNF rules
-    #|  decode [--gbnf | --schema] <src> <text>   Incrementally decode <text> and verify completion
-    #|  mask [--gbnf | --schema] <src> <prefix> <vocab_json> [--eos <id>]
+    #|  decode [--gbnf | --schema] <src> <text> [--layer2] [--format-assertion]
+    #|                                            Incrementally decode <text> and verify completion
+    #|  mask [--gbnf | --schema] <src> <prefix> <vocab_json> [--eos <id>] [--layer2] [--format-assertion]
     #|                                            Compute allowed token IDs and char ranges after <prefix>
     #|  bench                                     Run 32k / 64k / 128k pure-MoonBit benchmark suite
     #|  help | --help | -h                        Show this help message
+    #|
+    #|Schema Decoder Options (for --schema):
+    #|  --layer2                                  Force Layer 2 (Stateful Draft 2020-12) decoder mode
+    #|  --format-assertion                        Enforce Draft 2020-12 format assertions (e.g. leap-year dates)
     #|
     #|Notes:
     #|  Because moon-gbnf uses zero FFI across wasm-gc, native, and js targets, pass inline
     #|  grammar/schema strings or use shell substitution:
     #|    moon run cmd -- validate "$(cat grammar.gbnf)"
+    #|    moon run cmd -- validate-json "$(cat schema.json)" "$(cat instance.json)"
     #|    moon run cmd -- schema "$(cat schema.json)"
   msg
 }
@@ -1029,80 +1153,212 @@ pub fn execute_cli(cmd : CliCommand) -> CliResult {
           }
         }
       }
+    ValidateJson(schema_text, instance_text, format_assertion) =>
+      match
+        @gbnf.validate_draft2020_12(
+          schema_text,
+          instance_text,
+          format_assertion~,
+        ) {
+        Err(e) =>
+          { exit_code: 1, stdout: "", stderr: "Draft202012Error: \{e}", }
+        Ok(res) =>
+          if res.valid {
+            {
+              exit_code: 0,
+              stdout: "VALID (Draft 2020-12, format_assertion=\{format_assertion})",
+              stderr: "",
+            }
+          } else {
+            let buf = StringBuilder()
+            buf.write_string(
+              "INVALID (Draft 2020-12, format_assertion=\{format_assertion}): \{res.errors.length()} error(s)",
+            )
+            for detail in res.errors {
+              buf.write_string(
+                "\n  - [\{detail.keyword}] instance_path=\"\{detail.instance_path}\" schema_path=\"\{detail.schema_path}\": \{detail.message}",
+              )
+            }
+            { exit_code: 1, stdout: "", stderr: buf.to_string(), }
+          }
+      }
     Schema(schema_text) =>
       match @gbnf.json_schema_to_gbnf(schema_text) {
         Ok(gbnf_text) => { exit_code: 0, stdout: gbnf_text, stderr: "", }
         Err(e) => { exit_code: 1, stdout: "", stderr: "SchemaError: \{e}", }
       }
-    Decode(source, text, is_schema) =>
-      match compile_source(source, is_schema) {
-        Err(err_msg) => { exit_code: 1, stdout: "", stderr: err_msg, }
-        Ok(cg) => {
-          let st = @gbnf.GrammarState::new(cg)
-          let mut steps = 0
-          let mut accepted = true
-          for c in text {
-            if st.accept_char(c) {
-              steps += 1
+    Decode(source, text, is_schema, force_layer2, format_assertion) =>
+      if is_schema {
+        match
+          @gbnf.SchemaDecoder::new(source, format_assertion~, force_layer2~) {
+          Err(e) => { exit_code: 1, stdout: "", stderr: "SchemaError: \{e}", }
+          Ok(dec) => {
+            let mode_line = decoder_mode_line(dec.mode())
+            let mut steps = 0
+            let mut accepted = true
+            for c in text {
+              if dec.accept_char(c) {
+                steps += 1
+              } else {
+                accepted = false
+                break
+              }
+            }
+            if accepted && dec.is_complete() {
+              {
+                exit_code: 0,
+                stdout: "\{mode_line}\nACCEPT: matched input (complete=true, steps=\{steps})",
+                stderr: "",
+              }
+            } else if accepted {
+              let preview = format_ranges_preview(dec.allowed_ranges())
+              let reason = match dec.validate_current() {
+                Some(Ok(res)) if !res.valid && res.errors.length() > 0 =>
+                  " (\{res.errors[0].keyword}: \{res.errors[0].message})"
+                _ => ""
+              }
+              {
+                exit_code: 1,
+                stdout: mode_line,
+                stderr: "REJECT (incomplete): matched prefix of \{steps} char(s)\{reason}, expected next \{preview}",
+              }
             } else {
-              accepted = false
-              break
+              let preview = format_ranges_preview(dec.allowed_ranges())
+              let reason = match dec.last_error() {
+                Some(msg) => " (\{msg})"
+                None => ""
+              }
+              {
+                exit_code: 1,
+                stdout: mode_line,
+                stderr: "REJECT: rejected at char index \{steps}\{reason}, expected next \{preview}",
+              }
             }
           }
-          if accepted && st.is_complete() {
-            {
-              exit_code: 0,
-              stdout: "ACCEPT: matched input (complete=true, steps=\{steps})",
-              stderr: "",
+        }
+      } else {
+        match compile_source(source, false) {
+          Err(err_msg) => { exit_code: 1, stdout: "", stderr: err_msg, }
+          Ok(cg) => {
+            let st = @gbnf.GrammarState::new(cg)
+            let mut steps = 0
+            let mut accepted = true
+            for c in text {
+              if st.accept_char(c) {
+                steps += 1
+              } else {
+                accepted = false
+                break
+              }
             }
-          } else if accepted {
-            let preview = format_ranges_preview(st.allowed_ranges())
-            {
-              exit_code: 1,
-              stdout: "",
-              stderr: "REJECT (incomplete): matched prefix of \{steps} char(s), expected next \{preview}",
-            }
-          } else {
-            let preview = format_ranges_preview(st.allowed_ranges())
-            {
-              exit_code: 1,
-              stdout: "",
-              stderr: "REJECT: rejected at char index \{steps}, expected next \{preview}",
+            if accepted && st.is_complete() {
+              {
+                exit_code: 0,
+                stdout: "ACCEPT: matched input (complete=true, steps=\{steps})",
+                stderr: "",
+              }
+            } else if accepted {
+              let preview = format_ranges_preview(st.allowed_ranges())
+              {
+                exit_code: 1,
+                stdout: "",
+                stderr: "REJECT (incomplete): matched prefix of \{steps} char(s), expected next \{preview}",
+              }
+            } else {
+              let preview = format_ranges_preview(st.allowed_ranges())
+              {
+                exit_code: 1,
+                stdout: "",
+                stderr: "REJECT: rejected at char index \{steps}, expected next \{preview}",
+              }
             }
           }
         }
       }
-    Mask(source, prefix, vocab_json, eos_override, is_schema) =>
-      match compile_source(source, is_schema) {
-        Err(err_msg) => { exit_code: 1, stdout: "", stderr: err_msg, }
-        Ok(cg) =>
-          match parse_vocab_json(vocab_json) {
-            Err(err_msg) => { exit_code: 1, stdout: "", stderr: err_msg, }
-            Ok((vocab, detected_eos)) => {
-              let eos_id = match eos_override {
-                Some(id) => id
-                None => detected_eos
-              }
-              let st = @gbnf.GrammarState::new(cg)
-              let mut steps = 0
-              for c in prefix {
-                if st.accept_char(c) {
-                  steps += 1
-                } else {
-                  let preview = format_ranges_preview(st.allowed_ranges())
-                  return {
-                    exit_code: 1,
-                    stdout: "",
-                    stderr: "REJECT: prefix rejected at char index \{steps}, expected next \{preview}",
+    Mask(
+      source,
+      prefix,
+      vocab_json,
+      eos_override,
+      is_schema,
+      force_layer2,
+      format_assertion,
+    ) =>
+      if is_schema {
+        match
+          @gbnf.SchemaDecoder::new(source, format_assertion~, force_layer2~) {
+          Err(e) => { exit_code: 1, stdout: "", stderr: "SchemaError: \{e}", }
+          Ok(dec) =>
+            match parse_vocab_json(vocab_json) {
+              Err(err_msg) => { exit_code: 1, stdout: "", stderr: err_msg, }
+              Ok((vocab, detected_eos)) => {
+                let eos_id = match eos_override {
+                  Some(id) => id
+                  None => detected_eos
+                }
+                let mode_line = decoder_mode_line(dec.mode())
+                let mut steps = 0
+                for c in prefix {
+                  if dec.accept_char(c) {
+                    steps += 1
+                  } else {
+                    let preview = format_ranges_preview(dec.allowed_ranges())
+                    let reason = match dec.last_error() {
+                      Some(msg) => " (\{msg})"
+                      None => ""
+                    }
+                    return {
+                      exit_code: 1,
+                      stdout: mode_line,
+                      stderr: "REJECT: prefix rejected at char index \{steps}\{reason}, expected next \{preview}",
+                    }
                   }
                 }
+                let allowed_ids = dec.allowed_token_ids(
+                  vocab,
+                  eos_token_id=eos_id,
+                )
+                let ranges_preview = format_ranges_preview(dec.allowed_ranges())
+                let out = "\{mode_line}\nMASK: complete=\{dec.is_complete()} eos_token_id=\{eos_id} allowed_count=\{allowed_ids.length()}/\{vocab.length()}\nallowed_token_ids: \{format_ids(allowed_ids)}\nallowed_ranges: \{ranges_preview}"
+                { exit_code: 0, stdout: out, stderr: "", }
               }
-              let allowed_ids = st.allowed_token_ids(vocab, eos_token_id=eos_id)
-              let ranges_preview = format_ranges_preview(st.allowed_ranges())
-              let out = "MASK: complete=\{st.is_complete()} eos_token_id=\{eos_id} allowed_count=\{allowed_ids.length()}/\{vocab.length()}\nallowed_token_ids: \{format_ids(allowed_ids)}\nallowed_ranges: \{ranges_preview}"
-              { exit_code: 0, stdout: out, stderr: "", }
             }
-          }
+        }
+      } else {
+        match compile_source(source, false) {
+          Err(err_msg) => { exit_code: 1, stdout: "", stderr: err_msg, }
+          Ok(cg) =>
+            match parse_vocab_json(vocab_json) {
+              Err(err_msg) => { exit_code: 1, stdout: "", stderr: err_msg, }
+              Ok((vocab, detected_eos)) => {
+                let eos_id = match eos_override {
+                  Some(id) => id
+                  None => detected_eos
+                }
+                let st = @gbnf.GrammarState::new(cg)
+                let mut steps = 0
+                for c in prefix {
+                  if st.accept_char(c) {
+                    steps += 1
+                  } else {
+                    let preview = format_ranges_preview(st.allowed_ranges())
+                    return {
+                      exit_code: 1,
+                      stdout: "",
+                      stderr: "REJECT: prefix rejected at char index \{steps}, expected next \{preview}",
+                    }
+                  }
+                }
+                let allowed_ids = st.allowed_token_ids(
+                  vocab,
+                  eos_token_id=eos_id,
+                )
+                let ranges_preview = format_ranges_preview(st.allowed_ranges())
+                let out = "MASK: complete=\{st.is_complete()} eos_token_id=\{eos_id} allowed_count=\{allowed_ids.length()}/\{vocab.length()}\nallowed_token_ids: \{format_ids(allowed_ids)}\nallowed_ranges: \{ranges_preview}"
+                { exit_code: 0, stdout: out, stderr: "", }
+              }
+            }
+        }
       }
     Bench => { exit_code: 0, stdout: run_bench_output(), stderr: "", }
   }

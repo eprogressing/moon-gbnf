@@ -116,6 +116,108 @@ export const PRESETS = {
       eos_token_id: 0,
     },
   },
+  "schema-l2-unique-multiple": {
+    mode: "schema",
+    vocabPreset: "preset-match",
+    source: JSON.stringify(
+      {
+        type: "array",
+        items: {
+          type: "number",
+          multipleOf: 0.25,
+        },
+        uniqueItems: true,
+        minItems: 2,
+        maxItems: 4,
+      },
+      null,
+      2,
+    ),
+    sample: "[0.25,0.5,1.25]",
+    vocab: {
+      tokens: [
+        "<eos>",
+        "[",
+        "0.25",
+        ",",
+        "0.5",
+        "1.25",
+        "0.25]",
+        "0.3]",
+        "0.5]",
+        "1.25]",
+        "]",
+      ],
+      eos_token_id: 0,
+    },
+  },
+  "schema-l2-overlapping-oneof": {
+    mode: "schema",
+    vocabPreset: "preset-match",
+    source: JSON.stringify(
+      {
+        type: "integer",
+        oneOf: [{ multipleOf: 3 }, { multipleOf: 5 }],
+      },
+      null,
+      2,
+    ),
+    sample: "9",
+    vocab: {
+      tokens: ["<eos>", "3", "5", "9", "10", "15", "153", "30"],
+      eos_token_id: 0,
+    },
+  },
+  "schema-l2-if-then-unevaluated": {
+    mode: "schema",
+    vocabPreset: "preset-match",
+    source: JSON.stringify(
+      {
+        type: "object",
+        properties: {
+          kind: { enum: ["card", "cash"] },
+        },
+        required: ["kind"],
+        if: {
+          properties: { kind: { const: "card" } },
+          required: ["kind"],
+        },
+        then: {
+          properties: {
+            last4: { type: "string", pattern: "^[0-9]{4}$" },
+          },
+          required: ["last4"],
+        },
+        else: {
+          properties: {
+            currency: { enum: ["USD", "EUR"] },
+          },
+          required: ["currency"],
+        },
+        unevaluatedProperties: false,
+      },
+      null,
+      2,
+    ),
+    sample: '{"kind":"card","last4":"4242"}',
+    vocab: {
+      tokens: [
+        "<eos>",
+        "{",
+        '"kind":',
+        '"card"',
+        '"cash"',
+        ",",
+        '"last4":',
+        '"4242"',
+        '"currency":',
+        '"USD"',
+        '"extra":1',
+        "}",
+      ],
+      eos_token_id: 0,
+    },
+  },
   "gbnf-arithmetic": {
     mode: "gbnf",
     vocabPreset: "arithmetic-vocab",
@@ -378,6 +480,7 @@ export function initPlayground({ document, bridge }) {
     presetSelect: document.getElementById("preset-select"),
     sourceGutter: document.getElementById("source-gutter"),
     sourceInput: document.getElementById("source-input"),
+    decoderTierBadge: document.getElementById("decoder-tier-badge"),
     compileStatus: document.getElementById("compile-status"),
     diagnosticsList: document.getElementById("diagnostics-list"),
     rulesList: document.getElementById("rules-list"),
@@ -402,10 +505,26 @@ export function initPlayground({ document, bridge }) {
     mode: "schema",
     presetId: "schema-regex-pattern",
     compileOk: false,
+    decoderTier: "layer1_pure_gbnf",
     eosTokenId: -1,
     lastCompile: null,
     lastDecode: null,
   };
+
+  function renderDecoderTier(tier) {
+    state.decoderTier = tier || "invalid";
+    if (!els.decoderTierBadge) return;
+    els.decoderTierBadge.setAttribute("data-tier", state.decoderTier);
+    if (state.decoderTier === "layer1_pure_gbnf") {
+      els.decoderTierBadge.textContent = "Layer 1 · Pure GBNF";
+    } else if (state.decoderTier === "layer2_stateful") {
+      els.decoderTierBadge.textContent = "Layer 2 · Stateful Draft 2020-12";
+    } else if (state.decoderTier === "gbnf") {
+      els.decoderTierBadge.textContent = "GBNF · Direct";
+    } else {
+      els.decoderTierBadge.textContent = "Invalid Definition";
+    }
+  }
 
   function setEngineReady() {
     if (els.engineStatus) {
@@ -494,11 +613,17 @@ export function initPlayground({ document, bridge }) {
 
       const sevBadge = document.createElement("span");
       sevBadge.className =
-        issue.severity === "warning"
-          ? "diag-badge diag-badge-warning"
-          : "diag-badge diag-badge-error";
+        issue.severity === "info"
+          ? "diag-badge diag-badge-info"
+          : issue.severity === "warning"
+            ? "diag-badge diag-badge-warning"
+            : "diag-badge diag-badge-error";
       sevBadge.textContent =
-        issue.severity === "warning" ? "WARNING" : "ERROR";
+        issue.severity === "info"
+          ? "INFO"
+          : issue.severity === "warning"
+            ? "WARNING"
+            : "ERROR";
       meta.appendChild(sevBadge);
 
       const codeBadge = document.createElement("span");
@@ -579,6 +704,7 @@ export function initPlayground({ document, bridge }) {
         els.activeStacksCount.textContent = "Active Stacks: 0";
       }
       if (els.decodeStepError) {
+        els.decodeStepError.setAttribute("data-kind", "error");
         els.decodeStepError.textContent =
           (res && res.error) || "Fix compilation errors to decode.";
       }
@@ -607,6 +733,10 @@ export function initPlayground({ document, bridge }) {
       return;
     }
 
+    if (res.decoder_mode) {
+      renderDecoderTier(res.decoder_mode);
+    }
+
     if (els.decodeStatusBadge) {
       if (!res.accepted) {
         els.decodeStatusBadge.setAttribute("data-status", "rejected");
@@ -626,7 +756,16 @@ export function initPlayground({ document, bridge }) {
     }
 
     if (els.decodeStepError) {
-      els.decodeStepError.textContent = res.error ? String(res.error) : "";
+      if (res.error) {
+        els.decodeStepError.setAttribute("data-kind", "error");
+        els.decodeStepError.textContent = String(res.error);
+      } else if (res.eos_block_reason) {
+        els.decodeStepError.setAttribute("data-kind", "eos-gate");
+        els.decodeStepError.textContent = `EOS gated: ${res.eos_block_reason}`;
+      } else {
+        els.decodeStepError.setAttribute("data-kind", "");
+        els.decodeStepError.textContent = "";
+      }
     }
 
     if (els.decodePrefixView) {
@@ -771,7 +910,25 @@ export function initPlayground({ document, bridge }) {
         : bridge.compile_gbnf_playground(source);
     const result = JSON.parse(raw);
     state.lastCompile = result;
-    state.compileOk = Boolean(result.ok);
+
+    const isSchemaMode = state.mode === "schema";
+    const layer2Upgraded = Boolean(
+      isSchemaMode &&
+        !result.ok &&
+        result.layer2_supported &&
+        result.decoder_mode === "layer2_stateful",
+    );
+    const layer2Active = Boolean(
+      isSchemaMode && result.decoder_mode === "layer2_stateful",
+    );
+    state.compileOk = Boolean(result.ok || layer2Upgraded);
+
+    const tier = isSchemaMode
+      ? result.decoder_mode || (result.ok ? "layer1_pure_gbnf" : "invalid")
+      : result.ok
+        ? "gbnf"
+        : "invalid";
+    renderDecoderTier(tier);
 
     const issues = Array.isArray(result.errors) ? result.errors : [];
     const errCount = issues.filter((i) => i.severity !== "warning").length;
@@ -779,7 +936,10 @@ export function initPlayground({ document, bridge }) {
 
     if (els.compileStatus) {
       els.compileStatus.setAttribute("data-ok", String(state.compileOk));
-      if (state.compileOk) {
+      els.compileStatus.setAttribute("data-layer", layer2Active ? "layer2" : "layer1");
+      if (layer2Active) {
+        els.compileStatus.textContent = "Layer 2 Active · Draft 2020-12";
+      } else if (state.compileOk) {
         const ruleCount = Array.isArray(result.rules) ? result.rules.length : 0;
         els.compileStatus.textContent =
           warnCount > 0
@@ -790,15 +950,54 @@ export function initPlayground({ document, bridge }) {
       }
     }
 
-    renderGutter(source, issues);
-    renderDiagnostics(issues);
-    renderRules(result.rules || [], issues);
+    if (layer2Upgraded) {
+      const l1Reason =
+        issues.length > 0 && issues[0].message
+          ? ` (Layer 1: ${issues[0].message})`
+          : "";
+      renderGutter(source, []);
+      renderDiagnostics([
+        {
+          severity: "info",
+          code: "Layer2Upgrade",
+          rule: "",
+          line: 0,
+          col: 0,
+          message: `Automatically upgraded to Layer 2 (Stateful Draft 2020-12 + Mid-Stream Pruning + <eos> gate)${l1Reason}`,
+        },
+      ]);
+      if (els.rulesList) {
+        clearElement(els.rulesList);
+        for (const label of ["Layer 2 · Draft 2020-12", "Static Domain GBNF", "Mid-Stream Pruning"]) {
+          const chip = document.createElement("span");
+          chip.className = "rule-chip is-layer2";
+          chip.textContent = label;
+          els.rulesList.appendChild(chip);
+        }
+      }
+      if (els.compiledGbnfPreview) {
+        const domainText =
+          result.domain_gbnf && result.domain_gbnf.length > 0
+            ? result.domain_gbnf
+            : "";
+        els.compiledGbnfPreview.textContent = [
+          "# Automatically upgraded to Layer 2 (Stateful Draft 2020-12 + Mid-Stream Pruning)",
+          "# Static JSON domain over-approximation GBNF paired with incremental JSON parser,",
+          "# sound mid-stream semantic pruning, and Draft 2020-12 <eos> completion gate:",
+          "",
+          domainText,
+        ].join("\n");
+      }
+    } else {
+      renderGutter(source, issues);
+      renderDiagnostics(issues);
+      renderRules(result.rules || [], issues);
 
-    if (els.compiledGbnfPreview) {
-      els.compiledGbnfPreview.textContent =
-        state.mode === "schema"
+      if (els.compiledGbnfPreview) {
+        els.compiledGbnfPreview.textContent = isSchemaMode
           ? result.gbnf || ""
           : result.formatted || "";
+      }
     }
 
     if (els.btnLoadSample) {

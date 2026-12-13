@@ -2,6 +2,28 @@
 
 All notable changes to `eprogressing/moon-gbnf` are documented in this file.
 
+## [0.2.0] - 2026-12-13
+
+### Added — Layer 2: Complete JSON Schema Draft 2020-12 Engine & Unified Dual-Layer `SchemaDecoder`
+- **Pure MoonBit arbitrary-precision decimals, ECMA-262 regex & strict RFC format engine (`decimal.mbt`, `ecma_regex.mbt`, `draft2020_format.mbt`)**:
+  - `DecNum`: zero-FFI arbitrary-precision decimal arithmetic over `moonbitlang/core/bigint` with exact JSON raw number preservation (`parse_json_exact`), `O(1)` `is_integer`, and `O(log d)` exact `is_multiple_of` (handling `0.0001`, `1e308`, `1e309`, and `bignum` with zero floating-point drift or OOM).
+  - Pure MoonBit zero-FFI ECMA-262 Unicode-mode (`/u`) regex engine (`ecma_regex_is_valid`, `ecma_regex_matches`) supporting non-BMP scalar values, surrogate pair escapes, Unicode property escapes `\p{...}`, lookahead/lookbehind, named groups, backreferences, and step-budget protection (`78/78` official `pattern` + `ecmascript-regex` + `non-bmp-regex` tests pass).
+  - Strict `validate_format_value` covering all 19 Draft 2020-12 formats including RFC 3339 calendar leap-year `date`, UTC-adjusted leap-second `time` / `date-time`, `duration`, `uuid`, `email`, `idn-email`, `ipv4`, `ipv6`, `hostname` / `idn-hostname` (RFC 3492 Punycode + IDNA2008), `uri` / `uri-reference` / `iri` / `iri-reference`, `uri-template` (RFC 6570), `json-pointer`, `relative-json-pointer`, and `regex` (`829/829` official format assertion cases pass), plus `unicode_codepoint_len`.
+- **RFC 3986 URI resolver, `$id`/`$anchor`/`$dynamicAnchor` resource registry & offline metaschemas (`draft2020_uri.mbt`)**:
+  - Full RFC 3986 §5.2 resolution, UTF-8 percent-decoding, RFC 6901 JSON Pointer (`resolve_rfc6901_pointer`), nested `$id` resource boundaries, and all 9 embedded Draft 2020-12 standard metaschemas (`https://json-schema.org/draft/2020-12/schema` and meta vocabularies) for 100% offline zero-FFI validation.
+- **Full JSON Schema Draft 2020-12 Validator (`draft2020_validator.mbt`)**:
+  - Public API: `Draft202012Error`, `ValidationDetail`, `Draft202012Result`, `Draft202012Validator` (`new`, `validate`, `validate_json`, `is_valid`), and `validate_draft2020_12`.
+  - Complete Core + Applicator + Validation + Unevaluated semantics including `$ref`, `$dynamicRef` / `$dynamicAnchor` dynamic scope stack (with §8.2.3.2 bookend rule), `$vocabulary`, arbitrary-overlap `oneOf`, `not`, `if`/`then`/`else`, `dependentRequired`/`dependentSchemas`, `patternProperties`, `propertyNames`, `prefixItems`, `contains`/`minContains`/`maxContains`, `uniqueItems`, `multipleOf`, and annotation-scoped `unevaluatedProperties` / `unevaluatedItems` (properly discarding annotations on failing branches and `not`).
+- **Official `JSON-Schema-Test-Suite (draft2020-12)` Zero-FFI Integration (`e2e/draft2020_12/`, MIT attribution in `licenses/LICENSE-JSON-Schema-Test-Suite-MIT.txt` & `THIRD_PARTY_LICENSES.md`)**:
+  - **67/67 official suite files (493 groups, 2,306/2,306 assertions — 100% PASS)** across `wasm-gc`, `native`, and `js`: all 39 required Draft 2020-12 files (1,210 cases), all 20 format annotation/assertion files (943 cases), and 8 core optional files (`bignum`, `float-overflow`, `non-bmp-regex`, `ecmascript-regex`, `format-assertion`, `dynamicRef`, `format-time`, `format-regex`; 153 cases).
+- **Unified Dual-Layer Constrained Decoder (`inc_json.mbt`, `schema_decoder.mbt`)**:
+  - Public API: `DecoderMode` (`PureGbnf | StatefulLayer2`) and `SchemaDecoder` (`new`, `mode`, `accept_char`, `accept_codepoint`, `accept_str`, `can_accept_codepoint`, `can_accept_str`, `is_complete`, `allowed_ranges`, `active_stack_count`, `mask_vocab`, `allowed_token_ids`, `clone`, `reset`, `matches`, `validate_current`, `last_error`).
+  - Automatically routes pure-CFG schemas to Layer 1 (`PureGbnf`) and transparently upgrades non-CFG / annotation-dependent schemas (or `force_layer2=true` / `remotes` / strict `format_assertion`) to Layer 2 (`StatefulLayer2`) with static-domain GBNF over-approximation, cloneable incremental JSON parser (`IncJsonState`), sound mid-stream semantic pruning (`uniqueItems`, `maxProperties`, `propertyNames`, `additionalProperties: false`, `multipleOf`, `not`, `dependentRequired`, `oneOf`, `if`/`then`/`else`, `unevaluatedProperties`), and strict `<eos>` validation gating.
+  - Preserves **100% backward compatibility** for Layer 1 `compile_json_schema` and `json_schema_to_gbnf` (all existing 190 unit tests + 288 E2E tests unchanged and green).
+- **CLI & Browser Playground Upgrades (`cmd/`, `playground_bridge/`, `web/`)**:
+  - CLI adds `validate-json <schema> <instance> [--format-assertion]` and upgrades `decode --schema` / `mask --schema` to dual-layer `SchemaDecoder` (with `--layer2` and `--format-assertion` flags and clear `MODE:` banner).
+  - Playground exposes `validate_draft2020_playground`, upgrades `step_decode_playground` to `SchemaDecoder`, adds a live `Layer 1 · Pure GBNF` / `Layer 2 · Stateful Draft 2020-12` tier badge, static domain GBNF display, and 3 Layer 2 interactive presets verified across all 5 suites including headless Chromium CDP.
+
 ## [0.1.5] - 2026-12-09
 
 ### Fixed & Hardened

@@ -1,0 +1,1919 @@
+///|
+/// Full JSON Schema Draft 2020-12 validator implementing Core, Applicator,
+/// Unevaluated, Validation, Format-Assertion/Annotation, and `$vocabulary`
+/// semantics in pure MoonBit 1.0.
+
+///|
+/// Errors raised while constructing or running a Draft 2020-12 validator.
+#derive(Debug, Eq)
+pub(all) enum Draft202012Error {
+  InvalidJson(String)
+  InvalidSchema(String)
+  UnresolvedRef(String)
+  InvalidRegex(String)
+}
+
+///|
+/// Format Draft 2020-12 validator errors for display.
+pub impl Show for Draft202012Error with fn output(self, logger) {
+  match self {
+    InvalidJson(msg) => logger.write_string("InvalidJson(\{msg})")
+    InvalidSchema(msg) => logger.write_string("InvalidSchema(\{msg})")
+    UnresolvedRef(msg) => logger.write_string("UnresolvedRef(\{msg})")
+    InvalidRegex(msg) => logger.write_string("InvalidRegex(\{msg})")
+  }
+}
+
+///|
+/// A single structured validation failure diagnostic.
+#derive(Debug, Eq)
+pub(all) struct ValidationDetail {
+  instance_path : String
+  schema_path : String
+  keyword : String
+  message : String
+}
+
+///|
+/// Format a validation detail diagnostic for display.
+pub impl Show for ValidationDetail with fn output(self, logger) {
+  logger.write_string(
+    "ValidationDetail(instance=\{self.instance_path}, schema=\{self.schema_path}, keyword=\{self.keyword}, message=\{self.message})",
+  )
+}
+
+///|
+/// Result of validating a JSON instance against a Draft 2020-12 schema.
+#derive(Debug, Eq)
+pub(all) struct Draft202012Result {
+  valid : Bool
+  errors : Array[ValidationDetail]
+}
+
+///|
+/// Format a validation result for display.
+pub impl Show for Draft202012Result with fn output(self, logger) {
+  logger.write_string(
+    "Draft202012Result(valid=\{self.valid}, errors=\{self.errors.length()})",
+  )
+}
+
+///|
+/// Compiled JSON Schema Draft 2020-12 validator with offline metaschema and
+/// remote schema registry.
+pub struct Draft202012Validator {
+  priv root_schema : Json
+  priv registry : SchemaRegistry
+  priv format_assertion : Bool
+}
+
+///|
+/// Active Draft 2020-12 vocabulary enablement flags for a schema resource.
+priv struct VocabConfig {
+  applicator : Bool
+  unevaluated : Bool
+  validation : Bool
+  format_assertion : Bool
+}
+
+///|
+/// Internal evaluation result carrying validity, diagnostics, and current-node
+/// annotations for `unevaluatedProperties` and `unevaluatedItems`.
+priv struct EvalResult {
+  valid : Bool
+  errors : Array[ValidationDetail]
+  evaluated_props : Map[String, Bool]
+  evaluated_items_all : Bool
+  evaluated_items_indices : Map[Int32, Bool]
+}
+
+///|
+/// Maximum recursive schema evaluation depth to guard against infinite `$ref` cycles.
+let draft2020_max_eval_depth : Int32 = 128
+
+///|
+let vocab_uri_core : String = "https://json-schema.org/draft/2020-12/vocab/core"
+
+///|
+let vocab_uri_applicator : String = "https://json-schema.org/draft/2020-12/vocab/applicator"
+
+///|
+let vocab_uri_unevaluated : String = "https://json-schema.org/draft/2020-12/vocab/unevaluated"
+
+///|
+let vocab_uri_validation : String = "https://json-schema.org/draft/2020-12/vocab/validation"
+
+///|
+let vocab_uri_meta_data : String = "https://json-schema.org/draft/2020-12/vocab/meta-data"
+
+///|
+let vocab_uri_format_annotation : String = "https://json-schema.org/draft/2020-12/vocab/format-annotation"
+
+///|
+let vocab_uri_format_assertion : String = "https://json-schema.org/draft/2020-12/vocab/format-assertion"
+
+///|
+let vocab_uri_content : String = "https://json-schema.org/draft/2020-12/vocab/content"
+
+///|
+fn is_known_draft2020_vocab(uri : String) -> Bool {
+  uri == vocab_uri_core ||
+  uri == vocab_uri_applicator ||
+  uri == vocab_uri_unevaluated ||
+  uri == vocab_uri_validation ||
+  uri == vocab_uri_meta_data ||
+  uri == vocab_uri_format_annotation ||
+  uri == vocab_uri_format_assertion ||
+  uri == vocab_uri_content
+}
+
+///|
+fn default_vocab_config(format_assertion : Bool) -> VocabConfig {
+  { applicator: true, unevaluated: true, validation: true, format_assertion, }
+}
+
+///|
+/// Resolve the active `VocabConfig` for a schema resource based on its `$schema`
+/// metaschema `$vocabulary` declaration, falling back to `fallback` if `$schema`
+/// is absent or declares no `$vocabulary`.
+fn resolve_resource_vocab(
+  registry : SchemaRegistry,
+  res_schema : Json,
+  global_format_assertion : Bool,
+  fallback : VocabConfig,
+) -> Result[VocabConfig, Draft202012Error] {
+  let meta_uri = match res_schema {
+    Object(obj) =>
+      match obj.get("$schema") {
+        Some(String(s)) => s
+        _ => return Ok(fallback)
+      }
+    _ => return Ok(fallback)
+  }
+  let meta_res = match registry.lookup_resource(meta_uri) {
+    Some(r) => r
+    None => return Ok(fallback)
+  }
+  let vocab_map = match meta_res.schema {
+    Object(meta_obj) =>
+      match meta_obj.get("$vocabulary") {
+        Some(Object(vm)) => vm
+        _ => return Ok(fallback)
+      }
+    _ => return Ok(fallback)
+  }
+  for uri, req in vocab_map {
+    if !is_known_draft2020_vocab(uri) {
+      match req {
+        True =>
+          return Err(
+            Draft202012Error::InvalidSchema(
+              "unsupported required vocabulary: \{uri}",
+            ),
+          )
+        _ => ()
+      }
+    }
+  }
+  Ok({
+    applicator: vocab_map.contains(vocab_uri_applicator),
+    unevaluated: vocab_map.contains(vocab_uri_unevaluated),
+    validation: vocab_map.contains(vocab_uri_validation),
+    format_assertion: global_format_assertion ||
+    vocab_map.contains(vocab_uri_format_assertion),
+  })
+}
+
+///|
+fn eval_ok_empty() -> EvalResult {
+  {
+    valid: true,
+    errors: [],
+    evaluated_props: Map([]),
+    evaluated_items_all: false,
+    evaluated_items_indices: Map([]),
+  }
+}
+
+///|
+fn eval_fail_one(
+  instance_path : String,
+  schema_path : String,
+  keyword : String,
+  message : String,
+) -> EvalResult {
+  {
+    valid: false,
+    errors: [{ instance_path, schema_path, keyword, message, }],
+    evaluated_props: Map([]),
+    evaluated_items_all: false,
+    evaluated_items_indices: Map([]),
+  }
+}
+
+///|
+/// Build a canonical `DecNum` from a non-negative `Int32`.
+fn dec_from_nonneg_int(n : Int32) -> DecNum {
+  if n == 0 {
+    { neg: false, coeff: @bigint.BigInt::from_int(0), exp10: 0L, }
+  } else {
+    let mut x = n
+    let mut e : Int64 = 0L
+    while x % 10 == 0 {
+      x = x / 10
+      e += 1L
+    }
+    { neg: false, coeff: @bigint.BigInt::from_int(x), exp10: e, }
+  }
+}
+
+///|
+/// Compare a non-negative `Int32` count against a JSON number value using exact
+/// decimal arithmetic. Returns `Some(-1 | 0 | 1)` or `None` if `num_json` is not a number.
+fn compare_count_with_json_num(count : Int32, num_json : Json) -> Int32? {
+  match num_json {
+    Number(n, repr=r) =>
+      match dec_from_json_number(n, r) {
+        Some(target) => Some(dec_from_nonneg_int(count).compare(target))
+        None => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Check whether `val` matches a single Draft 2020-12 primitive type name.
+fn matches_json_type(val : Json, type_name : String) -> Bool {
+  match type_name {
+    "null" =>
+      match val {
+        Null => true
+        _ => false
+      }
+    "boolean" =>
+      match val {
+        True | False => true
+        _ => false
+      }
+    "object" =>
+      match val {
+        Object(_) => true
+        _ => false
+      }
+    "array" =>
+      match val {
+        Array(_) => true
+        _ => false
+      }
+    "string" =>
+      match val {
+        String(_) => true
+        _ => false
+      }
+    "number" =>
+      match val {
+        Number(_, ..) => true
+        _ => false
+      }
+    "integer" =>
+      match val {
+        Number(n, repr=r) =>
+          match dec_from_json_number(n, r) {
+            Some(d) => d.is_integer()
+            None => false
+          }
+        _ => false
+      }
+    _ => false
+  }
+}
+
+///|
+/// Build a schema location pointer string by appending a keyword token.
+fn schema_loc(schema_ptr : String, keyword : String) -> String {
+  append_pointer_segment(schema_ptr, keyword)
+}
+
+///|
+/// Append all diagnostics from `src` into `dst`.
+fn push_all_errors(
+  dst : Array[ValidationDetail],
+  src : Array[ValidationDetail],
+) -> Unit {
+  for e in src {
+    dst.push(e)
+  }
+}
+
+///|
+/// Merge annotations from a passing `EvalResult` into local tracking state.
+fn merge_eval_annotations(
+  props : Map[String, Bool],
+  items_all : Ref[Bool],
+  items_indices : Map[Int32, Bool],
+  res : EvalResult,
+) -> Unit {
+  res.evaluated_props.each(fn(k, _) { props[k] = true })
+  if res.evaluated_items_all {
+    items_all.val = true
+  }
+  res.evaluated_items_indices.each(fn(idx, _) { items_indices[idx] = true })
+}
+
+///|
+/// Check whether `schema_json` is a valid JSON Schema root (object or boolean).
+fn is_valid_schema_node(schema_json : Json) -> Bool {
+  match schema_json {
+    Object(_) | True | False => true
+    _ => false
+  }
+}
+
+///|
+/// Construct a Draft 2020-12 validator from a JSON Schema string and optional
+/// remote schema map (`uri -> raw JSON string`).
+///
+/// Setting `format_assertion=true` enforces all Draft 2020-12 `format` keywords
+/// as assertions regardless of the schema's `$vocabulary`.
+pub fn Draft202012Validator::new(
+  schema_str : String,
+  format_assertion~ : Bool = false,
+  remotes~ : Map[String, String] = Map([]),
+) -> Result[Draft202012Validator, Draft202012Error] {
+  let root_schema = match parse_json_exact(schema_str) {
+    Ok(doc) => doc
+    Err(msg) => return Err(Draft202012Error::InvalidJson(msg))
+  }
+  if !is_valid_schema_node(root_schema) {
+    return Err(
+      Draft202012Error::InvalidSchema(
+        "root schema must be a JSON object or boolean",
+      ),
+    )
+  }
+  let parsed_remotes : Map[String, Json] = Map([])
+  for uri, rem_str in remotes {
+    match parse_json_exact(rem_str) {
+      Ok(doc) => parsed_remotes[uri] = doc
+      Err(msg) =>
+        return Err(
+          Draft202012Error::InvalidJson("remote schema '\{uri}': \{msg}"),
+        )
+    }
+  }
+  let registry = SchemaRegistry::new(root_schema, parsed_remotes)
+  // Validate root `$schema` vocabulary early so unsupported required vocabularies fail at init.
+  let root_res = match registry.lookup_resource(registry.root_uri) {
+    Some(r) => r
+    None =>
+      return Err(
+        Draft202012Error::InvalidSchema("failed to register root schema"),
+      )
+  }
+  match
+    resolve_resource_vocab(
+      registry,
+      root_res.schema,
+      format_assertion,
+      default_vocab_config(format_assertion),
+    ) {
+    Err(e) => return Err(e)
+    Ok(_) => ()
+  }
+  Ok({ root_schema, registry, format_assertion, })
+}
+
+///|
+/// Return the parsed root schema JSON (package-internal helper).
+fn Draft202012Validator::root_schema(self : Draft202012Validator) -> Json {
+  self.root_schema
+}
+
+///|
+/// Return the compiled `SchemaRegistry` (package-internal helper).
+fn Draft202012Validator::registry(
+  self : Draft202012Validator,
+) -> SchemaRegistry {
+  self.registry
+}
+
+///|
+/// Return whether global `format_assertion` is enabled (package-internal helper).
+fn Draft202012Validator::format_assertion_enabled(
+  self : Draft202012Validator,
+) -> Bool {
+  self.format_assertion
+}
+
+///|
+/// Validate a JSON instance string against this schema.
+pub fn Draft202012Validator::validate(
+  self : Draft202012Validator,
+  instance_str : String,
+) -> Result[Draft202012Result, Draft202012Error] {
+  let val = match parse_json_exact(instance_str) {
+    Ok(doc) => doc
+    Err(msg) => return Err(Draft202012Error::InvalidJson(msg))
+  }
+  self.validate_json(val)
+}
+
+///|
+/// Validate an already-parsed `Json` value against this schema.
+pub fn Draft202012Validator::validate_json(
+  self : Draft202012Validator,
+  val : Json,
+) -> Result[Draft202012Result, Draft202012Error] {
+  self.validate_subschema(self.root_schema(), val, self.registry().root_uri)
+}
+
+///|
+/// Return `true` iff `instance_str` is valid JSON conforming to this schema.
+pub fn Draft202012Validator::is_valid(
+  self : Draft202012Validator,
+  instance_str : String,
+) -> Bool {
+  match self.validate(instance_str) {
+    Ok(res) => res.valid
+    Err(_) => false
+  }
+}
+
+///|
+/// Validate a parsed `Json` value against an arbitrary subschema anchored at
+/// `base_uri` (package-internal helper for constrained decoders).
+fn Draft202012Validator::validate_subschema(
+  self : Draft202012Validator,
+  subschema : Json,
+  val : Json,
+  base_uri : String,
+) -> Result[Draft202012Result, Draft202012Error] {
+  let norm_base = strip_empty_fragment(base_uri)
+  let reg = self.registry()
+  let fmt_assert = self.format_assertion_enabled()
+  let (res, is_res_root) = match reg.lookup_resource(norm_base) {
+    Some(r) => {
+      let has_id = match subschema {
+        Object(obj) => obj.contains("$id")
+        _ => false
+      }
+      let is_root = if has_id {
+        json_deep_equal(r.schema, subschema)
+      } else {
+        false
+      }
+      (r, is_root)
+    }
+    None =>
+      (
+        {
+          canonical_uri: norm_base,
+          schema: subschema,
+          anchors: Map([]),
+          dynamic_anchors: Map([]),
+        },
+        true,
+      )
+  }
+  let vocab = match
+    resolve_resource_vocab(
+      reg,
+      res.schema,
+      fmt_assert,
+      default_vocab_config(fmt_assert),
+    ) {
+    Ok(v) => v
+    Err(e) => return Err(e)
+  }
+  let dynamic_scope : Array[SchemaResource] = [res]
+  match
+    self.eval_schema(
+      subschema, val, "", "", res, vocab, dynamic_scope, is_res_root, 0,
+    ) {
+    Ok(ev) => Ok({ valid: ev.valid, errors: ev.errors, })
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// One-shot convenience function to validate `instance_str` against `schema_str`
+/// under JSON Schema Draft 2020-12.
+pub fn validate_draft2020_12(
+  schema_str : String,
+  instance_str : String,
+  format_assertion~ : Bool = false,
+) -> Result[Draft202012Result, Draft202012Error] {
+  match Draft202012Validator::new(schema_str, format_assertion~) {
+    Ok(v) => v.validate(instance_str)
+    Err(e) => Err(e)
+  }
+}
+
+///|
+/// Core recursive Draft 2020-12 schema evaluator returning validity, errors,
+/// and current-instance-node annotations.
+fn Draft202012Validator::eval_schema(
+  self : Draft202012Validator,
+  schema : Json,
+  val : Json,
+  instance_path : String,
+  schema_ptr : String,
+  current_res : SchemaResource,
+  current_vocab : VocabConfig,
+  dynamic_scope : Array[SchemaResource],
+  entered_as_resource_root : Bool,
+  depth : Int32,
+) -> Result[EvalResult, Draft202012Error] {
+  if depth > draft2020_max_eval_depth {
+    return Err(
+      Draft202012Error::InvalidSchema(
+        "maximum schema evaluation depth (\{draft2020_max_eval_depth}) exceeded",
+      ),
+    )
+  }
+  match schema {
+    True => return Ok(eval_ok_empty())
+    False =>
+      return Ok(
+        eval_fail_one(
+          instance_path, schema_ptr, "false", "boolean schema 'false' rejects all instances",
+        ),
+      )
+    Object(obj) => {
+      // Handle embedded `$id` resource transition when entering a non-root subschema.
+      let mut active_res = current_res
+      let mut active_ptr = schema_ptr
+      let mut active_vocab = current_vocab
+      let mut pushed_scope = false
+
+      if !entered_as_resource_root {
+        match obj.get("$id") {
+          Some(String(id_str)) if is_valid_id_value(id_str) => {
+            let new_uri = strip_empty_fragment(
+              resolve_uri_ref(current_res.canonical_uri, id_str),
+            )
+            match self.registry.lookup_resource(new_uri) {
+              Some(embedded_res) => {
+                active_res = embedded_res
+                active_ptr = ""
+                dynamic_scope.push(embedded_res)
+                pushed_scope = true
+                match
+                  resolve_resource_vocab(
+                    self.registry,
+                    embedded_res.schema,
+                    self.format_assertion,
+                    current_vocab,
+                  ) {
+                  Ok(v) => active_vocab = v
+                  Err(e) => {
+                    let _ = dynamic_scope.pop()
+                    return Err(e)
+                  }
+                }
+              }
+              None => ()
+            }
+          }
+          _ => ()
+        }
+      }
+
+      let res = self.eval_schema_object(
+        obj, val, instance_path, active_ptr, active_res, active_vocab, dynamic_scope,
+        depth,
+      )
+      if pushed_scope {
+        let _ = dynamic_scope.pop()
+      }
+      res
+    }
+    _ =>
+      Err(
+        Draft202012Error::InvalidSchema(
+          "subschema at '\{schema_ptr}' must be an object or boolean",
+        ),
+      )
+  }
+}
+
+///|
+/// Evaluate a JSON Schema object node against `val`, managing annotation scoping
+/// and keyword evaluation order (Core -> Applicators -> Validation -> Unevaluated).
+fn Draft202012Validator::eval_schema_object(
+  self : Draft202012Validator,
+  obj : Map[String, Json],
+  val : Json,
+  instance_path : String,
+  schema_ptr : String,
+  active_res : SchemaResource,
+  vocab : VocabConfig,
+  dynamic_scope : Array[SchemaResource],
+  depth : Int32,
+) -> Result[EvalResult, Draft202012Error] {
+  let mut all_valid = true
+  let errors : Array[ValidationDetail] = []
+  let local_props : Map[String, Bool] = Map([])
+  let local_items_all : Ref[Bool] = { val: false, }
+  let local_items_indices : Map[Int32, Bool] = Map([])
+
+  // ---------------------------------------------------------------------------
+  // 1. Core reference keywords: `$ref` and `$dynamicRef`
+  // ---------------------------------------------------------------------------
+  match obj.get("$ref") {
+    Some(String(ref_str)) =>
+      match self.registry.resolve_ref(active_res.canonical_uri, ref_str) {
+        None =>
+          return Err(
+            Draft202012Error::UnresolvedRef(
+              "cannot resolve $ref '\{ref_str}' from base '\{active_res.canonical_uri}'",
+            ),
+          )
+        Some((target_res, target_schema, target_ptr, _)) => {
+          let target_vocab = match
+            resolve_resource_vocab(
+              self.registry,
+              target_res.schema,
+              self.format_assertion,
+              default_vocab_config(self.format_assertion),
+            ) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          dynamic_scope.push(target_res)
+          let ref_ev = self.eval_schema(
+            target_schema,
+            val,
+            instance_path,
+            target_ptr,
+            target_res,
+            target_vocab,
+            dynamic_scope,
+            target_ptr.length() == 0,
+            depth + 1,
+          )
+          let _ = dynamic_scope.pop()
+          match ref_ev {
+            Err(e) => return Err(e)
+            Ok(ev) =>
+              if ev.valid {
+                merge_eval_annotations(
+                  local_props, local_items_all, local_items_indices, ev,
+                )
+              } else {
+                all_valid = false
+                push_all_errors(errors, ev.errors)
+              }
+          }
+        }
+      }
+    _ => ()
+  }
+
+  match obj.get("$dynamicRef") {
+    Some(String(ref_str)) =>
+      match self.registry.resolve_ref(active_res.canonical_uri, ref_str) {
+        None =>
+          return Err(
+            Draft202012Error::UnresolvedRef(
+              "cannot resolve $dynamicRef '\{ref_str}' from base '\{active_res.canonical_uri}'",
+            ),
+          )
+        Some((init_res, init_schema, init_ptr, is_dyn_anchor)) => {
+          let mut target_res = init_res
+          let mut target_schema = init_schema
+          let mut target_ptr = init_ptr
+
+          // Draft 2020-12 §8.2.3.2 bookend requirement:
+          // Only perform outermost-first dynamic scope override when the initial
+          // static resolution landed on a plain-name `$dynamicAnchor`.
+          if is_dyn_anchor {
+            let full = resolve_uri_ref(active_res.canonical_uri, ref_str)
+            match split_uri_fragment(full) {
+              (_, Some(frag)) if frag.length() > 0 =>
+                for scope_res in dynamic_scope {
+                  match scope_res.dynamic_anchors.get(frag) {
+                    Some((dyn_schema, dyn_ptr)) => {
+                      target_res = scope_res
+                      target_schema = dyn_schema
+                      target_ptr = dyn_ptr
+                      break
+                    }
+                    None => ()
+                  }
+                }
+              _ => ()
+            }
+          }
+
+          let target_vocab = match
+            resolve_resource_vocab(
+              self.registry,
+              target_res.schema,
+              self.format_assertion,
+              default_vocab_config(self.format_assertion),
+            ) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          dynamic_scope.push(target_res)
+          let dyn_ev = self.eval_schema(
+            target_schema,
+            val,
+            instance_path,
+            target_ptr,
+            target_res,
+            target_vocab,
+            dynamic_scope,
+            target_ptr.length() == 0,
+            depth + 1,
+          )
+          let _ = dynamic_scope.pop()
+          match dyn_ev {
+            Err(e) => return Err(e)
+            Ok(ev) =>
+              if ev.valid {
+                merge_eval_annotations(
+                  local_props, local_items_all, local_items_indices, ev,
+                )
+              } else {
+                all_valid = false
+                push_all_errors(errors, ev.errors)
+              }
+          }
+        }
+      }
+    _ => ()
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Applicator vocabulary keywords
+  // ---------------------------------------------------------------------------
+  if vocab.applicator {
+    // `allOf`
+    match obj.get("allOf") {
+      Some(Array(branches)) => {
+        let base_ptr = schema_loc(schema_ptr, "allOf")
+        let mut all_ok = true
+        let branch_results : Array[EvalResult] = []
+        for i = 0; i < branches.length(); i = i + 1 {
+          match
+            self.eval_schema(
+              branches[i],
+              val,
+              instance_path,
+              append_pointer_segment(base_ptr, i.to_string()),
+              active_res,
+              vocab,
+              dynamic_scope,
+              false,
+              depth + 1,
+            ) {
+            Err(e) => return Err(e)
+            Ok(ev) =>
+              if ev.valid {
+                branch_results.push(ev)
+              } else {
+                all_ok = false
+                all_valid = false
+                push_all_errors(errors, ev.errors)
+              }
+          }
+        }
+        if all_ok {
+          for ev in branch_results {
+            merge_eval_annotations(
+              local_props, local_items_all, local_items_indices, ev,
+            )
+          }
+        }
+      }
+      _ => ()
+    }
+
+    // `anyOf` (must evaluate ALL branches to collect all passing annotations)
+    match obj.get("anyOf") {
+      Some(Array(branches)) => {
+        let base_ptr = schema_loc(schema_ptr, "anyOf")
+        let passing : Array[EvalResult] = []
+        for i = 0; i < branches.length(); i = i + 1 {
+          match
+            self.eval_schema(
+              branches[i],
+              val,
+              instance_path,
+              append_pointer_segment(base_ptr, i.to_string()),
+              active_res,
+              vocab,
+              dynamic_scope,
+              false,
+              depth + 1,
+            ) {
+            Err(e) => return Err(e)
+            Ok(ev) => if ev.valid { passing.push(ev) }
+          }
+        }
+        if passing.length() > 0 {
+          for ev in passing {
+            merge_eval_annotations(
+              local_props, local_items_all, local_items_indices, ev,
+            )
+          }
+        } else {
+          all_valid = false
+          errors.push({
+            instance_path,
+            schema_path: base_ptr,
+            keyword: "anyOf",
+            message: "instance did not match any schema in anyOf",
+          })
+        }
+      }
+      _ => ()
+    }
+
+    // `oneOf`
+    match obj.get("oneOf") {
+      Some(Array(branches)) => {
+        let base_ptr = schema_loc(schema_ptr, "oneOf")
+        let passing : Array[EvalResult] = []
+        for i = 0; i < branches.length(); i = i + 1 {
+          match
+            self.eval_schema(
+              branches[i],
+              val,
+              instance_path,
+              append_pointer_segment(base_ptr, i.to_string()),
+              active_res,
+              vocab,
+              dynamic_scope,
+              false,
+              depth + 1,
+            ) {
+            Err(e) => return Err(e)
+            Ok(ev) => if ev.valid { passing.push(ev) }
+          }
+        }
+        if passing.length() == 1 {
+          merge_eval_annotations(
+            local_props,
+            local_items_all,
+            local_items_indices,
+            passing[0],
+          )
+        } else {
+          all_valid = false
+          let msg = if passing.length() == 0 {
+            "instance matched 0 schemas in oneOf (expected 1)"
+          } else {
+            "instance matched \{passing.length()} schemas in oneOf (expected 1)"
+          }
+          errors.push({
+            instance_path,
+            schema_path: base_ptr,
+            keyword: "oneOf",
+            message: msg,
+          })
+        }
+      }
+      _ => ()
+    }
+
+    // `not` (NEVER propagates inner annotations)
+    match obj.get("not") {
+      Some(not_schema) => {
+        let not_ptr = schema_loc(schema_ptr, "not")
+        match
+          self.eval_schema(
+            not_schema,
+            val,
+            instance_path,
+            not_ptr,
+            active_res,
+            vocab,
+            dynamic_scope,
+            false,
+            depth + 1,
+          ) {
+          Err(e) => return Err(e)
+          Ok(ev) =>
+            if ev.valid {
+              all_valid = false
+              errors.push({
+                instance_path,
+                schema_path: not_ptr,
+                keyword: "not",
+                message: "instance must not match 'not' subschema",
+              })
+            }
+        }
+      }
+      None => ()
+    }
+
+    // `if` / `then` / `else` (`then` and `else` are ignored when `if` is absent)
+    match obj.get("if") {
+      Some(if_schema) => {
+        let if_ptr = schema_loc(schema_ptr, "if")
+        match
+          self.eval_schema(
+            if_schema,
+            val,
+            instance_path,
+            if_ptr,
+            active_res,
+            vocab,
+            dynamic_scope,
+            false,
+            depth + 1,
+          ) {
+          Err(e) => return Err(e)
+          Ok(if_ev) =>
+            if if_ev.valid {
+              merge_eval_annotations(
+                local_props, local_items_all, local_items_indices, if_ev,
+              )
+              match obj.get("then") {
+                Some(then_schema) => {
+                  let then_ptr = schema_loc(schema_ptr, "then")
+                  match
+                    self.eval_schema(
+                      then_schema,
+                      val,
+                      instance_path,
+                      then_ptr,
+                      active_res,
+                      vocab,
+                      dynamic_scope,
+                      false,
+                      depth + 1,
+                    ) {
+                    Err(e) => return Err(e)
+                    Ok(then_ev) =>
+                      if then_ev.valid {
+                        merge_eval_annotations(
+                          local_props, local_items_all, local_items_indices, then_ev,
+                        )
+                      } else {
+                        all_valid = false
+                        push_all_errors(errors, then_ev.errors)
+                      }
+                  }
+                }
+                None => ()
+              }
+            } else {
+              // Discard `if` annotations and evaluate `else` if present.
+              match obj.get("else") {
+                Some(else_schema) => {
+                  let else_ptr = schema_loc(schema_ptr, "else")
+                  match
+                    self.eval_schema(
+                      else_schema,
+                      val,
+                      instance_path,
+                      else_ptr,
+                      active_res,
+                      vocab,
+                      dynamic_scope,
+                      false,
+                      depth + 1,
+                    ) {
+                    Err(e) => return Err(e)
+                    Ok(else_ev) =>
+                      if else_ev.valid {
+                        merge_eval_annotations(
+                          local_props, local_items_all, local_items_indices, else_ev,
+                        )
+                      } else {
+                        all_valid = false
+                        push_all_errors(errors, else_ev.errors)
+                      }
+                  }
+                }
+                None => ()
+              }
+            }
+        }
+      }
+      None => ()
+    }
+
+    // Object applicators: `dependentSchemas`, `properties`, `patternProperties`,
+    // `additionalProperties`, `propertyNames`
+    match val {
+      Object(inst_map) => {
+        // `dependentSchemas`
+        match obj.get("dependentSchemas") {
+          Some(Object(dep_map)) => {
+            let base_ptr = schema_loc(schema_ptr, "dependentSchemas")
+            for dep_key, dep_schema in dep_map {
+              if inst_map.contains(dep_key) {
+                match
+                  self.eval_schema(
+                    dep_schema,
+                    val,
+                    instance_path,
+                    append_pointer_segment(base_ptr, dep_key),
+                    active_res,
+                    vocab,
+                    dynamic_scope,
+                    false,
+                    depth + 1,
+                  ) {
+                  Err(e) => return Err(e)
+                  Ok(ev) =>
+                    if ev.valid {
+                      merge_eval_annotations(
+                        local_props, local_items_all, local_items_indices, ev,
+                      )
+                    } else {
+                      all_valid = false
+                      push_all_errors(errors, ev.errors)
+                    }
+                }
+              }
+            }
+          }
+          _ => ()
+        }
+
+        // Track properties matched by `properties` and `patternProperties` in THIS
+        // schema object so `additionalProperties` skips them.
+        let same_schema_matched_props : Map[String, Bool] = Map([])
+
+        // `properties`
+        match obj.get("properties") {
+          Some(Object(prop_map)) => {
+            let base_ptr = schema_loc(schema_ptr, "properties")
+            let mut props_ok = true
+            let prop_annots : Array[String] = []
+            for prop_key, prop_schema in prop_map {
+              match inst_map.get(prop_key) {
+                Some(prop_val) => {
+                  same_schema_matched_props[prop_key] = true
+                  match
+                    self.eval_schema(
+                      prop_schema,
+                      prop_val,
+                      append_pointer_segment(instance_path, prop_key),
+                      append_pointer_segment(base_ptr, prop_key),
+                      active_res,
+                      vocab,
+                      dynamic_scope,
+                      false,
+                      depth + 1,
+                    ) {
+                    Err(e) => return Err(e)
+                    Ok(ev) =>
+                      if ev.valid {
+                        prop_annots.push(prop_key)
+                      } else {
+                        props_ok = false
+                        all_valid = false
+                        push_all_errors(errors, ev.errors)
+                      }
+                  }
+                }
+                None => ()
+              }
+            }
+            if props_ok {
+              for k in prop_annots {
+                local_props[k] = true
+              }
+            }
+          }
+          _ => ()
+        }
+
+        // `patternProperties`
+        match obj.get("patternProperties") {
+          Some(Object(pat_map)) => {
+            let base_ptr = schema_loc(schema_ptr, "patternProperties")
+            let mut pats_ok = true
+            let pat_annots : Array[String] = []
+            for pat_str, pat_schema in pat_map {
+              let pat_ptr = append_pointer_segment(base_ptr, pat_str)
+              for inst_key, inst_val in inst_map {
+                let matched = match ecma_regex_matches(pat_str, inst_key) {
+                  Ok(b) => b
+                  Err(msg) => return Err(Draft202012Error::InvalidRegex(msg))
+                }
+                if matched {
+                  same_schema_matched_props[inst_key] = true
+                  match
+                    self.eval_schema(
+                      pat_schema,
+                      inst_val,
+                      append_pointer_segment(instance_path, inst_key),
+                      pat_ptr,
+                      active_res,
+                      vocab,
+                      dynamic_scope,
+                      false,
+                      depth + 1,
+                    ) {
+                    Err(e) => return Err(e)
+                    Ok(ev) =>
+                      if ev.valid {
+                        pat_annots.push(inst_key)
+                      } else {
+                        pats_ok = false
+                        all_valid = false
+                        push_all_errors(errors, ev.errors)
+                      }
+                  }
+                }
+              }
+            }
+            if pats_ok {
+              for k in pat_annots {
+                local_props[k] = true
+              }
+            }
+          }
+          _ => ()
+        }
+
+        // `additionalProperties`
+        match obj.get("additionalProperties") {
+          Some(add_schema) => {
+            let add_ptr = schema_loc(schema_ptr, "additionalProperties")
+            let mut add_ok = true
+            let add_annots : Array[String] = []
+            for inst_key, inst_val in inst_map {
+              if !same_schema_matched_props.contains(inst_key) {
+                match
+                  self.eval_schema(
+                    add_schema,
+                    inst_val,
+                    append_pointer_segment(instance_path, inst_key),
+                    add_ptr,
+                    active_res,
+                    vocab,
+                    dynamic_scope,
+                    false,
+                    depth + 1,
+                  ) {
+                  Err(e) => return Err(e)
+                  Ok(ev) =>
+                    if ev.valid {
+                      add_annots.push(inst_key)
+                    } else {
+                      add_ok = false
+                      all_valid = false
+                      push_all_errors(errors, ev.errors)
+                    }
+                }
+              }
+            }
+            if add_ok {
+              for k in add_annots {
+                local_props[k] = true
+              }
+            }
+          }
+          None => ()
+        }
+
+        // `propertyNames` (does NOT mark properties as evaluated)
+        match obj.get("propertyNames") {
+          Some(pn_schema) => {
+            let pn_ptr = schema_loc(schema_ptr, "propertyNames")
+            for inst_key, _ in inst_map {
+              match
+                self.eval_schema(
+                  pn_schema,
+                  Json::string(inst_key),
+                  append_pointer_segment(instance_path, inst_key),
+                  pn_ptr,
+                  active_res,
+                  vocab,
+                  dynamic_scope,
+                  false,
+                  depth + 1,
+                ) {
+                Err(e) => return Err(e)
+                Ok(ev) =>
+                  if !ev.valid {
+                    all_valid = false
+                    push_all_errors(errors, ev.errors)
+                  }
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+
+    // Array applicators: `prefixItems`, `items`, `contains` (+ `minContains`/`maxContains`)
+    match val {
+      Array(arr) => {
+        let mut prefix_len = 0
+
+        // `prefixItems`
+        match obj.get("prefixItems") {
+          Some(Array(prefix_schemas)) => {
+            prefix_len = prefix_schemas.length()
+            let base_ptr = schema_loc(schema_ptr, "prefixItems")
+            let limit = if prefix_len < arr.length() {
+              prefix_len
+            } else {
+              arr.length()
+            }
+            let mut prefix_ok = true
+            for i = 0; i < limit; i = i + 1 {
+              match
+                self.eval_schema(
+                  prefix_schemas[i],
+                  arr[i],
+                  append_pointer_segment(instance_path, i.to_string()),
+                  append_pointer_segment(base_ptr, i.to_string()),
+                  active_res,
+                  vocab,
+                  dynamic_scope,
+                  false,
+                  depth + 1,
+                ) {
+                Err(e) => return Err(e)
+                Ok(ev) =>
+                  if !ev.valid {
+                    prefix_ok = false
+                    all_valid = false
+                    push_all_errors(errors, ev.errors)
+                  }
+              }
+            }
+            if prefix_ok {
+              for i = 0; i < limit; i = i + 1 {
+                local_items_indices[i] = true
+              }
+            }
+          }
+          _ => ()
+        }
+
+        // `items`
+        match obj.get("items") {
+          Some(items_schema) => {
+            let items_ptr = schema_loc(schema_ptr, "items")
+            let mut items_ok = true
+            let mut applied_any = false
+            for i = prefix_len; i < arr.length(); i = i + 1 {
+              applied_any = true
+              match
+                self.eval_schema(
+                  items_schema,
+                  arr[i],
+                  append_pointer_segment(instance_path, i.to_string()),
+                  items_ptr,
+                  active_res,
+                  vocab,
+                  dynamic_scope,
+                  false,
+                  depth + 1,
+                ) {
+                Err(e) => return Err(e)
+                Ok(ev) =>
+                  if !ev.valid {
+                    items_ok = false
+                    all_valid = false
+                    push_all_errors(errors, ev.errors)
+                  }
+              }
+            }
+            if items_ok && applied_any {
+              local_items_all.val = true
+            }
+          }
+          None => ()
+        }
+
+        // `contains` (produces array-index annotations in Draft 2020-12)
+        match obj.get("contains") {
+          Some(contains_schema) => {
+            let contains_ptr = schema_loc(schema_ptr, "contains")
+            let matched_indices : Array[Int32] = []
+            for i = 0; i < arr.length(); i = i + 1 {
+              match
+                self.eval_schema(
+                  contains_schema,
+                  arr[i],
+                  append_pointer_segment(instance_path, i.to_string()),
+                  contains_ptr,
+                  active_res,
+                  vocab,
+                  dynamic_scope,
+                  false,
+                  depth + 1,
+                ) {
+                Err(e) => return Err(e)
+                Ok(ev) => if ev.valid { matched_indices.push(i) }
+              }
+            }
+            let match_count = matched_indices.length()
+            let mut contains_ok = true
+
+            // Check `minContains` (if validation vocab enabled and present) or default >= 1.
+            let has_min_contains = if vocab.validation {
+              match obj.get("minContains") {
+                Some(min_c_json) =>
+                  match compare_count_with_json_num(match_count, min_c_json) {
+                    Some(cmp) => {
+                      if cmp < 0 {
+                        contains_ok = false
+                        all_valid = false
+                        errors.push({
+                          instance_path,
+                          schema_path: schema_loc(schema_ptr, "minContains"),
+                          keyword: "minContains",
+                          message: "array matched contains \{match_count} times, fewer than minContains",
+                        })
+                      }
+                      true
+                    }
+                    None => false
+                  }
+                None => false
+              }
+            } else {
+              false
+            }
+
+            if !has_min_contains && match_count == 0 {
+              contains_ok = false
+              all_valid = false
+              errors.push({
+                instance_path,
+                schema_path: contains_ptr,
+                keyword: "contains",
+                message: "array did not contain any element matching 'contains' schema",
+              })
+            }
+
+            // Check `maxContains` (only when validation vocab is enabled).
+            if vocab.validation {
+              match obj.get("maxContains") {
+                Some(max_c_json) =>
+                  match compare_count_with_json_num(match_count, max_c_json) {
+                    Some(cmp) =>
+                      if cmp > 0 {
+                        contains_ok = false
+                        all_valid = false
+                        errors.push({
+                          instance_path,
+                          schema_path: schema_loc(schema_ptr, "maxContains"),
+                          keyword: "maxContains",
+                          message: "array matched contains \{match_count} times, exceeding maxContains",
+                        })
+                      }
+                    None => ()
+                  }
+                None => ()
+              }
+            }
+
+            if contains_ok {
+              for idx in matched_indices {
+                local_items_indices[idx] = true
+              }
+            }
+          }
+          None => ()
+        }
+      }
+      _ => ()
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Validation vocabulary keywords
+  // ---------------------------------------------------------------------------
+  if vocab.validation {
+    // `type`
+    match obj.get("type") {
+      Some(String(t)) =>
+        if !matches_json_type(val, t) {
+          all_valid = false
+          errors.push({
+            instance_path,
+            schema_path: schema_loc(schema_ptr, "type"),
+            keyword: "type",
+            message: "instance does not match type '\{t}'",
+          })
+        }
+      Some(Array(types)) => {
+        let mut matched_any = false
+        for item in types {
+          match item {
+            String(t) =>
+              if matches_json_type(val, t) {
+                matched_any = true
+                break
+              }
+            _ => ()
+          }
+        }
+        if !matched_any {
+          all_valid = false
+          errors.push({
+            instance_path,
+            schema_path: schema_loc(schema_ptr, "type"),
+            keyword: "type",
+            message: "instance does not match any allowed type",
+          })
+        }
+      }
+      _ => ()
+    }
+
+    // `const`
+    match obj.get("const") {
+      Some(expected) =>
+        if !json_deep_equal(val, expected) {
+          all_valid = false
+          errors.push({
+            instance_path,
+            schema_path: schema_loc(schema_ptr, "const"),
+            keyword: "const",
+            message: "instance does not equal const value",
+          })
+        }
+      None => ()
+    }
+
+    // `enum`
+    match obj.get("enum") {
+      Some(Array(allowed)) => {
+        let mut found = false
+        for candidate in allowed {
+          if json_deep_equal(val, candidate) {
+            found = true
+            break
+          }
+        }
+        if !found {
+          all_valid = false
+          errors.push({
+            instance_path,
+            schema_path: schema_loc(schema_ptr, "enum"),
+            keyword: "enum",
+            message: "instance is not one of the allowed enum values",
+          })
+        }
+      }
+      _ => ()
+    }
+
+    // Numeric validation keywords
+    match val {
+      Number(n, repr=r) =>
+        match dec_from_json_number(n, r) {
+          Some(val_dec) => {
+            match obj.get("multipleOf") {
+              Some(Number(m, repr=mr)) =>
+                match dec_from_json_number(m, mr) {
+                  Some(div_dec) =>
+                    if !val_dec.is_multiple_of(div_dec) {
+                      all_valid = false
+                      errors.push({
+                        instance_path,
+                        schema_path: schema_loc(schema_ptr, "multipleOf"),
+                        keyword: "multipleOf",
+                        message: "number is not a multiple of divisor",
+                      })
+                    }
+                  None => ()
+                }
+              _ => ()
+            }
+
+            match obj.get("maximum") {
+              Some(Number(m, repr=mr)) =>
+                match dec_from_json_number(m, mr) {
+                  Some(max_dec) =>
+                    if val_dec.compare(max_dec) > 0 {
+                      all_valid = false
+                      errors.push({
+                        instance_path,
+                        schema_path: schema_loc(schema_ptr, "maximum"),
+                        keyword: "maximum",
+                        message: "number exceeds maximum",
+                      })
+                    }
+                  None => ()
+                }
+              _ => ()
+            }
+
+            match obj.get("exclusiveMaximum") {
+              Some(Number(m, repr=mr)) =>
+                match dec_from_json_number(m, mr) {
+                  Some(emax_dec) =>
+                    if val_dec.compare(emax_dec) >= 0 {
+                      all_valid = false
+                      errors.push({
+                        instance_path,
+                        schema_path: schema_loc(schema_ptr, "exclusiveMaximum"),
+                        keyword: "exclusiveMaximum",
+                        message: "number is not strictly less than exclusiveMaximum",
+                      })
+                    }
+                  None => ()
+                }
+              _ => ()
+            }
+
+            match obj.get("minimum") {
+              Some(Number(m, repr=mr)) =>
+                match dec_from_json_number(m, mr) {
+                  Some(min_dec) =>
+                    if val_dec.compare(min_dec) < 0 {
+                      all_valid = false
+                      errors.push({
+                        instance_path,
+                        schema_path: schema_loc(schema_ptr, "minimum"),
+                        keyword: "minimum",
+                        message: "number is less than minimum",
+                      })
+                    }
+                  None => ()
+                }
+              _ => ()
+            }
+
+            match obj.get("exclusiveMinimum") {
+              Some(Number(m, repr=mr)) =>
+                match dec_from_json_number(m, mr) {
+                  Some(emin_dec) =>
+                    if val_dec.compare(emin_dec) <= 0 {
+                      all_valid = false
+                      errors.push({
+                        instance_path,
+                        schema_path: schema_loc(schema_ptr, "exclusiveMinimum"),
+                        keyword: "exclusiveMinimum",
+                        message: "number is not strictly greater than exclusiveMinimum",
+                      })
+                    }
+                  None => ()
+                }
+              _ => ()
+            }
+          }
+          None => ()
+        }
+      _ => ()
+    }
+
+    // String validation keywords
+    match val {
+      String(s) => {
+        let mut cp_len_opt : Int32? = None
+        match obj.get("maxLength") {
+          Some(max_len_json) => {
+            let cp_len = unicode_codepoint_len(s)
+            cp_len_opt = Some(cp_len)
+            match compare_count_with_json_num(cp_len, max_len_json) {
+              Some(cmp) if cmp > 0 => {
+                all_valid = false
+                errors.push({
+                  instance_path,
+                  schema_path: schema_loc(schema_ptr, "maxLength"),
+                  keyword: "maxLength",
+                  message: "string length \{cp_len} exceeds maxLength",
+                })
+              }
+              _ => ()
+            }
+          }
+          None => ()
+        }
+
+        match obj.get("minLength") {
+          Some(min_len_json) => {
+            let cp_len = match cp_len_opt {
+              Some(n) => n
+              None => unicode_codepoint_len(s)
+            }
+            match compare_count_with_json_num(cp_len, min_len_json) {
+              Some(cmp) if cmp < 0 => {
+                all_valid = false
+                errors.push({
+                  instance_path,
+                  schema_path: schema_loc(schema_ptr, "minLength"),
+                  keyword: "minLength",
+                  message: "string length \{cp_len} is less than minLength",
+                })
+              }
+              _ => ()
+            }
+          }
+          None => ()
+        }
+
+        match obj.get("pattern") {
+          Some(String(pat)) =>
+            match ecma_regex_matches(pat, s) {
+              Ok(true) => ()
+              Ok(false) => {
+                all_valid = false
+                errors.push({
+                  instance_path,
+                  schema_path: schema_loc(schema_ptr, "pattern"),
+                  keyword: "pattern",
+                  message: "string does not match pattern '\{pat}'",
+                })
+              }
+              Err(msg) => return Err(Draft202012Error::InvalidRegex(msg))
+            }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+
+    // Array validation keywords
+    match val {
+      Array(arr) => {
+        let len = arr.length()
+        match obj.get("maxItems") {
+          Some(max_items_json) =>
+            match compare_count_with_json_num(len, max_items_json) {
+              Some(cmp) if cmp > 0 => {
+                all_valid = false
+                errors.push({
+                  instance_path,
+                  schema_path: schema_loc(schema_ptr, "maxItems"),
+                  keyword: "maxItems",
+                  message: "array length \{len} exceeds maxItems",
+                })
+              }
+              _ => ()
+            }
+          None => ()
+        }
+
+        match obj.get("minItems") {
+          Some(min_items_json) =>
+            match compare_count_with_json_num(len, min_items_json) {
+              Some(cmp) if cmp < 0 => {
+                all_valid = false
+                errors.push({
+                  instance_path,
+                  schema_path: schema_loc(schema_ptr, "minItems"),
+                  keyword: "minItems",
+                  message: "array length \{len} is less than minItems",
+                })
+              }
+              _ => ()
+            }
+          None => ()
+        }
+
+        match obj.get("uniqueItems") {
+          Some(True) => {
+            let mut has_dup = false
+            for i = 0; i < len && !has_dup; i = i + 1 {
+              for j = i + 1; j < len; j = j + 1 {
+                if json_deep_equal(arr[i], arr[j]) {
+                  has_dup = true
+                  break
+                }
+              }
+            }
+            if has_dup {
+              all_valid = false
+              errors.push({
+                instance_path,
+                schema_path: schema_loc(schema_ptr, "uniqueItems"),
+                keyword: "uniqueItems",
+                message: "array contains duplicate items",
+              })
+            }
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+
+    // Object validation keywords
+    match val {
+      Object(inst_map) => {
+        let prop_count = inst_map.length()
+        match obj.get("maxProperties") {
+          Some(max_props_json) =>
+            match compare_count_with_json_num(prop_count, max_props_json) {
+              Some(cmp) if cmp > 0 => {
+                all_valid = false
+                errors.push({
+                  instance_path,
+                  schema_path: schema_loc(schema_ptr, "maxProperties"),
+                  keyword: "maxProperties",
+                  message: "object property count \{prop_count} exceeds maxProperties",
+                })
+              }
+              _ => ()
+            }
+          None => ()
+        }
+
+        match obj.get("minProperties") {
+          Some(min_props_json) =>
+            match compare_count_with_json_num(prop_count, min_props_json) {
+              Some(cmp) if cmp < 0 => {
+                all_valid = false
+                errors.push({
+                  instance_path,
+                  schema_path: schema_loc(schema_ptr, "minProperties"),
+                  keyword: "minProperties",
+                  message: "object property count \{prop_count} is less than minProperties",
+                })
+              }
+              _ => ()
+            }
+          None => ()
+        }
+
+        match obj.get("required") {
+          Some(Array(req_arr)) => {
+            let req_ptr = schema_loc(schema_ptr, "required")
+            for item in req_arr {
+              match item {
+                String(req_key) =>
+                  if !inst_map.contains(req_key) {
+                    all_valid = false
+                    errors.push({
+                      instance_path,
+                      schema_path: req_ptr,
+                      keyword: "required",
+                      message: "missing required property '\{req_key}'",
+                    })
+                  }
+                _ => ()
+              }
+            }
+          }
+          _ => ()
+        }
+
+        match obj.get("dependentRequired") {
+          Some(Object(dep_req_map)) => {
+            let base_ptr = schema_loc(schema_ptr, "dependentRequired")
+            for trigger_key, req_val in dep_req_map {
+              if inst_map.contains(trigger_key) {
+                match req_val {
+                  Array(req_arr) =>
+                    for item in req_arr {
+                      match item {
+                        String(req_key) =>
+                          if !inst_map.contains(req_key) {
+                            all_valid = false
+                            errors.push({
+                              instance_path,
+                              schema_path: append_pointer_segment(
+                                base_ptr, trigger_key,
+                              ),
+                              keyword: "dependentRequired",
+                              message: "property '\{trigger_key}' requires missing property '\{req_key}'",
+                            })
+                          }
+                        _ => ()
+                      }
+                    }
+                  _ => ()
+                }
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+      _ => ()
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Format assertion keyword
+  // ---------------------------------------------------------------------------
+  if vocab.format_assertion {
+    match (val, obj.get("format")) {
+      (String(s), Some(String(fmt_name))) =>
+        if !validate_format_value(fmt_name, s) {
+          all_valid = false
+          errors.push({
+            instance_path,
+            schema_path: schema_loc(schema_ptr, "format"),
+            keyword: "format",
+            message: "string does not conform to format '\{fmt_name}'",
+          })
+        }
+      _ => ()
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Unevaluated vocabulary keywords (evaluated LAST)
+  // ---------------------------------------------------------------------------
+  if vocab.unevaluated {
+    match (val, obj.get("unevaluatedProperties")) {
+      (Object(inst_map), Some(uneval_prop_schema)) => {
+        let up_ptr = schema_loc(schema_ptr, "unevaluatedProperties")
+        let mut up_ok = true
+        let up_annots : Array[String] = []
+        for inst_key, inst_val in inst_map {
+          if !local_props.contains(inst_key) {
+            match
+              self.eval_schema(
+                uneval_prop_schema,
+                inst_val,
+                append_pointer_segment(instance_path, inst_key),
+                up_ptr,
+                active_res,
+                vocab,
+                dynamic_scope,
+                false,
+                depth + 1,
+              ) {
+              Err(e) => return Err(e)
+              Ok(ev) =>
+                if ev.valid {
+                  up_annots.push(inst_key)
+                } else {
+                  up_ok = false
+                  all_valid = false
+                  push_all_errors(errors, ev.errors)
+                }
+            }
+          }
+        }
+        if up_ok {
+          for k in up_annots {
+            local_props[k] = true
+          }
+        }
+      }
+      _ => ()
+    }
+
+    match (val, obj.get("unevaluatedItems")) {
+      (Array(arr), Some(uneval_item_schema)) =>
+        if !local_items_all.val {
+          let ui_ptr = schema_loc(schema_ptr, "unevaluatedItems")
+          let mut ui_ok = true
+          let mut applied_any = false
+          for i = 0; i < arr.length(); i = i + 1 {
+            if !local_items_indices.contains(i) {
+              applied_any = true
+              match
+                self.eval_schema(
+                  uneval_item_schema,
+                  arr[i],
+                  append_pointer_segment(instance_path, i.to_string()),
+                  ui_ptr,
+                  active_res,
+                  vocab,
+                  dynamic_scope,
+                  false,
+                  depth + 1,
+                ) {
+                Err(e) => return Err(e)
+                Ok(ev) =>
+                  if !ev.valid {
+                    ui_ok = false
+                    all_valid = false
+                    push_all_errors(errors, ev.errors)
+                  }
+              }
+            }
+          }
+          if ui_ok && applied_any {
+            local_items_all.val = true
+          }
+        }
+      _ => ()
+    }
+  }
+
+  // Failing subschemas MUST discard all annotations.
+  if all_valid {
+    Ok({
+      valid: true,
+      errors: [],
+      evaluated_props: local_props,
+      evaluated_items_all: local_items_all.val,
+      evaluated_items_indices: local_items_indices,
+    })
+  } else {
+    Ok({
+      valid: false,
+      errors,
+      evaluated_props: Map([]),
+      evaluated_items_all: false,
+      evaluated_items_indices: Map([]),
+    })
+  }
+}

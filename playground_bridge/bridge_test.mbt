@@ -468,3 +468,289 @@ test "format_allowed_ranges: formatting single chars, ranges, escapes, and trunc
   assert_eq(truncated.contains("U+4E00"), true)
   assert_eq(truncated.contains("(+2 more)"), true)
 }
+
+///|
+test "validate_draft2020_playground: valid, invalid details, format_assertion, and errors" {
+  let schema =
+    #|{
+    #|  "type": "object",
+    #|  "properties": {
+    #|    "email": { "type": "string", "format": "email" },
+    #|    "nums": { "type": "array", "items": { "type": "number", "multipleOf": 0.25 }, "uniqueItems": true }
+    #|  },
+    #|  "required": ["email", "nums"]
+    #|}
+
+  // Valid with format_assertion = true
+  let ok_res = parse_json_obj(
+    @playground_bridge.validate_draft2020_playground(
+      schema, "{\"email\":\"dev@moonbit.org\",\"nums\":[0.25,0.5]}", true,
+    ),
+  )
+  assert_eq(get_bool(ok_res, "ok"), true)
+  assert_eq(get_bool(ok_res, "valid"), true)
+  assert_eq(get_array(ok_res, "errors").length(), 0)
+  assert_eq(ok_res.get("error"), Some(Json::null()))
+
+  // Invalid email: annotation-only (format_assertion = false) passes; strict (true) fails
+  let loose_res = parse_json_obj(
+    @playground_bridge.validate_draft2020_playground(
+      schema, "{\"email\":\"not-an-email\",\"nums\":[0.25]}", false,
+    ),
+  )
+  assert_eq(get_bool(loose_res, "ok"), true)
+  assert_eq(get_bool(loose_res, "valid"), true)
+
+  let strict_res = parse_json_obj(
+    @playground_bridge.validate_draft2020_playground(
+      schema, "{\"email\":\"not-an-email\",\"nums\":[0.25]}", true,
+    ),
+  )
+  assert_eq(get_bool(strict_res, "ok"), true)
+  assert_eq(get_bool(strict_res, "valid"), false)
+  let strict_errs = get_array(strict_res, "errors")
+  assert_eq(strict_errs.length() >= 1, true)
+  let first_err = as_obj(strict_errs[0])
+  assert_eq(get_string(first_err, "keyword"), "format")
+  assert_eq(get_string(first_err, "instance_path").contains("email"), true)
+  assert_eq(get_string(first_err, "schema_path").length() > 0, true)
+  assert_eq(get_string(first_err, "message").length() > 0, true)
+
+  // Invalid uniqueItems + multipleOf
+  let dup_res = parse_json_obj(
+    @playground_bridge.validate_draft2020_playground(
+      schema, "{\"email\":\"a@b.co\",\"nums\":[0.25,0.25]}", false,
+    ),
+  )
+  assert_eq(get_bool(dup_res, "ok"), true)
+  assert_eq(get_bool(dup_res, "valid"), false)
+  let dup_errs = get_array(dup_res, "errors")
+  assert_eq(dup_errs.length() >= 1, true)
+  assert_eq(get_string(as_obj(dup_errs[0]), "keyword"), "uniqueItems")
+
+  // Malformed JSON instance -> ok: false
+  let bad_inst = parse_json_obj(
+    @playground_bridge.validate_draft2020_playground(schema, "{bad", false),
+  )
+  assert_eq(get_bool(bad_inst, "ok"), false)
+  assert_eq(get_bool(bad_inst, "valid"), false)
+  assert_eq(get_string(bad_inst, "error").length() > 0, true)
+}
+
+///|
+test "compile_schema_playground: reports Layer 1 vs Layer 2 routing and invalid schemas" {
+  // Layer 1 schema -> ok: true, layer2_supported: true, decoder_mode: "layer1_pure_gbnf"
+  let l1_schema = "{\"type\":\"integer\",\"minimum\":1,\"maximum\":9}"
+  let l1 = parse_json_obj(
+    @playground_bridge.compile_schema_playground(l1_schema),
+  )
+  assert_eq(get_bool(l1, "ok"), true)
+  assert_eq(get_bool(l1, "layer2_supported"), true)
+  assert_eq(get_string(l1, "decoder_mode"), "layer1_pure_gbnf")
+
+  // Layer 2-only schema -> ok: false (Layer 1 fail-closed), layer2_supported: true, decoder_mode: "layer2_stateful"
+  let l2_schema =
+    #|{
+    #|  "type": "array",
+    #|  "items": { "type": "number", "multipleOf": 0.25 },
+    #|  "uniqueItems": true
+    #|}
+  let l2 = parse_json_obj(
+    @playground_bridge.compile_schema_playground(l2_schema),
+  )
+  assert_eq(get_bool(l2, "ok"), false)
+  assert_eq(get_bool(l2, "layer2_supported"), true)
+  assert_eq(get_string(l2, "decoder_mode"), "layer2_stateful")
+  assert_eq(get_string(l2, "domain_gbnf").contains("root ::="), true)
+
+  // Invalid JSON -> ok: false, layer2_supported: false, decoder_mode: "invalid"
+  let bad = parse_json_obj(@playground_bridge.compile_schema_playground("{bad"))
+  assert_eq(get_bool(bad, "ok"), false)
+  assert_eq(get_bool(bad, "layer2_supported"), false)
+  assert_eq(get_string(bad, "decoder_mode"), "invalid")
+}
+
+///|
+test "step_decode_playground: Layer 1/2 auto-routing, uniqueItems, multipleOf, oneOf, if/then/else, strict format" {
+  // GBNF reports decoder_mode == "gbnf"
+  let gbnf_step = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      "root ::= \"ok\"", "gbnf", "ok", "[\"<eos>\",\"ok\"]",
+    ),
+  )
+  assert_eq(get_bool(gbnf_step, "ok"), true)
+  assert_eq(get_string(gbnf_step, "decoder_mode"), "gbnf")
+  assert_eq(gbnf_step.get("layer2_error"), Some(Json::null()))
+
+  // Layer 1 schema auto-routes to layer1_pure_gbnf; schema_layer2 forces layer2_stateful
+  let l1_schema = "{\"type\":\"integer\",\"minimum\":1,\"maximum\":9}"
+  let l1_auto = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      l1_schema, "schema", "5", "[\"<eos>\",\"5\"]",
+    ),
+  )
+  assert_eq(get_bool(l1_auto, "ok"), true)
+  assert_eq(get_bool(l1_auto, "is_complete"), true)
+  assert_eq(get_string(l1_auto, "decoder_mode"), "layer1_pure_gbnf")
+
+  let l1_forced = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      l1_schema, "schema_layer2", "5", "[\"<eos>\",\"5\"]",
+    ),
+  )
+  assert_eq(get_bool(l1_forced, "ok"), true)
+  assert_eq(get_bool(l1_forced, "is_complete"), true)
+  assert_eq(get_string(l1_forced, "decoder_mode"), "layer2_stateful")
+  assert_eq(
+    get_array(l1_forced, "allowed_token_ids").contains(Json::number(0.0)),
+    true,
+  )
+
+  let l1_forced_oob = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      l1_schema, "schema_layer2", "55", "[\"<eos>\",\"5\"]",
+    ),
+  )
+  assert_eq(get_bool(l1_forced_oob, "ok"), true)
+  assert_eq(get_bool(l1_forced_oob, "is_complete"), false)
+  assert_eq(
+    get_array(l1_forced_oob, "allowed_token_ids").contains(Json::number(0.0)),
+    false,
+  )
+
+  // schema_strict_format enforces format_assertion=true
+  let email_schema = "{\"type\":\"string\",\"format\":\"email\"}"
+  let strict_bad = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      email_schema, "schema_strict_format", "\"not-an-email\"", "[\"<eos>\"]",
+    ),
+  )
+  assert_eq(get_bool(strict_bad, "ok"), true)
+  assert_eq(get_string(strict_bad, "decoder_mode"), "layer2_stateful")
+  assert_eq(get_bool(strict_bad, "is_complete"), false)
+  assert_eq(get_array(strict_bad, "allowed_token_ids"), [])
+
+  let strict_ok = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      email_schema, "schema_strict_format", "\"user@example.com\"", "[\"<eos>\"]",
+    ),
+  )
+  assert_eq(get_bool(strict_ok, "ok"), true)
+  assert_eq(get_bool(strict_ok, "accepted"), true)
+  assert_eq(get_bool(strict_ok, "is_complete"), true)
+  assert_eq(get_array(strict_ok, "allowed_token_ids"), [Json::number(0.0)])
+
+  // Layer 2: uniqueItems + multipleOf mid-stream pruning & vocab masking
+  let unique_schema =
+    #|{
+    #|  "type": "array",
+    #|  "items": { "type": "number", "multipleOf": 0.25 },
+    #|  "uniqueItems": true,
+    #|  "minItems": 2
+    #|}
+  let unique_vocab = "[\"<eos>\",\"0.25]\",\"0.3]\",\"0.5]\",\"1.25]\"]"
+  let mid_unique = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      unique_schema, "schema", "[0.25,", unique_vocab,
+    ),
+  )
+  assert_eq(get_bool(mid_unique, "ok"), true)
+  assert_eq(get_bool(mid_unique, "accepted"), true)
+  assert_eq(get_bool(mid_unique, "is_complete"), false)
+  assert_eq(get_string(mid_unique, "decoder_mode"), "layer2_stateful")
+  // "0.25]" (duplicate) and "0.3]" (not multipleOf 0.25) and "<eos>" are pruned; "0.5]" (#3) and "1.25]" (#4) allowed
+  assert_eq(get_array(mid_unique, "allowed_token_ids"), [
+    Json::number(3.0),
+    Json::number(4.0),
+  ])
+
+  let dup_rejected = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      unique_schema, "schema", "[0.25,0.25]", unique_vocab,
+    ),
+  )
+  assert_eq(get_bool(dup_rejected, "ok"), true)
+  assert_eq(get_bool(dup_rejected, "accepted"), false)
+  assert_eq(get_string(dup_rejected, "decoder_mode"), "layer2_stateful")
+  assert_eq(get_string(dup_rejected, "layer2_error").length() > 0, true)
+
+  let valid_unique = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      unique_schema, "schema", "[0.25,0.5]", unique_vocab,
+    ),
+  )
+  assert_eq(get_bool(valid_unique, "ok"), true)
+  assert_eq(get_bool(valid_unique, "accepted"), true)
+  assert_eq(get_bool(valid_unique, "is_complete"), true)
+  assert_eq(get_array(valid_unique, "allowed_token_ids"), [Json::number(0.0)])
+
+  // Layer 2: Overlapping oneOf (multipleOf 3 XOR multipleOf 5) blocks <eos> on 15
+  let oneof_schema =
+    #|{
+    #|  "type": "integer",
+    #|  "oneOf": [
+    #|    { "multipleOf": 3 },
+    #|    { "multipleOf": 5 }
+    #|  ]
+    #|}
+  let oneof_vocab = "[\"<eos>\",\"3\",\"5\"]"
+  let oneof_9 = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      oneof_schema, "schema", "9", oneof_vocab,
+    ),
+  )
+  assert_eq(get_bool(oneof_9, "ok"), true)
+  assert_eq(get_bool(oneof_9, "accepted"), true)
+  assert_eq(get_bool(oneof_9, "is_complete"), true)
+  assert_eq(get_string(oneof_9, "decoder_mode"), "layer2_stateful")
+  assert_eq(
+    get_array(oneof_9, "allowed_token_ids").contains(Json::number(0.0)),
+    true,
+  )
+
+  let oneof_15 = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      oneof_schema, "schema", "15", oneof_vocab,
+    ),
+  )
+  assert_eq(get_bool(oneof_15, "ok"), true)
+  assert_eq(get_bool(oneof_15, "accepted"), true)
+  assert_eq(get_bool(oneof_15, "is_complete"), false)
+  assert_eq(
+    get_array(oneof_15, "allowed_token_ids").contains(Json::number(0.0)),
+    false,
+  )
+  assert_eq(get_string(oneof_15, "eos_block_reason").contains("oneOf"), true)
+
+  // Layer 2: if/then/else + unevaluatedProperties
+  let cond_schema =
+    #|{
+    #|  "type": "object",
+    #|  "properties": { "kind": { "enum": ["card", "cash"] } },
+    #|  "required": ["kind"],
+    #|  "if": { "properties": { "kind": { "const": "card" } }, "required": ["kind"] },
+    #|  "then": { "properties": { "last4": { "type": "string", "pattern": "^[0-9]{4}$" } }, "required": ["last4"] },
+    #|  "else": { "properties": { "currency": { "enum": ["USD", "EUR"] } }, "required": ["currency"] },
+    #|  "unevaluatedProperties": false
+    #|}
+  let cond_ok = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      cond_schema, "schema", "{\"kind\":\"card\",\"last4\":\"4242\"}", "[\"<eos>\"]",
+    ),
+  )
+  assert_eq(get_bool(cond_ok, "ok"), true)
+  assert_eq(get_bool(cond_ok, "accepted"), true)
+  assert_eq(get_bool(cond_ok, "is_complete"), true)
+  assert_eq(get_string(cond_ok, "decoder_mode"), "layer2_stateful")
+  assert_eq(get_array(cond_ok, "allowed_token_ids"), [Json::number(0.0)])
+
+  let cond_extra = parse_json_obj(
+    @playground_bridge.step_decode_playground(
+      cond_schema, "schema", "{\"kind\":\"card\",\"last4\":\"4242\",\"extra\":1}",
+      "[\"<eos>\"]",
+    ),
+  )
+  assert_eq(get_bool(cond_extra, "ok"), true)
+  assert_eq(get_bool(cond_extra, "is_complete"), false)
+  assert_eq(get_array(cond_extra, "allowed_token_ids"), [])
+}

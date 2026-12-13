@@ -1,0 +1,1479 @@
+///|
+/// RFC 3986 URI reference resolution, RFC 6901 JSON Pointer traversal, UTF-8
+/// percent-decoding, embedded Draft 2020-12 standard metaschemas, and the
+/// `$id` / `$anchor` / `$dynamicAnchor` schema resource registry.
+
+///|
+/// Convert a MoonBit UTF-16 `String` into an array of Unicode scalar values.
+fn uri_str_to_chars(s : String) -> Array[Char] {
+  let out : Array[Char] = []
+  for c in s {
+    out.push(c)
+  }
+  out
+}
+
+///|
+/// Build a `String` from a half-open slice `[start, end)` of `Array[Char]`.
+fn uri_chars_slice(chars : Array[Char], start : Int32, end : Int32) -> String {
+  let buf = StringBuilder()
+  for i = start; i < end; i = i + 1 {
+    buf.write_char(chars[i])
+  }
+  buf.to_string()
+}
+
+///|
+/// Check whether `chars` starting at `offset` matches ASCII string `prefix`.
+fn uri_chars_starts_with(
+  chars : Array[Char],
+  offset : Int32,
+  prefix : String,
+) -> Bool {
+  let p = uri_str_to_chars(prefix)
+  if offset + p.length() > chars.length() {
+    return false
+  }
+  for i = 0; i < p.length(); i = i + 1 {
+    if chars[offset + i] != p[i] {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Check whether `chars[offset..]` equals ASCII string `target`.
+fn uri_chars_equals_from(
+  chars : Array[Char],
+  offset : Int32,
+  target : String,
+) -> Bool {
+  let t = uri_str_to_chars(target)
+  if chars.length() - offset != t.length() {
+    return false
+  }
+  for i = 0; i < t.length(); i = i + 1 {
+    if chars[offset + i] != t[i] {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Check whether `c` is an ASCII letter `[A-Za-z]`.
+fn uri_is_ascii_alpha(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+///|
+/// Check whether `c` is an ASCII digit `[0-9]`.
+fn uri_is_ascii_digit(c : Char) -> Bool {
+  c >= '0' && c <= '9'
+}
+
+///|
+/// Check whether `c` is allowed after the first character of an RFC 3986 scheme.
+fn uri_is_scheme_cont(c : Char) -> Bool {
+  uri_is_ascii_alpha(c) ||
+  uri_is_ascii_digit(c) ||
+  c == '+' ||
+  c == '-' ||
+  c == '.'
+}
+
+///|
+/// Split a URI or URI-reference on its first `#` character.
+///
+/// Returns `(uri, None)` when no `#` is present, or `(before, Some(after))`
+/// when `#` appears.
+pub fn split_uri_fragment(uri : String) -> (String, String?) {
+  let chars = uri_str_to_chars(uri)
+  let n = chars.length()
+  for i = 0; i < n; i = i + 1 {
+    if chars[i] == '#' {
+      return (
+        uri_chars_slice(chars, 0, i),
+        Some(uri_chars_slice(chars, i + 1, n)),
+      )
+    }
+  }
+  (uri, None)
+}
+
+///|
+/// Strip a trailing empty fragment (`#`) from `uri`, leaving non-empty
+/// fragments intact.
+pub fn strip_empty_fragment(uri : String) -> String {
+  match split_uri_fragment(uri) {
+    (before, Some("")) => before
+    _ => uri
+  }
+}
+
+///|
+/// Decomposed RFC 3986 URI components.
+priv struct UriParts {
+  scheme : String?
+  authority : String?
+  path : String
+  query : String?
+  fragment : String?
+}
+
+///|
+/// Parse a URI or URI-reference into RFC 3986 components.
+fn parse_uri_parts(uri : String) -> UriParts {
+  let (no_frag, fragment) = split_uri_fragment(uri)
+  let chars = uri_str_to_chars(no_frag)
+  let n = chars.length()
+
+  // Extract query (from first '?').
+  let mut q_pos = -1
+  for i = 0; i < n; i = i + 1 {
+    if chars[i] == '?' {
+      q_pos = i
+      break
+    }
+  }
+  let (query, end_before_q) = if q_pos >= 0 {
+    (Some(uri_chars_slice(chars, q_pos + 1, n)), q_pos)
+  } else {
+    (None, n)
+  }
+
+  // Extract scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"
+  let mut scheme : String? = None
+  let mut pos = 0
+  if end_before_q > 0 && uri_is_ascii_alpha(chars[0]) {
+    let mut i = 1
+    while i < end_before_q && uri_is_scheme_cont(chars[i]) {
+      i += 1
+    }
+    if i < end_before_q && chars[i] == ':' {
+      scheme = Some(uri_chars_slice(chars, 0, i))
+      pos = i + 1
+    }
+  }
+
+  // Extract authority ("//" followed by chars up to next '/' or end).
+  let mut authority : String? = None
+  if pos + 1 < end_before_q && chars[pos] == '/' && chars[pos + 1] == '/' {
+    pos += 2
+    let auth_start = pos
+    while pos < end_before_q && chars[pos] != '/' {
+      pos += 1
+    }
+    authority = Some(uri_chars_slice(chars, auth_start, pos))
+  }
+
+  let path = uri_chars_slice(chars, pos, end_before_q)
+  { scheme, authority, path, query, fragment, }
+}
+
+///|
+/// Recompose RFC 3986 components into a URI string (RFC 3986 §5.3).
+fn recompose_uri_parts(parts : UriParts) -> String {
+  let buf = StringBuilder()
+  match parts.scheme {
+    Some(s) => {
+      buf.write_string(s)
+      buf.write_char(':')
+    }
+    None => ()
+  }
+  match parts.authority {
+    Some(a) => {
+      buf.write_string("//")
+      buf.write_string(a)
+    }
+    None => ()
+  }
+  buf.write_string(parts.path)
+  match parts.query {
+    Some(q) => {
+      buf.write_char('?')
+      buf.write_string(q)
+    }
+    None => ()
+  }
+  match parts.fragment {
+    Some(f) => {
+      buf.write_char('#')
+      buf.write_string(f)
+    }
+    None => ()
+  }
+  buf.to_string()
+}
+
+///|
+/// Merge a relative-path reference with a base path (RFC 3986 §5.2.3).
+fn merge_uri_paths(base : UriParts, ref_path : String) -> String {
+  if base.authority is Some(_) && base.path.length() == 0 {
+    "/\{ref_path}"
+  } else {
+    let base_chars = uri_str_to_chars(base.path)
+    let mut last_slash = -1
+    for i = 0; i < base_chars.length(); i = i + 1 {
+      if base_chars[i] == '/' {
+        last_slash = i
+      }
+    }
+    if last_slash >= 0 {
+      uri_chars_slice(base_chars, 0, last_slash + 1) + ref_path
+    } else {
+      ref_path
+    }
+  }
+}
+
+///|
+/// Remove `.` and `..` path segments according to RFC 3986 §5.2.4.
+fn remove_dot_segments(path : String) -> String {
+  let chars = uri_str_to_chars(path)
+  let n = chars.length()
+  let mut pos = 0
+  let out : Array[String] = []
+
+  // Helper state: when rule B/C replaces a prefix with "/", we track that a
+  // synthetic leading '/' precedes `chars[pos..]`.
+  let mut pending_slash = false
+
+  while pending_slash || pos < n {
+    // Materialize current view only as needed by checking pending_slash + chars[pos..].
+    if !pending_slash {
+      // Rule A: "../" or "./"
+      if uri_chars_starts_with(chars, pos, "../") {
+        pos += 3
+        continue
+      }
+      if uri_chars_starts_with(chars, pos, "./") {
+        pos += 2
+        continue
+      }
+      // Rule B: "/./" or "/."
+      if uri_chars_starts_with(chars, pos, "/./") {
+        pos += 3
+        pending_slash = true
+        continue
+      }
+      if uri_chars_equals_from(chars, pos, "/.") {
+        pos = n
+        pending_slash = true
+        continue
+      }
+      // Rule C: "/../" or "/.."
+      if uri_chars_starts_with(chars, pos, "/../") {
+        pos += 4
+        pending_slash = true
+        let _ = out.pop()
+        continue
+      }
+      if uri_chars_equals_from(chars, pos, "/..") {
+        pos = n
+        pending_slash = true
+        let _ = out.pop()
+        continue
+      }
+      // Rule D: "." or ".."
+      if uri_chars_equals_from(chars, pos, ".") ||
+        uri_chars_equals_from(chars, pos, "..") {
+        pos = n
+        continue
+      }
+      // Rule E: move first path segment (including optional leading '/') to out.
+      let seg_start = pos
+      if chars[pos] == '/' {
+        pos += 1
+      }
+      while pos < n && chars[pos] != '/' {
+        pos += 1
+      }
+      out.push(uri_chars_slice(chars, seg_start, pos))
+    } else {
+      // Current buffer logically starts with '/' followed by chars[pos..].
+      // Rule B: "/./" -> chars[pos..] starts with "./"; "/." -> chars[pos..] == "."
+      if uri_chars_starts_with(chars, pos, "./") {
+        pos += 2
+        // pending_slash remains true
+        continue
+      }
+      if uri_chars_equals_from(chars, pos, ".") {
+        pos = n
+        // pending_slash remains true
+        continue
+      }
+      // Rule C: "/../" -> chars[pos..] starts with "../"; "/.." -> chars[pos..] == ".."
+      if uri_chars_starts_with(chars, pos, "../") {
+        pos += 3
+        // pending_slash remains true
+        let _ = out.pop()
+        continue
+      }
+      if uri_chars_equals_from(chars, pos, "..") {
+        pos = n
+        // pending_slash remains true
+        let _ = out.pop()
+        continue
+      }
+      // Rule E: consume the leading '/' and everything up to the next '/' or end.
+      pending_slash = false
+      let seg_start = pos
+      while pos < n && chars[pos] != '/' {
+        pos += 1
+      }
+      out.push("/" + uri_chars_slice(chars, seg_start, pos))
+    }
+  }
+
+  let buf = StringBuilder()
+  for seg in out {
+    buf.write_string(seg)
+  }
+  buf.to_string()
+}
+
+///|
+/// Resolve a URI reference `ref_str` against a `base` URI according to RFC 3986 §5.2.
+///
+/// Handles absolute URIs, network-path references (`//...`), root-relative
+/// paths (`/...`), relative paths with `.` / `..` dot-segment removal,
+/// query-only references, fragment-only references, and opaque/URN bases
+/// (e.g. `urn:uuid:...`).
+pub fn resolve_uri_ref(base : String, ref_str : String) -> String {
+  let b = parse_uri_parts(base)
+  let r = parse_uri_parts(ref_str)
+
+  let t_scheme : String? = match r.scheme {
+    Some(_) => r.scheme
+    None => b.scheme
+  }
+
+  let (t_authority, t_path, t_query) = match r.scheme {
+    Some(_) => (r.authority, remove_dot_segments(r.path), r.query)
+    None =>
+      match r.authority {
+        Some(_) => (r.authority, remove_dot_segments(r.path), r.query)
+        None =>
+          if r.path.length() == 0 {
+            let q = match r.query {
+              Some(_) => r.query
+              None => b.query
+            }
+            (b.authority, b.path, q)
+          } else {
+            let r_chars = uri_str_to_chars(r.path)
+            let p = if r_chars[0] == '/' {
+              remove_dot_segments(r.path)
+            } else {
+              remove_dot_segments(merge_uri_paths(b, r.path))
+            }
+            (b.authority, p, r.query)
+          }
+      }
+  }
+
+  recompose_uri_parts({
+    scheme: t_scheme,
+    authority: t_authority,
+    path: t_path,
+    query: t_query,
+    fragment: r.fragment,
+  })
+}
+
+///|
+/// Validate a JSON Schema Draft 2020-12 `$anchor` / `$dynamicAnchor` name.
+///
+/// Per Draft 2020-12 §8.2.2, valid anchor names match `^[A-Za-z_][A-Za-z0-9._-]*$`.
+pub fn is_valid_anchor_name(s : String) -> Bool {
+  let chars = uri_str_to_chars(s)
+  let n = chars.length()
+  if n == 0 {
+    return false
+  }
+  let c0 = chars[0]
+  if !(uri_is_ascii_alpha(c0) || c0 == '_') {
+    return false
+  }
+  for i = 1; i < n; i = i + 1 {
+    let c = chars[i]
+    let ok = uri_is_ascii_alpha(c) ||
+      uri_is_ascii_digit(c) ||
+      c == '.' ||
+      c == '_' ||
+      c == '-'
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Convert an ASCII hex digit to `0..15`, or `-1` if invalid.
+fn hex_nibble(c : Char) -> Int32 {
+  if c >= '0' && c <= '9' {
+    c.to_int() - '0'.to_int()
+  } else if c >= 'a' && c <= 'f' {
+    c.to_int() - 'a'.to_int() + 10
+  } else if c >= 'A' && c <= 'F' {
+    c.to_int() - 'A'.to_int() + 10
+  } else {
+    -1
+  }
+}
+
+///|
+/// Strictly decode a UTF-8 byte array (RFC 3629) into `buf`.
+fn decode_utf8_bytes_into(
+  bytes : Array[Int32],
+  buf : StringBuilder,
+) -> Result[Unit, String] {
+  let n = bytes.length()
+  let mut i = 0
+  while i < n {
+    let b0 = bytes[i]
+    if b0 < 0x80 {
+      buf.write_char(b0.unsafe_to_char())
+      i += 1
+    } else if b0 >= 0xC2 && b0 <= 0xDF {
+      if i + 1 >= n {
+        return Err("truncated 2-byte UTF-8 sequence")
+      }
+      let b1 = bytes[i + 1]
+      if (b1 & 0xC0) != 0x80 {
+        return Err("invalid UTF-8 continuation byte")
+      }
+      let cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+      buf.write_char(cp.unsafe_to_char())
+      i += 2
+    } else if b0 >= 0xE0 && b0 <= 0xEF {
+      if i + 2 >= n {
+        return Err("truncated 3-byte UTF-8 sequence")
+      }
+      let b1 = bytes[i + 1]
+      let b2 = bytes[i + 2]
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+        return Err("invalid UTF-8 continuation byte")
+      }
+      if (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0) {
+        return Err("overlong or surrogate 3-byte UTF-8 sequence")
+      }
+      let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+      buf.write_char(cp.unsafe_to_char())
+      i += 3
+    } else if b0 >= 0xF0 && b0 <= 0xF4 {
+      if i + 3 >= n {
+        return Err("truncated 4-byte UTF-8 sequence")
+      }
+      let b1 = bytes[i + 1]
+      let b2 = bytes[i + 2]
+      let b3 = bytes[i + 3]
+      if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+        return Err("invalid UTF-8 continuation byte")
+      }
+      if (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90) {
+        return Err("overlong or out-of-range 4-byte UTF-8 sequence")
+      }
+      let cp = ((b0 & 0x07) << 18) |
+        ((b1 & 0x3F) << 12) |
+        ((b2 & 0x3F) << 6) |
+        (b3 & 0x3F)
+      buf.write_char(cp.unsafe_to_char())
+      i += 4
+    } else {
+      return Err("invalid UTF-8 leading byte")
+    }
+  }
+  Ok(())
+}
+
+///|
+/// Percent-decode `%XX` hex escapes in `s` as UTF-8 into a Unicode `String`.
+///
+/// Properly decodes 1-, 2-, 3-, and 4-byte UTF-8 sequences (including non-BMP
+/// scalar values such as emoji) and rejects incomplete escapes, invalid hex
+/// digits, overlong UTF-8 encodings, and surrogates.
+pub fn percent_decode_utf8(s : String) -> Result[String, String] {
+  let chars = uri_str_to_chars(s)
+  let n = chars.length()
+  let buf = StringBuilder()
+  let pending : Array[Int32] = []
+  let mut i = 0
+  while i < n {
+    if chars[i] == '%' {
+      if i + 2 >= n {
+        return Err("incomplete percent-encoding sequence")
+      }
+      let hi = hex_nibble(chars[i + 1])
+      let lo = hex_nibble(chars[i + 2])
+      if hi < 0 || lo < 0 {
+        return Err("invalid hex digit in percent-encoding sequence")
+      }
+      pending.push((hi << 4) | lo)
+      i += 3
+    } else {
+      if pending.length() > 0 {
+        match decode_utf8_bytes_into(pending, buf) {
+          Ok(_) => pending.clear()
+          Err(e) => return Err(e)
+        }
+      }
+      buf.write_char(chars[i])
+      i += 1
+    }
+  }
+  if pending.length() > 0 {
+    match decode_utf8_bytes_into(pending, buf) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(buf.to_string())
+}
+
+///|
+/// Unescape a single RFC 6901 JSON Pointer reference token.
+///
+/// Replaces `~1` with `/` before `~0` with `~` (so `~01` becomes `~1`, not `/`).
+pub fn json_pointer_unescape(seg : String) -> String {
+  let chars = uri_str_to_chars(seg)
+  let n = chars.length()
+  let buf = StringBuilder()
+  let mut i = 0
+  while i < n {
+    if chars[i] == '~' && i + 1 < n {
+      let next = chars[i + 1]
+      if next == '1' {
+        buf.write_char('/')
+        i += 2
+        continue
+      } else if next == '0' {
+        buf.write_char('~')
+        i += 2
+        continue
+      }
+    }
+    buf.write_char(chars[i])
+    i += 1
+  }
+  buf.to_string()
+}
+
+///|
+/// Escape a raw object key or index into an RFC 6901 JSON Pointer token.
+fn json_pointer_escape(seg : String) -> String {
+  let buf = StringBuilder()
+  for c in seg {
+    if c == '~' {
+      buf.write_string("~0")
+    } else if c == '/' {
+      buf.write_string("~1")
+    } else {
+      buf.write_char(c)
+    }
+  }
+  buf.to_string()
+}
+
+///|
+/// Append an escaped token segment to an RFC 6901 JSON Pointer path.
+fn append_pointer_segment(ptr : String, raw_seg : String) -> String {
+  ptr + "/" + json_pointer_escape(raw_seg)
+}
+
+///|
+/// Check whether an RFC 6901 reference token contains only valid `~0`/`~1` escapes.
+fn has_valid_pointer_escapes(seg : String) -> Bool {
+  let chars = uri_str_to_chars(seg)
+  let n = chars.length()
+  let mut i = 0
+  while i < n {
+    if chars[i] == '~' {
+      if i + 1 >= n {
+        return false
+      }
+      let next = chars[i + 1]
+      if next != '0' && next != '1' {
+        return false
+      }
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  true
+}
+
+///|
+/// Parse an RFC 6901 array index (`"0"` or `[1-9][0-9]*`) bounded by `limit`.
+fn parse_json_pointer_index(seg : String, limit : Int32) -> Int32? {
+  let chars = uri_str_to_chars(seg)
+  let n = chars.length()
+  if n == 0 {
+    return None
+  }
+  if n == 1 {
+    let c = chars[0]
+    if uri_is_ascii_digit(c) {
+      let idx = c.to_int() - '0'.to_int()
+      return if idx < limit { Some(idx) } else { None }
+    }
+    return None
+  }
+  // Multi-digit index cannot have a leading '0'.
+  let first = chars[0]
+  if first < '1' || first > '9' {
+    return None
+  }
+  let mut idx = first.to_int() - '0'.to_int()
+  for i = 1; i < n; i = i + 1 {
+    let c = chars[i]
+    if !uri_is_ascii_digit(c) {
+      return None
+    }
+    if idx > limit {
+      return None
+    }
+    idx = idx * 10 + (c.to_int() - '0'.to_int())
+  }
+  if idx < limit {
+    Some(idx)
+  } else {
+    None
+  }
+}
+
+///|
+/// Split a non-empty RFC 6901 JSON Pointer (starting with `/`) into its raw
+/// escaped reference tokens. Returns `None` if `pointer` does not start with `/`.
+fn split_json_pointer_segments(pointer : String) -> Array[String]? {
+  let chars = uri_str_to_chars(pointer)
+  let n = chars.length()
+  if n == 0 || chars[0] != '/' {
+    return None
+  }
+  let segs : Array[String] = []
+  let mut start = 1
+  for i = 1; i < n; i = i + 1 {
+    if chars[i] == '/' {
+      segs.push(uri_chars_slice(chars, start, i))
+      start = i + 1
+    }
+  }
+  segs.push(uri_chars_slice(chars, start, n))
+  Some(segs)
+}
+
+///|
+/// Resolve an RFC 6901 JSON Pointer against `root`.
+///
+/// `""` returns `Some(root)`. Any non-empty pointer must start with `/`.
+/// Object members are indexed by unescaped key; arrays are indexed by exact
+/// non-negative base-10 integers without leading zeros (other than `"0"`).
+pub fn resolve_rfc6901_pointer(root : Json, pointer : String) -> Json? {
+  if pointer.length() == 0 {
+    return Some(root)
+  }
+  let raw_segs = match split_json_pointer_segments(pointer) {
+    Some(s) => s
+    None => return None
+  }
+  let mut cur = root
+  for raw in raw_segs {
+    if !has_valid_pointer_escapes(raw) {
+      return None
+    }
+    let key = json_pointer_unescape(raw)
+    match cur {
+      Object(map) =>
+        match map.get(key) {
+          Some(next) => cur = next
+          None => return None
+        }
+      Array(arr) =>
+        match parse_json_pointer_index(key, arr.length()) {
+          Some(idx) => cur = arr[idx]
+          None => return None
+        }
+      _ => return None
+    }
+  }
+  Some(cur)
+}
+
+///|
+/// Resolve a URI fragment identifier as an RFC 6901 JSON Pointer against `root`.
+///
+/// `""` returns `Some(root)`. Fragments beginning with `/` are first
+/// UTF-8 percent-decoded and then resolved with `resolve_rfc6901_pointer`.
+pub fn resolve_uri_fragment_pointer(root : Json, fragment : String) -> Json? {
+  if fragment.length() == 0 {
+    return Some(root)
+  }
+  let chars = uri_str_to_chars(fragment)
+  if chars[0] != '/' {
+    return None
+  }
+  match percent_decode_utf8(fragment) {
+    Ok(decoded) => resolve_rfc6901_pointer(root, decoded)
+    Err(_) => None
+  }
+}
+
+///|
+/// A single JSON Schema resource identified by its canonical base URI, along
+/// with maps of plain-name `$anchor` and `$dynamicAnchor` subschemas.
+pub(all) struct SchemaResource {
+  canonical_uri : String
+  schema : Json
+  anchors : Map[String, (Json, String)]
+  dynamic_anchors : Map[String, (Json, String)]
+}
+
+///|
+/// Registry of indexed JSON Schema resources (root schema, embedded `$id`
+/// resources, caller-provided remote schemas, and embedded Draft 2020-12
+/// standard metaschemas).
+pub(all) struct SchemaRegistry {
+  resources : Map[String, SchemaResource]
+  root_uri : String
+}
+
+///|
+/// Check whether an `$id` string has no non-empty fragment (Draft 2020-12 §8.2.1).
+fn is_valid_id_value(id_str : String) -> Bool {
+  match split_uri_fragment(id_str) {
+    (_, None) | (_, Some("")) => true
+    _ => false
+  }
+}
+
+///|
+/// Check whether `key` holds a single direct subschema in Draft 2020-12 / Draft-07.
+fn is_single_subschema_keyword(key : String) -> Bool {
+  key == "additionalProperties" ||
+  key == "items" ||
+  key == "contains" ||
+  key == "propertyNames" ||
+  key == "not" ||
+  key == "if" ||
+  key == "then" ||
+  key == "else" ||
+  key == "unevaluatedProperties" ||
+  key == "unevaluatedItems" ||
+  key == "contentSchema" ||
+  key == "additionalItems"
+}
+
+///|
+/// Check whether `key` holds an array of subschemas in Draft 2020-12.
+fn is_array_subschema_keyword(key : String) -> Bool {
+  key == "allOf" || key == "anyOf" || key == "oneOf" || key == "prefixItems"
+}
+
+///|
+/// Check whether `key` holds a string-keyed map of subschemas in Draft 2020-12 / Draft-07.
+fn is_map_subschema_keyword(key : String) -> Bool {
+  key == "$defs" ||
+  key == "definitions" ||
+  key == "properties" ||
+  key == "patternProperties" ||
+  key == "dependentSchemas"
+}
+
+///|
+/// Index a subschema object and its known schema-position descendants.
+fn index_subschema(
+  resources : Map[String, SchemaResource],
+  current_res : SchemaResource,
+  node : Json,
+  pointer_path : String,
+  is_resource_root : Bool,
+) -> Unit {
+  let obj = match node {
+    Object(m) => m
+    _ => return
+  }
+
+  // If this non-root subschema declares a valid `$id`, start a new embedded resource.
+  let (active_res, active_ptr) = if !is_resource_root {
+    match obj.get("$id") {
+      Some(String(id_str)) if is_valid_id_value(id_str) => {
+        let new_uri = strip_empty_fragment(
+          resolve_uri_ref(current_res.canonical_uri, id_str),
+        )
+        let new_res : SchemaResource = {
+          canonical_uri: new_uri,
+          schema: node,
+          anchors: Map([]),
+          dynamic_anchors: Map([]),
+        }
+        resources[new_uri] = new_res
+        (new_res, "")
+      }
+      _ => (current_res, pointer_path)
+    }
+  } else {
+    (current_res, pointer_path)
+  }
+
+  // Register plain-name `$anchor` and `$dynamicAnchor` on the active resource.
+  match obj.get("$anchor") {
+    Some(String(anchor_name)) if is_valid_anchor_name(anchor_name) =>
+      active_res.anchors[anchor_name] = (node, active_ptr)
+    _ => ()
+  }
+  match obj.get("$dynamicAnchor") {
+    Some(String(dyn_name)) if is_valid_anchor_name(dyn_name) =>
+      active_res.dynamic_anchors[dyn_name] = (node, active_ptr)
+    _ => ()
+  }
+
+  // Recurse strictly into schema-position children (never const/enum/unknown keywords).
+  obj.each(fn(k, v) {
+    if is_single_subschema_keyword(k) {
+      index_subschema(
+        resources,
+        active_res,
+        v,
+        append_pointer_segment(active_ptr, k),
+        false,
+      )
+    } else if is_array_subschema_keyword(k) {
+      match v {
+        Array(arr) => {
+          let base_ptr = append_pointer_segment(active_ptr, k)
+          for i = 0; i < arr.length(); i = i + 1 {
+            index_subschema(
+              resources,
+              active_res,
+              arr[i],
+              append_pointer_segment(base_ptr, i.to_string()),
+              false,
+            )
+          }
+        }
+        _ => ()
+      }
+    } else if is_map_subschema_keyword(k) {
+      match v {
+        Object(submap) => {
+          let base_ptr = append_pointer_segment(active_ptr, k)
+          submap.each(fn(subk, subv) {
+            index_subschema(
+              resources,
+              active_res,
+              subv,
+              append_pointer_segment(base_ptr, subk),
+              false,
+            )
+          })
+        }
+        _ => ()
+      }
+    } else if k == "dependencies" {
+      match v {
+        Object(submap) => {
+          let base_ptr = append_pointer_segment(active_ptr, k)
+          submap.each(fn(subk, subv) {
+            match subv {
+              Object(_) =>
+                index_subschema(
+                  resources,
+                  active_res,
+                  subv,
+                  append_pointer_segment(base_ptr, subk),
+                  false,
+                )
+              _ => ()
+            }
+          })
+        }
+        _ => ()
+      }
+    }
+  })
+}
+
+///|
+/// Index a top-level schema document under `initial_base` (and its own `$id`,
+/// if declared). Returns the canonical URI of the indexed root resource.
+fn index_document(
+  resources : Map[String, SchemaResource],
+  doc : Json,
+  initial_base : String,
+) -> String {
+  let base_norm = strip_empty_fragment(initial_base)
+  let canonical_uri = match doc {
+    Object(obj) =>
+      match obj.get("$id") {
+        Some(String(id_str)) if is_valid_id_value(id_str) =>
+          strip_empty_fragment(resolve_uri_ref(base_norm, id_str))
+        _ => base_norm
+      }
+    _ => base_norm
+  }
+  let res : SchemaResource = {
+    canonical_uri,
+    schema: doc,
+    anchors: Map([]),
+    dynamic_anchors: Map([]),
+  }
+  resources[canonical_uri] = res
+  if base_norm.length() > 0 && base_norm != canonical_uri {
+    // Also register under retrieval URI pointing to the same SchemaResource
+    // (whose canonical_uri is the declared `$id`).
+    resources[base_norm] = res
+  }
+  index_subschema(resources, res, doc, "", true)
+  canonical_uri
+}
+
+///|
+/// Build a `SchemaRegistry` pre-loaded with the 9 official Draft 2020-12
+/// standard metaschemas, all caller-supplied `remotes`, and `root_schema`.
+pub fn SchemaRegistry::new(
+  root_schema : Json,
+  remotes : Map[String, Json],
+) -> SchemaRegistry {
+  let resources : Map[String, SchemaResource] = Map([])
+
+  // 1. Pre-load official Draft 2020-12 standard metaschemas offline.
+  let metas = builtin_draft2020_12_metaschemas()
+  metas.each(fn(uri, json_str) {
+    let parsed : Json? = Some(@json.parse(json_str)) catch { _ => None }
+    match parsed {
+      Some(doc) => {
+        let _ = index_document(resources, doc, uri)
+      }
+      None => ()
+    }
+  })
+
+  // 2. Index caller-supplied remote schemas.
+  remotes.each(fn(uri, doc) { let _ = index_document(resources, doc, uri) })
+
+  // 3. Index the root schema itself.
+  let root_uri = index_document(resources, root_schema, "")
+  { resources, root_uri, }
+}
+
+///|
+/// Look up a registered `SchemaResource` by its canonical or retrieval URI.
+pub fn SchemaRegistry::lookup_resource(
+  self : SchemaRegistry,
+  uri : String,
+) -> SchemaResource? {
+  self.resources.get(strip_empty_fragment(uri))
+}
+
+///|
+/// State machine tracking whether a JSON Pointer traversal is currently inside
+/// a schema position so `$id` resource boundaries are recognized accurately
+/// without being fooled by `$id` inside `const`/`enum`/unknown keywords.
+priv enum PointerSchemaState {
+  AtSchema
+  AtSchemaArray
+  AtSchemaMap
+  AtDependenciesMap
+  NonSchema
+}
+
+///|
+/// Traverse a decoded JSON Pointer from `start_res`, updating the active
+/// `SchemaResource` whenever traversal enters an embedded `$id` subschema.
+fn SchemaRegistry::traverse_pointer_with_resources(
+  self : SchemaRegistry,
+  start_res : SchemaResource,
+  decoded_ptr : String,
+) -> (SchemaResource, Json, String)? {
+  if decoded_ptr.length() == 0 {
+    return Some((start_res, start_res.schema, ""))
+  }
+  let raw_segs = match split_json_pointer_segments(decoded_ptr) {
+    Some(s) => s
+    None => return None
+  }
+  let mut cur = start_res.schema
+  let mut active_res = start_res
+  let mut rel_ptr = ""
+  let mut state = PointerSchemaState::AtSchema
+
+  for raw in raw_segs {
+    if !has_valid_pointer_escapes(raw) {
+      return None
+    }
+    let key = json_pointer_unescape(raw)
+    let next_val = match cur {
+      Object(map) =>
+        match map.get(key) {
+          Some(v) => v
+          None => return None
+        }
+      Array(arr) =>
+        match parse_json_pointer_index(key, arr.length()) {
+          Some(idx) => arr[idx]
+          None => return None
+        }
+      _ => return None
+    }
+
+    let next_state = match state {
+      AtSchema =>
+        if is_single_subschema_keyword(key) {
+          PointerSchemaState::AtSchema
+        } else if is_array_subschema_keyword(key) {
+          PointerSchemaState::AtSchemaArray
+        } else if is_map_subschema_keyword(key) {
+          PointerSchemaState::AtSchemaMap
+        } else if key == "dependencies" {
+          PointerSchemaState::AtDependenciesMap
+        } else {
+          PointerSchemaState::NonSchema
+        }
+      AtSchemaArray => PointerSchemaState::AtSchema
+      AtSchemaMap => PointerSchemaState::AtSchema
+      AtDependenciesMap =>
+        match next_val {
+          Object(_) => PointerSchemaState::AtSchema
+          _ => PointerSchemaState::NonSchema
+        }
+      NonSchema => PointerSchemaState::NonSchema
+    }
+
+    cur = next_val
+    state = next_state
+    rel_ptr = append_pointer_segment(rel_ptr, key)
+
+    // If we landed on a schema object with a valid `$id`, switch active resource.
+    match (state, cur) {
+      (AtSchema, Object(obj)) =>
+        match obj.get("$id") {
+          Some(String(id_str)) if is_valid_id_value(id_str) => {
+            let new_uri = strip_empty_fragment(
+              resolve_uri_ref(active_res.canonical_uri, id_str),
+            )
+            match self.resources.get(new_uri) {
+              Some(embedded_res) => {
+                active_res = embedded_res
+                rel_ptr = ""
+              }
+              None => ()
+            }
+          }
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+
+  Some((active_res, cur, rel_ptr))
+}
+
+///|
+/// Resolve a `$ref` or `$dynamicRef` URI reference `ref_str` from `base_uri`.
+///
+/// Returns `Some((target_resource, target_schema, pointer_in_resource, is_dynamic_anchor))`
+/// where `is_dynamic_anchor` is `true` iff `ref_str` resolved to a plain-name
+/// `$dynamicAnchor` (enabling Draft 2020-12 dynamic-scope bookend resolution).
+pub fn SchemaRegistry::resolve_ref(
+  self : SchemaRegistry,
+  base_uri : String,
+  ref_str : String,
+) -> (SchemaResource, Json, String, Bool)? {
+  let full = resolve_uri_ref(base_uri, ref_str)
+  let (target_doc_uri, frag_opt) = split_uri_fragment(full)
+  let res = match self.resources.get(target_doc_uri) {
+    Some(r) => r
+    None => return None
+  }
+  match frag_opt {
+    None | Some("") => Some((res, res.schema, "", false))
+    Some(frag) => {
+      let f_chars = uri_str_to_chars(frag)
+      if f_chars[0] == '/' {
+        let decoded = match percent_decode_utf8(frag) {
+          Ok(p) => p
+          Err(_) => return None
+        }
+        match self.traverse_pointer_with_resources(res, decoded) {
+          Some((active_res, target_json, rel_ptr)) =>
+            Some((active_res, target_json, rel_ptr, false))
+          None => None
+        }
+      } else {
+        match res.dynamic_anchors.get(frag) {
+          Some((sub, ptr)) => Some((res, sub, ptr, true))
+          None =>
+            match res.anchors.get(frag) {
+              Some((sub, ptr)) => Some((res, sub, ptr, false))
+              None => None
+            }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Return the 9 official JSON Schema Draft 2020-12 standard metaschemas as a
+/// map from canonical metaschema URI to raw JSON text for offline resolution.
+pub fn builtin_draft2020_12_metaschemas() -> Map[String, String] {
+  let m : Map[String, String] = Map([])
+
+  m["https://json-schema.org/draft/2020-12/schema"] = (
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/unevaluated": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/validation": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/meta-data": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/format-annotation": true,
+    #|    "https://json-schema.org/draft/2020-12/vocab/content": true
+    #|  },
+    #|  "$dynamicAnchor": "meta",
+    #|  "title": "Core and Validation specifications meta-schema",
+    #|  "allOf": [
+    #|    { "$ref": "meta/core" },
+    #|    { "$ref": "meta/applicator" },
+    #|    { "$ref": "meta/unevaluated" },
+    #|    { "$ref": "meta/validation" },
+    #|    { "$ref": "meta/meta-data" },
+    #|    { "$ref": "meta/format-annotation" },
+    #|    { "$ref": "meta/content" }
+    #|  ],
+    #|  "type": ["object", "boolean"],
+    #|  "$comment": "This meta-schema also defines keywords that have appeared in previous drafts in order to prevent incompatible extensions as they remain in common use.",
+    #|  "properties": {
+    #|    "definitions": {
+    #|      "$comment": "\"definitions\" has been replaced by \"$defs\".",
+    #|      "type": "object",
+    #|      "additionalProperties": { "$dynamicRef": "#meta" },
+    #|      "deprecated": true,
+    #|      "default": {}
+    #|    },
+    #|    "dependencies": {
+    #|      "$comment": "\"dependencies\" has been split and replaced by \"dependentSchemas\" and \"dependentRequired\" in order to serve their differing semantics.",
+    #|      "type": "object",
+    #|      "additionalProperties": {
+    #|        "anyOf": [
+    #|          { "$dynamicRef": "#meta" },
+    #|          { "$ref": "meta/validation#/$defs/stringArray" }
+    #|        ]
+    #|      },
+    #|      "deprecated": true,
+    #|      "default": {}
+    #|    },
+    #|    "$recursiveAnchor": {
+    #|      "$comment": "\"$recursiveAnchor\" has been replaced by \"$dynamicAnchor\".",
+    #|      "$ref": "meta/core#/$defs/anchorString",
+    #|      "deprecated": true
+    #|    },
+    #|    "$recursiveRef": {
+    #|      "$comment": "\"$recursiveRef\" has been replaced by \"$dynamicRef\".",
+    #|      "$ref": "meta/core#/$defs/uriReferenceString",
+    #|      "deprecated": true
+    #|    }
+    #|  }
+    #|}
+  )
+
+  m["https://json-schema.org/draft/2020-12/meta/core"] = (
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://json-schema.org/draft/2020-12/meta/core",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/core": true
+    #|  },
+    #|  "$dynamicAnchor": "meta",
+    #|  "title": "Core vocabulary meta-schema",
+    #|  "type": ["object", "boolean"],
+    #|  "properties": {
+    #|    "$id": {
+    #|      "$ref": "#/$defs/uriReferenceString",
+    #|      "$comment": "Non-empty fragments not allowed.",
+    #|      "pattern": "^[^#]*#?$"
+    #|    },
+    #|    "$schema": { "$ref": "#/$defs/uriString" },
+    #|    "$ref": { "$ref": "#/$defs/uriReferenceString" },
+    #|    "$anchor": { "$ref": "#/$defs/anchorString" },
+    #|    "$dynamicRef": { "$ref": "#/$defs/uriReferenceString" },
+    #|    "$dynamicAnchor": { "$ref": "#/$defs/anchorString" },
+    #|    "$vocabulary": {
+    #|      "type": "object",
+    #|      "propertyNames": { "$ref": "#/$defs/uriString" },
+    #|      "additionalProperties": { "type": "boolean" }
+    #|    },
+    #|    "$comment": { "type": "string" },
+    #|    "$defs": {
+    #|      "type": "object",
+    #|      "additionalProperties": { "$dynamicRef": "#meta" }
+    #|    }
+    #|  },
+    #|  "$defs": {
+    #|    "anchorString": {
+    #|      "type": "string",
+    #|      "pattern": "^[A-Za-z_][-A-Za-z0-9._]*$"
+    #|    },
+    #|    "uriString": {
+    #|      "type": "string",
+    #|      "format": "uri"
+    #|    },
+    #|    "uriReferenceString": {
+    #|      "type": "string",
+    #|      "format": "uri-reference"
+    #|    }
+    #|  }
+    #|}
+  )
+
+  m["https://json-schema.org/draft/2020-12/meta/applicator"] = (
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://json-schema.org/draft/2020-12/meta/applicator",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true
+    #|  },
+    #|  "$dynamicAnchor": "meta",
+    #|  "title": "Applicator vocabulary meta-schema",
+    #|  "type": ["object", "boolean"],
+    #|  "properties": {
+    #|    "prefixItems": { "$ref": "#/$defs/schemaArray" },
+    #|    "items": { "$dynamicRef": "#meta" },
+    #|    "contains": { "$dynamicRef": "#meta" },
+    #|    "additionalProperties": { "$dynamicRef": "#meta" },
+    #|    "properties": {
+    #|      "type": "object",
+    #|      "additionalProperties": { "$dynamicRef": "#meta" },
+    #|      "default": {}
+    #|    },
+    #|    "patternProperties": {
+    #|      "type": "object",
+    #|      "additionalProperties": { "$dynamicRef": "#meta" },
+    #|      "propertyNames": { "format": "regex" },
+    #|      "default": {}
+    #|    },
+    #|    "dependentSchemas": {
+    #|      "type": "object",
+    #|      "additionalProperties": { "$dynamicRef": "#meta" },
+    #|      "default": {}
+    #|    },
+    #|    "propertyNames": { "$dynamicRef": "#meta" },
+    #|    "if": { "$dynamicRef": "#meta" },
+    #|    "then": { "$dynamicRef": "#meta" },
+    #|    "else": { "$dynamicRef": "#meta" },
+    #|    "allOf": { "$ref": "#/$defs/schemaArray" },
+    #|    "anyOf": { "$ref": "#/$defs/schemaArray" },
+    #|    "oneOf": { "$ref": "#/$defs/schemaArray" },
+    #|    "not": { "$dynamicRef": "#meta" }
+    #|  },
+    #|  "$defs": {
+    #|    "schemaArray": {
+    #|      "type": "array",
+    #|      "minItems": 1,
+    #|      "items": { "$dynamicRef": "#meta" }
+    #|    }
+    #|  }
+    #|}
+  )
+
+  m["https://json-schema.org/draft/2020-12/meta/unevaluated"] = (
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://json-schema.org/draft/2020-12/meta/unevaluated",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/unevaluated": true
+    #|  },
+    #|  "$dynamicAnchor": "meta",
+    #|  "title": "Unevaluated applicator vocabulary meta-schema",
+    #|  "type": ["object", "boolean"],
+    #|  "properties": {
+    #|    "unevaluatedItems": { "$dynamicRef": "#meta" },
+    #|    "unevaluatedProperties": { "$dynamicRef": "#meta" }
+    #|  }
+    #|}
+  )
+
+  m["https://json-schema.org/draft/2020-12/meta/validation"] = (
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://json-schema.org/draft/2020-12/meta/validation",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/validation": true
+    #|  },
+    #|  "$dynamicAnchor": "meta",
+    #|  "title": "Validation vocabulary meta-schema",
+    #|  "type": ["object", "boolean"],
+    #|  "properties": {
+    #|    "type": {
+    #|      "anyOf": [
+    #|        { "$ref": "#/$defs/simpleTypes" },
+    #|        {
+    #|          "type": "array",
+    #|          "items": { "$ref": "#/$defs/simpleTypes" },
+    #|          "minItems": 1,
+    #|          "uniqueItems": true
+    #|        }
+    #|      ]
+    #|    },
+    #|    "const": true,
+    #|    "enum": {
+    #|      "type": "array",
+    #|      "items": true
+    #|    },
+    #|    "multipleOf": {
+    #|      "type": "number",
+    #|      "exclusiveMinimum": 0
+    #|    },
+    #|    "maximum": { "type": "number" },
+    #|    "exclusiveMaximum": { "type": "number" },
+    #|    "minimum": { "type": "number" },
+    #|    "exclusiveMinimum": { "type": "number" },
+    #|    "maxLength": { "$ref": "#/$defs/nonNegativeInteger" },
+    #|    "minLength": { "$ref": "#/$defs/nonNegativeIntegerDefault0" },
+    #|    "pattern": {
+    #|      "type": "string",
+    #|      "format": "regex"
+    #|    },
+    #|    "maxItems": { "$ref": "#/$defs/nonNegativeInteger" },
+    #|    "minItems": { "$ref": "#/$defs/nonNegativeIntegerDefault0" },
+    #|    "uniqueItems": {
+    #|      "type": "boolean",
+    #|      "default": false
+    #|    },
+    #|    "maxContains": { "$ref": "#/$defs/nonNegativeInteger" },
+    #|    "minContains": {
+    #|      "$ref": "#/$defs/nonNegativeInteger",
+    #|      "default": 1
+    #|    },
+    #|    "maxProperties": { "$ref": "#/$defs/nonNegativeInteger" },
+    #|    "minProperties": { "$ref": "#/$defs/nonNegativeIntegerDefault0" },
+    #|    "required": { "$ref": "#/$defs/stringArray" },
+    #|    "dependentRequired": {
+    #|      "type": "object",
+    #|      "additionalProperties": { "$ref": "#/$defs/stringArray" }
+    #|    }
+    #|  },
+    #|  "$defs": {
+    #|    "nonNegativeInteger": {
+    #|      "type": "integer",
+    #|      "minimum": 0
+    #|    },
+    #|    "nonNegativeIntegerDefault0": {
+    #|      "$ref": "#/$defs/nonNegativeInteger",
+    #|      "default": 0
+    #|    },
+    #|    "simpleTypes": {
+    #|      "enum": [
+    #|        "array",
+    #|        "boolean",
+    #|        "integer",
+    #|        "null",
+    #|        "number",
+    #|        "object",
+    #|        "string"
+    #|      ]
+    #|    },
+    #|    "stringArray": {
+    #|      "type": "array",
+    #|      "items": { "type": "string" },
+    #|      "uniqueItems": true,
+    #|      "default": []
+    #|    }
+    #|  }
+    #|}
+  )
+
+  m["https://json-schema.org/draft/2020-12/meta/meta-data"] = (
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://json-schema.org/draft/2020-12/meta/meta-data",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/meta-data": true
+    #|  },
+    #|  "$dynamicAnchor": "meta",
+    #|  "title": "Meta-data vocabulary meta-schema",
+    #|  "type": ["object", "boolean"],
+    #|  "properties": {
+    #|    "title": { "type": "string" },
+    #|    "description": { "type": "string" },
+    #|    "default": true,
+    #|    "deprecated": {
+    #|      "type": "boolean",
+    #|      "default": false
+    #|    },
+    #|    "readOnly": {
+    #|      "type": "boolean",
+    #|      "default": false
+    #|    },
+    #|    "writeOnly": {
+    #|      "type": "boolean",
+    #|      "default": false
+    #|    },
+    #|    "examples": {
+    #|      "type": "array",
+    #|      "items": true
+    #|    }
+    #|  }
+    #|}
+  )
+
+  m["https://json-schema.org/draft/2020-12/meta/format-annotation"] = (
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://json-schema.org/draft/2020-12/meta/format-annotation",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/format-annotation": true
+    #|  },
+    #|  "$dynamicAnchor": "meta",
+    #|  "title": "Format vocabulary meta-schema for annotation results",
+    #|  "type": ["object", "boolean"],
+    #|  "properties": {
+    #|    "format": { "type": "string" }
+    #|  }
+    #|}
+  )
+
+  m["https://json-schema.org/draft/2020-12/meta/format-assertion"] = (
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://json-schema.org/draft/2020-12/meta/format-assertion",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/format-assertion": true
+    #|  },
+    #|  "$dynamicAnchor": "meta",
+    #|  "title": "Format vocabulary meta-schema for assertion results",
+    #|  "type": ["object", "boolean"],
+    #|  "properties": {
+    #|    "format": { "type": "string" }
+    #|  }
+    #|}
+  )
+
+  m["https://json-schema.org/draft/2020-12/meta/content"] = (
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "$id": "https://json-schema.org/draft/2020-12/meta/content",
+    #|  "$vocabulary": {
+    #|    "https://json-schema.org/draft/2020-12/vocab/content": true
+    #|  },
+    #|  "$dynamicAnchor": "meta",
+    #|  "title": "Content vocabulary meta-schema",
+    #|  "type": ["object", "boolean"],
+    #|  "properties": {
+    #|    "contentEncoding": { "type": "string" },
+    #|    "contentMediaType": { "type": "string" },
+    #|    "contentSchema": { "$dynamicRef": "#meta" }
+    #|  }
+    #|}
+  )
+
+  m
+}

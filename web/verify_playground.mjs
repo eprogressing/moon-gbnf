@@ -59,6 +59,7 @@ async function runSuiteA(bridge) {
   assert.equal(typeof bridge.compile_gbnf_playground, "function");
   assert.equal(typeof bridge.compile_schema_playground, "function");
   assert.equal(typeof bridge.step_decode_playground, "function");
+  assert.equal(typeof bridge.validate_draft2020_playground, "function");
 
   // A1: JSON Schema (pattern, allOf, integer min/max, additionalProperties)
   const validSchema = JSON.stringify({
@@ -307,6 +308,127 @@ async function runSuiteA(bridge) {
   assert.equal(schemaBad.ok, true);
   assert.equal(schemaBad.accepted, false);
   assert.equal(schemaBad.valid_prefix_len, 9);
+  assert.equal(schemaBad.decoder_mode, "layer1_pure_gbnf");
+
+  // A4: Layer 2 Draft 2020-12 validation, compile_schema_playground routing, and stateful stepping
+  const l2UniqueSchema = JSON.stringify({
+    type: "array",
+    items: { type: "number", multipleOf: 0.25 },
+    uniqueItems: true,
+    minItems: 2,
+  });
+  const l2Compile = JSON.parse(bridge.compile_schema_playground(l2UniqueSchema));
+  assert.equal(l2Compile.ok, false);
+  assert.equal(l2Compile.layer2_supported, true);
+  assert.equal(l2Compile.decoder_mode, "layer2_stateful");
+  assert.ok(l2Compile.domain_gbnf.includes("root ::="));
+
+  assert.equal(schemaRes.layer2_supported, true);
+  assert.equal(schemaRes.decoder_mode, "layer1_pure_gbnf");
+  assert.equal(badJson.layer2_supported, false);
+  assert.equal(badJson.decoder_mode, "invalid");
+
+  // validate_draft2020_playground
+  const valOk = JSON.parse(
+    bridge.validate_draft2020_playground(l2UniqueSchema, "[0.25,0.5]", false),
+  );
+  assert.equal(valOk.ok, true);
+  assert.equal(valOk.valid, true);
+  assert.equal(valOk.errors.length, 0);
+
+  const valDup = JSON.parse(
+    bridge.validate_draft2020_playground(l2UniqueSchema, "[0.25,0.25]", false),
+  );
+  assert.equal(valDup.ok, true);
+  assert.equal(valDup.valid, false);
+  assert.ok(valDup.errors.some((e) => e.keyword === "uniqueItems"));
+
+  const emailSchema = JSON.stringify({ type: "string", format: "email" });
+  const valEmailLoose = JSON.parse(
+    bridge.validate_draft2020_playground(emailSchema, '"not-email"', false),
+  );
+  assert.equal(valEmailLoose.ok, true);
+  assert.equal(valEmailLoose.valid, true);
+  const valEmailStrict = JSON.parse(
+    bridge.validate_draft2020_playground(emailSchema, '"not-email"', true),
+  );
+  assert.equal(valEmailStrict.ok, true);
+  assert.equal(valEmailStrict.valid, false);
+  assert.ok(valEmailStrict.errors.some((e) => e.keyword === "format"));
+
+  // Layer 2 mid-stream pruning & vocab masking
+  const l2Vocab = JSON.stringify({
+    tokens: ["<eos>", "0.25]", "0.3]", "0.5]", "1.25]"],
+    eos_token_id: 0,
+  });
+  const l2Mid = JSON.parse(
+    bridge.step_decode_playground(l2UniqueSchema, "schema", "[0.25,", l2Vocab),
+  );
+  assert.equal(l2Mid.ok, true);
+  assert.equal(l2Mid.accepted, true);
+  assert.equal(l2Mid.is_complete, false);
+  assert.equal(l2Mid.decoder_mode, "layer2_stateful");
+  assert.deepEqual(l2Mid.allowed_token_ids, [3, 4]);
+
+  const l2DupReject = JSON.parse(
+    bridge.step_decode_playground(l2UniqueSchema, "schema", "[0.25,0.25]", l2Vocab),
+  );
+  assert.equal(l2DupReject.ok, true);
+  assert.equal(l2DupReject.accepted, false);
+  assert.equal(l2DupReject.decoder_mode, "layer2_stateful");
+  assert.ok(typeof l2DupReject.layer2_error === "string" && l2DupReject.layer2_error.length > 0);
+
+  // Layer 2 overlapping oneOf <eos> gating
+  const oneOfSchema = JSON.stringify({
+    type: "integer",
+    oneOf: [{ multipleOf: 3 }, { multipleOf: 5 }],
+  });
+  const oneOf15 = JSON.parse(
+    bridge.step_decode_playground(oneOfSchema, "schema", "15", '["<eos>","3"]'),
+  );
+  assert.equal(oneOf15.ok, true);
+  assert.equal(oneOf15.accepted, true);
+  assert.equal(oneOf15.is_complete, false);
+  assert.equal(oneOf15.decoder_mode, "layer2_stateful");
+  assert.ok(!oneOf15.allowed_token_ids.includes(0));
+  assert.ok(typeof oneOf15.eos_block_reason === "string" && oneOf15.eos_block_reason.includes("oneOf"));
+
+  const oneOf9 = JSON.parse(
+    bridge.step_decode_playground(oneOfSchema, "schema", "9", '["<eos>","3"]'),
+  );
+  assert.equal(oneOf9.ok, true);
+  assert.equal(oneOf9.is_complete, true);
+  assert.ok(oneOf9.allowed_token_ids.includes(0));
+
+  // Forced schema_layer2 & schema_strict_format modes
+  const draft2020SimpleSchema = JSON.stringify({
+    type: "object",
+    properties: {
+      code: { type: "string", pattern: "^[A-Z]{2}-[0-9]{3}$" },
+      port: { type: "integer", minimum: 1, maximum: 65535 },
+    },
+    required: ["code", "port"],
+    additionalProperties: false,
+  });
+  const forcedL2 = JSON.parse(
+    bridge.step_decode_playground(
+      draft2020SimpleSchema,
+      "schema_layer2",
+      '{"code":"AB-123","port":8080}',
+      '["<eos>"]',
+    ),
+  );
+  assert.equal(forcedL2.ok, true);
+  assert.equal(forcedL2.decoder_mode, "layer2_stateful");
+  assert.equal(forcedL2.is_complete, true);
+
+  const strictFmtBad = JSON.parse(
+    bridge.step_decode_playground(emailSchema, "schema_strict_format", '"bad"', '["<eos>"]'),
+  );
+  assert.equal(strictFmtBad.ok, true);
+  assert.equal(strictFmtBad.decoder_mode, "layer2_stateful");
+  assert.equal(strictFmtBad.is_complete, false);
+  assert.deepEqual(strictFmtBad.allowed_token_ids, []);
 
   console.log("[Suite A] PASS");
 }
@@ -523,6 +645,7 @@ async function runSuiteB3(bridge) {
     "preset-select",
     "source-gutter",
     "source-input",
+    "decoder-tier-badge",
     "compile-status",
     "diagnostics-list",
     "rules-list",
@@ -547,6 +670,10 @@ async function runSuiteB3(bridge) {
 
   assert.equal(byId.get("engine-status").getAttribute("data-state"), "ready");
   assert.equal(byId.get("compile-status").getAttribute("data-ok"), "true");
+  assert.equal(
+    byId.get("decoder-tier-badge").getAttribute("data-tier"),
+    "layer1_pure_gbnf",
+  );
   assert.ok(byId.get("compiled-gbnf-preview").textContent.includes("root ::="));
 
   // Switch to allOf + min/max schema preset
@@ -873,6 +1000,129 @@ async function runSuiteB3(bridge) {
     "vocab-invalid",
   );
   assert.equal(byId.get("mask-summary").getAttribute("data-total"), "3");
+
+  // Layer 2 Preset 1: Unique Array + multipleOf (auto-upgrade badge, mid-stream pruning, <eos> gate)
+  byId.get("preset-select").value = "schema-l2-unique-multiple";
+  byId.get("preset-select").dispatch("change");
+  assert.equal(byId.get("compile-status").getAttribute("data-ok"), "true");
+  assert.equal(
+    byId.get("decoder-tier-badge").getAttribute("data-tier"),
+    "layer2_stateful",
+  );
+  assert.ok(byId.get("decoder-tier-badge").textContent.includes("Layer 2"));
+  assert.ok(byId.get("compiled-gbnf-preview").textContent.includes("Layer 2"));
+  assert.ok(byId.get("compiled-gbnf-preview").textContent.includes("root ::="));
+
+  byId.get("decode-input").value = "[0.25,";
+  byId.get("decode-input").dispatch("input");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "valid-prefix",
+  );
+  // In preset vocab: #6 is "0.25]" (duplicate -> pruned), #7 is "0.3]" (not multipleOf 0.25 -> pruned), #8 is "0.5]" (allowed)
+  const l2ChipDup = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "6");
+  const l2ChipBadMult = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "7");
+  const l2ChipGood = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "8");
+  assert.equal(l2ChipDup.getAttribute("data-allowed"), "false");
+  assert.equal(l2ChipBadMult.getAttribute("data-allowed"), "false");
+  assert.equal(l2ChipGood.getAttribute("data-allowed"), "true");
+
+  // Click allowed "0.5]" chip -> complete + <eos> allowed
+  l2ChipGood.dispatch("click");
+  assert.equal(byId.get("decode-input").value, "[0.25,0.5]");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "complete",
+  );
+  const l2EosChip = byId
+    .get("mask-results-list")
+    .children.find((c) => c.getAttribute("data-id") === "0");
+  assert.equal(l2EosChip.getAttribute("data-allowed"), "true");
+
+  // Duplicate typed directly is rejected mid-stream
+  byId.get("decode-input").value = "[0.25,0.25]";
+  byId.get("decode-input").dispatch("input");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "rejected",
+  );
+  assert.ok(byId.get("decode-step-error").textContent.length > 0);
+
+  // Layer 2 Preset 2: Overlapping oneOf blocks <eos> on 15, allows on 9
+  byId.get("preset-select").value = "schema-l2-overlapping-oneof";
+  byId.get("preset-select").dispatch("change");
+  assert.equal(
+    byId.get("decoder-tier-badge").getAttribute("data-tier"),
+    "layer2_stateful",
+  );
+  byId.get("decode-input").value = "15";
+  byId.get("decode-input").dispatch("input");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "valid-prefix",
+  );
+  assert.equal(
+    byId
+      .get("mask-results-list")
+      .children.find((c) => c.getAttribute("data-id") === "0")
+      .getAttribute("data-allowed"),
+    "false",
+  );
+  assert.ok(byId.get("decode-step-error").textContent.includes("oneOf"));
+
+  byId.get("btn-load-sample").dispatch("click");
+  assert.equal(byId.get("decode-input").value, "9");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "complete",
+  );
+  assert.equal(
+    byId
+      .get("mask-results-list")
+      .children.find((c) => c.getAttribute("data-id") === "0")
+      .getAttribute("data-allowed"),
+    "true",
+  );
+
+  // Layer 2 Preset 3: if/then/else + unevaluatedProperties
+  byId.get("preset-select").value = "schema-l2-if-then-unevaluated";
+  byId.get("preset-select").dispatch("change");
+  assert.equal(
+    byId.get("decoder-tier-badge").getAttribute("data-tier"),
+    "layer2_stateful",
+  );
+  byId.get("btn-load-sample").dispatch("click");
+  assert.equal(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "complete",
+  );
+  assert.equal(
+    byId
+      .get("mask-results-list")
+      .children.find((c) => c.getAttribute("data-id") === "0")
+      .getAttribute("data-allowed"),
+    "true",
+  );
+
+  byId.get("decode-input").value = '{"kind":"card","last4":"4242","extra":1}';
+  byId.get("decode-input").dispatch("input");
+  assert.notEqual(
+    byId.get("decode-status-badge").getAttribute("data-status"),
+    "complete",
+  );
+  assert.equal(
+    byId
+      .get("mask-results-list")
+      .children.find((c) => c.getAttribute("data-id") === "0")
+      .getAttribute("data-allowed"),
+    "false",
+  );
 
   console.log("[Suite B3] PASS");
 }
@@ -1553,6 +1803,130 @@ async function runSuiteB4(stageDir) {
     assert.equal(
       await cdp.evalExpr('document.getElementById("mask-summary").getAttribute("data-total")'),
       "3",
+    );
+
+    // 10. Layer 2 Showcase (Chromium CDP): Decoder Tier Badge, mid-stream pruning, and <eos> gating
+    await cdp.evalExpr(`(() => {
+      const sel = document.getElementById("preset-select");
+      sel.value = "schema-l2-unique-multiple";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decoder-tier-badge").getAttribute("data-tier")',
+      ),
+      "layer2_stateful",
+    );
+    assert.ok(
+      (
+        await cdp.evalExpr('document.getElementById("decoder-tier-badge").textContent')
+      ).includes("Layer 2"),
+    );
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("compile-status").getAttribute("data-ok")'),
+      "true",
+    );
+    assert.ok(
+      (
+        await cdp.evalExpr('document.getElementById("compiled-gbnf-preview").textContent')
+      ).includes("Layer 2"),
+    );
+
+    // Mid-stream pruning at "[0.25,": duplicate "0.25]" (#6) and non-multiple "0.3]" (#7) blocked; "0.5]" (#8) allowed
+    await cdp.evalExpr(`(() => {
+      const inp = document.getElementById("decode-input");
+      inp.value = "[0.25,";
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="6"]\').getAttribute("data-allowed")',
+      ),
+      "false",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="7"]\').getAttribute("data-allowed")',
+      ),
+      "false",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="8"]\').getAttribute("data-allowed")',
+      ),
+      "true",
+    );
+    await cdp.evalExpr('document.querySelector(\'.token-chip[data-id="8"]\').click()');
+    assert.equal(
+      await cdp.evalExpr('document.getElementById("decode-input").value'),
+      "[0.25,0.5]",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "complete",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="0"]\').getAttribute("data-allowed")',
+      ),
+      "true",
+    );
+
+    // Overlapping oneOf: 15 blocks <eos>; 9 allows <eos>
+    await cdp.evalExpr(`(() => {
+      const sel = document.getElementById("preset-select");
+      sel.value = "schema-l2-overlapping-oneof";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      const inp = document.getElementById("decode-input");
+      inp.value = "15";
+      inp.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "valid-prefix",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="0"]\').getAttribute("data-allowed")',
+      ),
+      "false",
+    );
+    await cdp.evalExpr('document.getElementById("btn-load-sample").click()');
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "complete",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="0"]\').getAttribute("data-allowed")',
+      ),
+      "true",
+    );
+
+    // if/then/else + unevaluatedProperties preset
+    await cdp.evalExpr(`(() => {
+      const sel = document.getElementById("preset-select");
+      sel.value = "schema-l2-if-then-unevaluated";
+      sel.dispatchEvent(new Event("change", { bubbles: true }));
+      document.getElementById("btn-load-sample").click();
+    })()`);
+    assert.equal(
+      await cdp.evalExpr(
+        'document.getElementById("decode-status-badge").getAttribute("data-status")',
+      ),
+      "complete",
+    );
+    assert.equal(
+      await cdp.evalExpr(
+        'document.querySelector(\'.token-chip[data-id="0"]\').getAttribute("data-allowed")',
+      ),
+      "true",
     );
 
     assert.deepEqual(browserErrors, []);

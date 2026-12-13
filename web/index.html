@@ -58,6 +58,9 @@
               <option value="schema-regex-pattern">Schema: Regex pattern + bounds</option>
               <option value="schema-allof-bounds">Schema: allOf + integer min/max</option>
               <option value="schema-tool-call">Schema: Tool-call payload</option>
+              <option value="schema-l2-unique-multiple">Layer 2: Unique Array + multipleOf</option>
+              <option value="schema-l2-overlapping-oneof">Layer 2: Overlapping oneOf</option>
+              <option value="schema-l2-if-then-unevaluated">Layer 2: if/then/else + unevaluatedProperties</option>
               <option value="gbnf-arithmetic">GBNF: Arithmetic expression</option>
               <option value="gbnf-left-recursion">GBNF: Left recursion error</option>
               <option value="gbnf-undefined-rule">GBNF: Undefined rule error</option>
@@ -69,7 +72,10 @@
         <div class="editor-card">
           <div class="section-bar">
             <span class="section-title">Source Definition</span>
-            <span id="compile-status" class="status-badge" data-ok="true">Ready</span>
+            <div class="compile-badges">
+              <span id="decoder-tier-badge" class="pill tier-badge" data-tier="layer1_pure_gbnf">Layer 1 · Pure GBNF</span>
+              <span id="compile-status" class="status-badge" data-ok="true">Ready</span>
+            </div>
           </div>
           <div class="editor-shell">
             <div id="source-gutter" class="editor-gutter" aria-hidden="true"></div>

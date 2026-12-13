@@ -14,6 +14,8 @@ pub fn format_allowed_ranges(Array[@moon-gbnf.CharRange]) -> String
 
 pub fn step_decode_playground(String, String, String, String) -> String
 
+pub fn validate_draft2020_playground(String, String, Bool) -> String
+
 // Errors
 
 // Types and methods

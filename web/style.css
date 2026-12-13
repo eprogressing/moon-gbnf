@@ -10,6 +10,10 @@
   --accent-soft: rgba(88, 166, 255, 0.14);
   --ok: #3fb950;
   --ok-soft: rgba(63, 185, 80, 0.14);
+  --teal: #2dd4bf;
+  --teal-soft: rgba(45, 212, 191, 0.14);
+  --l2: #a78bfa;
+  --l2-soft: rgba(139, 92, 246, 0.16);
   --warn: #d29922;
   --warn-soft: rgba(210, 153, 34, 0.16);
   --err: #f85149;
@@ -97,6 +101,38 @@ body {
 .status-badge[data-status="rejected"],
 .status-badge[data-status="invalid-grammar"],
 .status-badge[data-status="vocab-invalid"] {
+  color: var(--err);
+  border-color: rgba(248, 81, 73, 0.45);
+  background: var(--err-soft);
+}
+
+.compile-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tier-badge[data-tier="layer1_pure_gbnf"] {
+  color: var(--teal);
+  border-color: rgba(45, 212, 191, 0.45);
+  background: var(--teal-soft);
+}
+
+.tier-badge[data-tier="layer2_stateful"],
+.status-badge[data-layer="layer2"] {
+  color: var(--l2);
+  border-color: rgba(167, 139, 250, 0.5);
+  background: var(--l2-soft);
+}
+
+.tier-badge[data-tier="gbnf"] {
+  color: var(--accent);
+  border-color: rgba(88, 166, 255, 0.45);
+  background: var(--accent-soft);
+}
+
+.tier-badge[data-tier="invalid"] {
   color: var(--err);
   border-color: rgba(248, 81, 73, 0.45);
   background: var(--err-soft);
@@ -367,6 +403,13 @@ select:focus {
   border-left-color: var(--warn);
 }
 
+.diagnostic-card[data-severity="info"] {
+  border-left-color: var(--l2);
+  background: var(--l2-soft);
+  border-color: rgba(167, 139, 250, 0.45);
+  cursor: default;
+}
+
 .diagnostic-card[data-code="LeftRecursion"],
 .diagnostic-card[data-code="UndefinedRule"] {
   background: var(--err-soft);
@@ -396,6 +439,11 @@ select:focus {
 .diag-badge-warning {
   background: var(--warn-soft);
   color: var(--warn);
+}
+
+.diag-badge-info {
+  background: rgba(139, 92, 246, 0.25);
+  color: var(--l2);
 }
 
 .diag-loc,
@@ -438,6 +486,12 @@ select:focus {
   border-color: rgba(210, 153, 34, 0.55);
   background: var(--warn-soft);
   color: var(--warn);
+}
+
+.rule-chip.is-layer2 {
+  border-color: rgba(167, 139, 250, 0.5);
+  background: var(--l2-soft);
+  color: var(--l2);
 }
 
 .code-preview {
@@ -501,6 +555,10 @@ select:focus {
   font-size: 0.78rem;
   color: var(--err);
   font-family: var(--font-mono);
+}
+
+.inline-error[data-kind="eos-gate"] {
+  color: var(--l2);
 }
 
 .next-chars-summary {

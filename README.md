@@ -1,7 +1,7 @@
 # moon-gbnf
 
-**纯 MoonBit 实现的 GBNF（GGML BNF）语法编译器、JSON Schema 编译器与 LLM 结构化受限解码引擎**  
-*A pure MoonBit 1.0, zero-FFI GBNF grammar compiler, static validator, JSON Schema → GBNF compiler, and incremental constrained decoding engine for LLMs.*
+**纯 MoonBit 实现的 GBNF（GGML BNF）语法编译器、完整 JSON Schema Draft 2020-12 校验器与双层 LLM 结构化受限解码引擎**  
+*A pure MoonBit 1.0, zero-FFI GBNF grammar compiler, full JSON Schema Draft 2020-12 validator, and unified dual-layer constrained decoding engine for LLMs.*
 
 [![CI](https://github.com/eprogressing/moon-gbnf/actions/workflows/ci.yml/badge.svg)](https://github.com/eprogressing/moon-gbnf/actions/workflows/ci.yml)
 [![mooncakes.io](https://img.shields.io/badge/mooncakes.io-eprogressing%2Fmoon--gbnf-purple.svg)](https://mooncakes.io/docs/eprogressing/moon-gbnf)
@@ -27,8 +27,8 @@
 - **在线地址**：<https://eprogressing.github.io/moon-gbnf/>
 - **技术架构**：基于零 FFI 的 MoonBit ESM 外设桥接包（`playground_bridge/`）与纯静态 Web 应用（`web/`），通过 `.github/workflows/pages.yml` 自动部署到 GitHub Pages。
 - **双栏实时交互**：
-  - **左侧面板（Grammar / JSON Schema 编译与静态诊断）**：支持 GBNF 与 JSON Schema 实时切换、内置正则 `pattern` / `allOf` / 整数边界 / `additionalProperties` / 错误诊断预设，实时展示语法规则与静态分析报错（高亮左递归 `LeftRecursion`、未定义规则 `UndefinedRule` 及精确 `line:col`）。
-  - **右侧面板（逐字符受限解码与词表 Token 掩码）**：支持逐字符推进（`Step +1 char`）、实时显示合法前缀长度、下一合法字符区间（`allowed_ranges`）以及词表 Token 掩码（含 `<eos>` 门控）。
+  - **左侧面板（Grammar / JSON Schema 编译与静态诊断）**：支持 GBNF 与 JSON Schema 实时切换、实时展示 **Layer 1 · Pure GBNF** / **Layer 2 · Stateful Draft 2020-12** 层级徽章与静态分析报错（高亮左递归 `LeftRecursion`、未定义规则 `UndefinedRule` 及精确 `line:col`），内置 Layer 1 与 Layer 2 典型预置案例（重叠 `oneOf`、`uniqueItems` + `multipleOf`、`if/then/else` + `unevaluatedProperties`）。
+  - **右侧面板（逐字符受限解码与词表 Token 掩码）**：支持逐字符推进（`Step +1 char`）、实时显示合法前缀长度、下一合法字符区间（`allowed_ranges`）、Layer 2 中途语义剪枝诊断以及词表 Token 掩码（含严格 `<eos>` 门控）。
 - **本地构建与预览**：
   ```bash
   moon build --target js --release && node web/build.mjs --stage _build/pages
@@ -40,19 +40,11 @@
 ## 核心特性与架构
 
 ```text
-  JSON Schema ──▶ [JSON Schema + Regex Compiler] ──┐
-                                                   ▼
-  GBNF Text   ──▶ [Lexer & Parser] ──────────▶ [AST & Static Validator]
-                                                   │
-                                                   ▼
-                                          [Normalized Flat IR]
-                                                   │
-                                                   ▼
-                        [Incremental Constrained Decoding Engine]
-                        ├── accept_codepoint / accept_str (事务式增量校验)
-                        ├── allowed_ranges (合法 Unicode 码点区间并集)
-                        ├── mask_vocab / allowed_token_ids (128-entry ASCII 位图 + 前缀缓存)
-                        └── clone (O(1) 尾递归优化 + Beam Search 快照回溯)
+  JSON Schema ──▶ [SchemaDecoder::new() 双层自动路由]
+                    ├── Layer 1 (PureGbnf):    [JSON Schema + Regex → GBNF] ──▶ [GrammarState + 128k VocabStepCache]
+                    └── Layer 2 (StatefulL2):  [静态域 GBNF 过近似] + [IncJsonState 增量解析 & 中途语义剪枝]
+                                               + [Draft202012Validator (完整 Draft 2020-12 & <eos> 严格门控)]
+  GBNF Text   ──▶ [Lexer & Parser] ──────────▶ [AST & Static Validator] ──▶ [Normalized Flat IR] ──▶ [GrammarState]
 ```
 
 ### 已实现模块
@@ -77,36 +69,50 @@
 - [x] **大词表优化增量受限解码状态机**（`engine.mbt`, `mask.mbt`）
   - 紧凑非字符串 `StackSet` 去重 + 尾调用优化（长序列恒定栈深）、事务式回滚、`clone()` 状态快照、`reset()` 状态复用
   - 128 项 ASCII 位图 + `VocabStepCache` 状态前缀缓存，面向 32k–128k 词表优化 `mask_vocab()` / `allowed_token_ids()`（含 EOS 门控）
+- [x] **Layer 2 完整 JSON Schema Draft 2020-12 校验器与基础引擎**（`decimal.mbt`, `ecma_regex.mbt`, `draft2020_format.mbt`, `draft2020_uri.mbt`, `draft2020_validator.mbt`）
+  - 纯 MoonBit 任意精度十进制 `DecNum`（无浮点误差，支持 `bignum`、`1e309` 溢出、`multipleOf: 0.0001`）、零 FFI ECMA-262 Unicode 正则引擎（支持非 BMP、前后瞻、反向引用、Unicode 属性类）、19 种严格 RFC `format` 校验（含闰年历法、UTC 闰秒、Punycode/IDNA2008、RFC 6570）
+  - RFC 3986 URI 解析、JSON Pointer、嵌套 `$id` / `$anchor` / `$dynamicAnchor` 动态作用域栈（含 §8.2.3.2 bookend 规则）与 9 份离线内置 Draft 2020-12 标准元 Schema
+  - 完整 Core + Applicator + Validation + Unevaluated（精确注解传播与失败分支丢弃），**100% 离线通过官方 `JSON-Schema-Test-Suite (draft2020-12)` 全量 67 文件 / 493 组 / 2,306 条断言（`wasm-gc`/`native`/`js` 三后端全绿）**
+- [x] **统一双层受限解码器 `SchemaDecoder`**（`inc_json.mbt`, `schema_decoder.mbt`）
+  - 自动路由：纯 CFG 子集直通 Layer 1 `PureGbnf`（享 128k 词表 1.68 ms/step 加速）；遇到非 CFG / 注解依赖 / 远程 `$ref` / 严格 `format_assertion` 或 `--layer2` 时自动切换 Layer 2 `StatefulLayer2`
+  - 静态域 GBNF 过近似 + 可克隆增量 JSON 解析器 `IncJsonState` + 键名/属性值/数组元素/容器闭合边界即时语义剪枝 + `<eos>` 严格门控（零违规放行）
 - [x] **跨后端 CLI 工具、基准套件与浏览器桥接**（`cmd/`, `bench/`, `playground_bridge/`, `web/`）
-  - 实用纯 MoonBit 零 FFI CLI 子命令（`demo`, `validate`, `schema`, `decode`, `mask`, `bench`, `help`）
-  - 32k / 64k / 128k 确定性基准测试套件与全套 `llama.cpp` 标准语法兼容测试（`compat_test.mbt`）
+  - 实用纯 MoonBit 零 FFI CLI 子命令（`demo`, `validate`, `schema`, `validate-json`, `decode`, `mask`, `bench`, `help`），`decode`/`mask --schema` 支持双层自动路由、`--layer2` 与 `--format-assertion`
+  - 32k / 64k / 128k 确定性基准测试套件、`llama.cpp` 标准语法兼容测试（`compat_test.mbt`）与官方 Draft 2020-12 零 FFI E2E 测试包（`e2e/draft2020_12/`）
 
 ---
 
 ## JSON Schema Draft 2020-12 完整标准终点、组合约束语义与输入输出案例
 
-### 完整标准终点（双层架构，不排除 Draft 2020-12 必要行为）
+### 完整标准终点（`v0.2.0` 双层无损架构已全面落地）
 
-`moon-gbnf` 的最终目标为**完整对齐 [JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/schema)（Core + Applicator + Validation 全部必选语义）**，并以官方 `JSON-Schema-Test-Suite`（`draft2020-12` 必选测试集）作为最终验收终点（同时向后兼容 Draft-07 `definitions` 与 Draft-04 布尔型 `exclusiveMinimum`/`exclusiveMaximum`）。由于完整的 Draft 2020-12 语义严格强于上下文无关文法（CFG），项目采用**双层架构**实现无损语义承诺：
+`moon-gbnf` 完整对齐 **[JSON Schema Draft 2020-12](https://json-schema.org/draft/2020-12/schema)（Core + Applicator + Validation + Unevaluated 全部必选语义）**，并已 **100% 离线零 FFI 通过官方 `JSON-Schema-Test-Suite (draft2020-12)`**（`wasm-gc` / `native` / `js` 三后端全绿）：
 
-1. **Layer 1 — 纯 GBNF 上下文无关编译层（当前 `v0.1.5` 已落地，严格 Fail-Closed）**：将所有上下文无关可无损表达的 Draft 2020-12 约束直接编译为纯 GBNF 状态机与 128k 词表 Token 掩码；`compile_json_schema` 入口对尚未完成或超出纯 CFG 无损表达范围的关键词与组合一律显式返回 `SchemaError::UnsupportedSchema`（绝不静默丢弃或降级放行）。
-2. **Layer 2 — 完整 Draft 2020-12 语义校验与有状态增量门控层（决赛阶段补齐）**：针对理论上非上下文无关或依赖跨分支注解的 Draft 2020-12 必选行为（对象任意键序、`prefixItems`、`contains`/`minContains`/`maxContains`、`uniqueItems`、`minProperties`/`maxProperties`、`patternProperties`、`propertyNames`、`dependentRequired`/`dependentSchemas`、`unevaluatedProperties`/`unevaluatedItems`、浮点 `number` 范围与 `multipleOf`、以及通用 `not`/`if-then-else`/任意重叠 `oneOf`/`$dynamicRef`），构建纯 MoonBit 完整 Draft 2020-12 校验器（`validate_draft2020_12`）与有状态增量解码器（GBNF 合法 JSON/值域过近似 + 有状态语义门控拦截非法分支与 `<eos>`），最终完整通过 `JSON-Schema-Test-Suite (draft2020-12)` 必选用例。
+| 官方测试集分组（`e2e/draft2020_12/`） | 测试文件数 | 测试组数 | 断言总数 | `wasm-gc` | `native` | `js` |
+|---|---:|---:|---:|:---:|:---:|:---:|
+| **Required（Core / Applicator / Validation / Unevaluated）** | 39 | 386 | 1,210 | **100%** | **100%** | **100%** |
+| **Format（Annotation + 全部 19 种 Strict Assertion）** | 20 | 61 | 943 | **100%** | **100%** | **100%** |
+| **Core Optional（`bignum`, `float-overflow`, `non-bmp-regex`, `ecmascript-regex`, `format-assertion`, `dynamicRef`, `format-time`, `format-regex`）** | 8 | 46 | 153 | **100%** | **100%** | **100%** |
+| **合计（Official Draft 2020-12 Suite）** | **67** | **493** | **2,306** | **67/67** | **67/67** | **67/67** |
 
-### 组合约束实际语义与分阶段状态
+双层无损架构分工明确且保持 **100% 向后兼容**：
 
-| 关键词 / 特性 | 当前 `v0.1.5`（Layer 1 纯 GBNF） | 最终终点（Layer 1 + Layer 2） | 实际语义说明 |
+1. **Layer 1 — 纯 GBNF 上下文无关编译层（`compile_json_schema` / `json_schema_to_gbnf`，严格 Fail-Closed）**：将所有上下文无关可无损表达的 Draft 2020-12 约束直接编译为纯 GBNF 状态机与 128k 词表 Token 掩码；遇到超出纯 CFG 无损表达范围的关键词与组合一律显式返回 `SchemaError::UnsupportedSchema`（绝不静默丢弃或降级放行）。
+2. **Layer 2 — 完整 Draft 2020-12 语义校验与统一双层有状态解码层（`Draft202012Validator` / `validate_draft2020_12` / `SchemaDecoder`，`v0.2.0` 已落地）**：完整覆盖全部非 CFG 与跨分支注解依赖的 Draft 2020-12 必选行为（对象任意键序、`prefixItems`、`contains`/`minContains`/`maxContains`、`uniqueItems`、`minProperties`/`maxProperties`、`patternProperties`、`propertyNames`、`dependentRequired`/`dependentSchemas`、`unevaluatedProperties`/`unevaluatedItems`、任意精度浮点范围与 `multipleOf`、19 种严格 `format` 历法/闰秒/IDNA2008、完整 ECMA-262 正则与 Unicode 代理对码点长度、以及通用 `not`/`if-then-else`/任意重叠 `oneOf`/`$dynamicRef`）。调用 `SchemaDecoder::new(schema)` 时自动优先路由 Layer 1，并在需要时无感升级至 Layer 2 有状态增量剪枝与 `<eos>` 严格门控。
+
+### 组合约束实际语义与双层支持矩阵
+
+| 关键词 / 特性 | Layer 1（`compile_json_schema` 纯 GBNF） | Layer 2（`Draft202012Validator` & `SchemaDecoder`） | 实际语义说明 |
 | :--- | :--- | :--- | :--- |
-| `type`（单类型与联合类型）、`const`、`enum`、布尔 Schema | **已实现（精确对齐）** | **完整对齐** | 严格区分 `integer` 与 `number`；`const`/`enum` 校验所有同级约束（含 Unicode 码点长度、`format`、`pattern`），冲突则拒编；未声明 `type` 且混用多类型关键字时 Fail-Closed |
-| **`$defs` + 内部 `$ref`（含递归与同级约束）** | **已实现（Draft 2020-12 合取）** | **完整对齐（含 `$dynamicRef`）** | **`$ref` 绝不丢弃同级关键字**：`$ref` 与所有同级约束按逻辑合取（交集）编译；支持递归树/链表及根节点附带同级 `required`；同级含未支持关键词或不可满足组合直接 Fail-Closed |
-| **`allOf`** | **已实现（递归交集 + 冲突检测）** | **完整对齐** | 全部分支同时成立；合并类型、区间、长度、属性、必填与 `additionalProperties`，矛盾或含未支持关键词直接报错 |
-| **`anyOf`** | **已实现（逻辑析取）** | **完整对齐** | 至少命中 1 个分支；当前带同级约束可通过 `allOf` 包裹分发，直接同级混写 Fail-Closed 拒编 |
-| **`oneOf`** | **已实现（严格 XOR + Fail-Closed）** | **完整对齐（任意重叠精确计数）** | **恰命中 1 个分支（0 个或 ≥2 个均拒绝）**：Layer 1 支持有限域 XOR、整数区间分段计数 XOR 与静态两两互斥证明，无法纯 CFG 化时 Fail-Closed；Layer 2 对任意重叠分支做精确计数门控 |
-| `properties`、`required`、`additionalProperties` | **已实现（声明键序）** | **完整对齐（支持任意键序）** | Layer 1 按声明顺序生成无歧义高效 GBNF（含前缀树 Trie 排除防绕过）；Layer 2 补齐任意键序与 `unevaluatedProperties` |
-| **`format` 与 `minLength`/`maxLength`/`pattern` 组合** | **已实现（无损边界 + Fail-Closed）** | **完整对齐（含任意格式与长度交集）** | **绝不静默丢弃长度约束**：`date`（定长 10）与 `uuid`（定长 36）校验长度区间兼容性，越界即拒编；`date-time` 按 `Z`（20 / 21+f）与 `±HH:MM`（25 / 26+f）精确无损展开任意合法长度区间，不可满足（如 `maxLength<20` 或 `[21,21]`）拒编；`email`（最短 6）仅对空洞约束 `minLength<=6` 无 `maxLength` 无损放行，任意非空洞长度约束（`minLength>6` 或存在 `maxLength`）一律 Fail-Closed 拒编；`pattern` 与长度/内置 `format` 混用一律 Fail-Closed；非内置 `format`（如 `uri`）按 Draft 2020-12 §7.2.1 仅作注解，不覆盖长度或 `pattern` |
-| `items`、`minItems`、`maxItems`、`minLength`、`maxLength`、`pattern`、`integer` 边界 | **已实现（精确子集）** | **完整对齐（含浮点与完整正则/数组）** | 支持 64 位整数任意闭/开/半开区间、核心正则/CFG `pattern` 与数组/字符串长度上下界；非 CFG 正则、浮点范围与 `additionalItems` 当前 Fail-Closed，Layer 2 完整覆盖 |
-| `not`、`if`/`then`/`else`、`dependentRequired`/`dependentSchemas`、`prefixItems`、`contains`、`uniqueItems`、`multipleOf`、`minProperties`/`maxProperties`、`patternProperties`、`propertyNames`、`unevaluatedProperties`/`unevaluatedItems` | **显式 Fail-Closed 拒编** | **Layer 2 完整实现** | 当前 `compile_json_schema` 遇到即返回 `UnsupportedSchema` 绝不放行；决赛阶段由 Layer 2 有状态门控与校验器完整支持 |
+| `type`（单类型与联合类型）、`const`、`enum`、布尔 Schema | **已实现（精确对齐）** | **100% 完整对齐** | 严格区分 `integer` 与 `number`（Layer 2 中 `1.0`、`1e2` 等按 Draft 2020-12 视为 `integer`）；`const`/`enum` 采用精确结构与十进制数值等价 |
+| **`$defs` + `$ref` + `$dynamicRef` / `$dynamicAnchor` + `$id` + `$vocabulary`** | **已实现（本地 `$ref`+同级合取）** | **100% 完整对齐（含动态作用域与外部 `remotes`）** | **`$ref` 绝不丢弃同级关键字**；Layer 2 完整实现 RFC 3986 URI 解析、嵌套 `$id` 资源边界、§8.2.3.2 `$dynamicRef` bookend 动态作用域栈与 9 份离线标准元 Schema |
+| **`allOf` / `anyOf` / `oneOf` / `not` / `if`-`then`-`else`** | **已实现（`allOf`/`anyOf`/严格 XOR `oneOf`，其余 Fail-Closed）** | **100% 完整对齐（任意重叠精确计数与注解隔离）** | `oneOf` 严格要求恰命中 1 个分支；失败分支与 `not` 内部注解严格丢弃，不向 `unevaluated*` 泄漏 |
+| `properties`、`patternProperties`、`additionalProperties`、`propertyNames`、`required`、`minProperties`/`maxProperties`、`dependentRequired`/`dependentSchemas`、`unevaluatedProperties` | **已实现（声明键序基础子集，其余 Fail-Closed）** | **100% 完整对齐（支持任意键序 + 键名闭合即时剪枝）** | Layer 1 按声明键序生成高效无歧义 GBNF；Layer 2 支持任意键序，在键名闭合时即时剪枝重复键、`maxProperties`、`propertyNames` 与 `additionalProperties: false`，在对象闭合时校验 `dependentRequired`/`unevaluatedProperties` |
+| `prefixItems`、`items`、`contains`/`minContains`/`maxContains`、`minItems`/`maxItems`、`uniqueItems`、`unevaluatedItems` | **已实现（`items`/`minItems`/`maxItems`，其余 Fail-Closed）** | **100% 完整对齐（含 `uniqueItems` 与 `maxItems` 实时剪枝）** | Layer 2 在数组元素闭合时即时拦截 `uniqueItems` 重复元素（含 `1 == 1.0`）、`maxItems` 与 `maxContains` 越界，并严格传递 `contains` 注解给 `unevaluatedItems` |
+| **`format` 与 `minLength`/`maxLength`/`pattern` 组合** | **已实现（无损边界 + Fail-Closed）** | **100% 完整对齐（19 种严格 `format` + ECMA-262 正则 + 代理对码点长度）** | Layer 1 绝不静默丢弃长度约束（`date`/`uuid`/`date-time` 无损定长或精确展开，`email`+长度 Fail-Closed）；Layer 2 完整支持闰年历法、UTC 闰秒、IDNA2008、非 BMP 正则、UTF-16 代理对单码点长度及任意格式与长度交集 |
+| 任意精度 `number` / `integer` 边界与 `multipleOf` | **已实现（64 位整数边界，浮点与 `multipleOf` Fail-Closed）** | **100% 完整对齐（`DecNum` 任意精度零误差）** | Layer 2 基于 `BigInt` 任意精度十进制实现 `multipleOf`（含 `0.0001`、`1e308`、`1e309`）与 `bignum` 精确比较，零 IEEE-754 精度丢失 |
 
-> **Layer 1 纯 CFG 无损边界补充说明**：内置 `date`/`date-time` 在 Layer 1 强制 RFC 3339 结构语法与精确长度边界（闰年/大小月历法校验由 Layer 2 补齐）；纯 GBNF 字符串长度按 JSON 字符单元计数（BMP 与常规 Unicode 标量值严格 1:1，UTF-16 代理对转义 `\uD800-\uDFFF` 的单码点归一化由 Layer 2 补齐）；对象动态附加键的全局去重与任意键序由 Layer 2 补齐。
+> **Layer 1 纯 CFG 边界不变性保证**：`v0.2.0` 保持 `compile_json_schema` 与 `json_schema_to_gbnf` 100% 向后兼容与严格 Fail-Closed；需完整 Draft 2020-12 能力（任意键序、非 CFG 关键词、严格历法 `format_assertion`、远程 `$ref`）时直接使用统一入口 `SchemaDecoder::new` 或 `Draft202012Validator::new`。
 
 ### 实测输入输出案例（均由 `moon test` 直接断言验证）
 
@@ -133,13 +139,18 @@
    - 输入 Schema：`{"$defs":{"PositiveInt":{"type":"integer","minimum":1}},"oneOf":[{"$ref":"#/$defs/PositiveInt","maximum":10},{"type":"integer","minimum":5,"maximum":15}]}`
    - 校验输出：仅命中左分支 `matches("3") == true`，仅命中右分支 `matches("12") == true`；**重叠区 `[5,10]` 命中两分支故 `matches("7") == false`**，越界 `matches("16") == false`。
    - 若两个开放对象分支存在重叠可能（如 `required: ["a"]` 与 `required: ["b"]` 且未设 `additionalProperties: false`），`compile_json_schema` 拒绝降级为并集，直接返回 `Err(UnsupportedSchema("oneOf branches 0 and 1 may overlap ..."))`。
-5. **词表级受限解码 Token 掩码输出**：
+5. **词表级受限解码 Token 掩码输出（Layer 1）**：
    - 输入 Schema：`{"type":"object","properties":{"code":{"type":"string","pattern":"^[A-Z]{2}[0-9]$"},"count":{"type":"integer","minimum":1,"maximum":12}},"required":["code","count"],"additionalProperties":false}`
    - 词表 `["<eos>", "{\"code\": \"", "AZ9", "az9", "\", \"count\": ", "12", "13", "}"]`：
      - 初始状态 `allowed_token_ids` → **`[1]`**；
      - 输入 `"{\"code\": \""` 后 → **`[2]`**（非法小写 `"az9"` 被掩码屏蔽）；
      - 输入 `"AZ9\", \"count\": "` 后 → **`[5]`**（越界 `"13"` 被掩码屏蔽）；
      - 输入 `"12}"` 后 `is_complete() == true`，`allowed_token_ids` → **`[0]`**（仅放行 `<eos>`）。
+6. **Layer 2 统一双层 `SchemaDecoder` 中途语义剪枝与 `<eos>` 严格门控**：
+   - **`uniqueItems: true` 实时去重剪枝**：输入 Schema `{"type":"array","uniqueItems":true}` 自动路由至 `DecoderMode::StatefulLayer2`；接收前缀 `"[1,"` 后，对词表 `["<eos>", "1]", "2]"]` 调用 `allowed_token_ids(vocab, eos_token_id=0)` → **`[2]`**（重复元素 `"1]"` 与未完成 `<eos>` 被即时屏蔽，仅放行 `"2]"`）。
+   - **任意重叠 `oneOf` 精确计数 `<eos>` 门控**：输入 Schema `{"oneOf":[{"type":"integer","multipleOf":3},{"type":"integer","multipleOf":5}]}` → `matches("9") == true`、`matches("10") == true`、**`matches("15") == false`**（输入 `"15"` 后 `is_complete() == false`，`<eos>` 严格被掩码屏蔽）。
+   - **严格 RFC 3339 历法闰年 `format_assertion=true`**：输入 Schema `{"type":"string","format":"date"}` 配合 `format_assertion=true` → `matches("\"2024-02-29\"") == true`、**`matches("\"2023-02-29\"") == false`**。
+   - **任意键序 + `if`/`then`/`else` + `unevaluatedProperties: false`**：支持对象任意键序输入，并在容器闭合阶段精确执行跨分支注解校验。
 
 ---
 
@@ -157,6 +168,8 @@ moon check --target all --warn-list "+missing_doc" --deny-warn
 moon test --target wasm-gc
 moon test --target native
 moon test --target js
+# 运行官方 JSON-Schema-Test-Suite (draft2020-12) 全量零 FFI 测试（67 文件 / 2,306 断言）
+cd e2e && moon test draft2020_12 --target wasm-gc && moon test draft2020_12 --target native && moon test draft2020_12 --target js
 ```
 
 ### CLI 实用子命令（`cmd/`）
@@ -175,17 +188,23 @@ moon run cmd -- --help
 moon run cmd -- validate 'root ::= "ok" ("!" | "?")'
 moon run cmd -- validate "$(cat grammar.gbnf)"
 
-# 4. 将 JSON Schema 编译为原始 GBNF 文本
+# 4. 将 JSON Schema 编译为原始 GBNF 文本（Layer 1）
 moon run cmd -- schema '{"type":"object","properties":{"code":{"type":"string","pattern":"^[A-Z]{2}$"},"n":{"type":"integer","minimum":1,"maximum":9}},"required":["code","n"],"additionalProperties":false}'
 
-# 5. 增量解码校验（支持以 "-" 开头的输入参数及 --schema 模式）
+# 5. 完整 JSON Schema Draft 2020-12 实例校验（Layer 2，支持 --format-assertion）
+moon run cmd -- validate-json '{"type":"array","uniqueItems":true}' '[1,2,3]'
+moon run cmd -- validate-json '{"type":"string","format":"date"}' '"2023-02-29"' --format-assertion
+
+# 6. 增量解码校验（--schema 自动双层路由，支持 --layer2 / --format-assertion）
 moon run cmd -- decode 'root ::= "-" [0-9]+' "-1"
-moon run cmd -- decode --schema '{"type":"integer","minimum":1,"maximum":9}' "7"
+moon run cmd -- decode --schema '{"type":"array","uniqueItems":true}' '[1,2,3]'
+moon run cmd -- decode --schema '{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}}}' '{"b":2,"a":1}' --layer2
 
-# 6. 词表级 Token 掩码与下一合法字符区间查询
+# 7. 词表级 Token 掩码与下一合法字符区间查询（支持 Layer 2 中途语义剪枝）
 moon run cmd -- mask 'root ::= "ab"' "a" '["<eos>","a","b"]' --eos 0
+moon run cmd -- mask --schema '{"type":"array","uniqueItems":true}' '[1,' '["<eos>","1]","2]"]'
 
-# 7. 运行纯 MoonBit 32k / 64k / 128k 基准测试
+# 8. 运行纯 MoonBit 32k / 64k / 128k 基准测试
 moon run cmd -- bench
 ```
 
@@ -204,7 +223,7 @@ let vocab = ["<eos>", "{\"ok\":", "true", "false", "null", "}"]
 let allowed = state.allowed_token_ids(vocab, eos_token_id=0) // [1]
 ```
 
-#### 2. 直接从 JSON Schema 编译受限解码器
+#### 2. Layer 1 纯 GBNF JSON Schema 编译（严格 Fail-Closed）
 
 ```moonbit
 let schema =
@@ -220,6 +239,26 @@ let schema =
 let cg = @moon_gbnf.compile_json_schema(schema).unwrap()
 assert_eq(cg.matches("{\"tool\": \"search\", \"query\": \"moonbit\"}"), true)
 assert_eq(cg.matches("{\"tool\": \"delete\", \"query\": \"x\"}"), false)
+```
+
+#### 3. Layer 2 完整 Draft 2020-12 校验与统一双层 `SchemaDecoder`
+
+```moonbit
+// 1. 完整 Draft 2020-12 校验（支持 format_assertion 与外部 remotes）
+let res = @moon_gbnf.validate_draft2020_12(
+  "{\"type\":\"string\",\"format\":\"date\"}",
+  "\"2023-02-29\"",
+  format_assertion=true,
+).unwrap()
+assert_eq(res.valid, false)
+
+// 2. 统一双层受限解码器（纯 CFG 自动走 Layer 1，非 CFG 自动升级 Layer 2）
+let dec = @moon_gbnf.SchemaDecoder::new(
+  "{\"type\":\"array\",\"uniqueItems\":true}",
+).unwrap()
+assert_eq(dec.mode(), @moon_gbnf.DecoderMode::StatefulLayer2)
+assert_eq(dec.accept_str("[1,"), true)
+let allowed = dec.allowed_token_ids(["<eos>", "1]", "2]"], eos_token_id=0) // [2]
 ```
 
 ---
@@ -283,4 +322,5 @@ moon package
 ## 开源许可与第三方声明（License & Open-Source Attribution）
 
 - **原创代码许可（Apache-2.0）**：`moon-gbnf` 的全部原创 MoonBit 源码、CLI、基准测试、Playground 及原创测试代码均基于官方 [Apache License, Version 2.0](LICENSE) 发布（见 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)）。
-- **第三方兼容测试文法（MIT License）**：`compat_test.mbt` 及 `e2e/fixtures/*.gbnf`（含 `e2e/fixtures/LICENSE_ATTRIBUTIONS.md` 所列测试夹具）中内嵌/改编的 8 套标准 GBNF 测试文法样例（`json.gbnf`、`arithmetic.gbnf`、`list.gbnf`、`c.gbnf`、`chess.gbnf`、`english.gbnf`、`japanese.gbnf`、`json_arr.gbnf`）衍生自开源项目 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)（`grammars/` 目录），继续保留其原作者 `The ggml authors` 版权声明（`Copyright (c) 2023-2026 The ggml authors`）及原始 **MIT License** 授权条款。完整的 MIT 许可全文与文件清单请见 [`licenses/LICENSE-llama.cpp-MIT.txt`](licenses/LICENSE-llama.cpp-MIT.txt) 和 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md)。
+- **第三方兼容测试文法（`llama.cpp`, MIT License）**：`compat_test.mbt` 及 `e2e/fixtures/*.gbnf`（含 `e2e/fixtures/LICENSE_ATTRIBUTIONS.md` 所列测试夹具）中内嵌/改编的 8 套标准 GBNF 测试文法样例衍生自开源项目 [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp)（`grammars/` 目录），保留其原始版权与 **MIT License**（[`licenses/LICENSE-llama.cpp-MIT.txt`](licenses/LICENSE-llama.cpp-MIT.txt)）。
+- **第三方 JSON Schema 官方一致性测试集（`JSON-Schema-Test-Suite`, MIT License）**：`e2e/draft2020_12/` 中的 Draft 2020-12 一致性测试数据（`e2e/` 通过 `.moonignore` 不打包进 `mooncakes.io` 库归档）源自 [json-schema-org/JSON-Schema-Test-Suite](https://github.com/json-schema-org/JSON-Schema-Test-Suite)，完整保留其原始 **MIT License** 全文于 [`licenses/LICENSE-JSON-Schema-Test-Suite-MIT.txt`](licenses/LICENSE-JSON-Schema-Test-Suite-MIT.txt) 并在 [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) 登记完整文件清单。

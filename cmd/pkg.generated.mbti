@@ -19,9 +19,10 @@ pub fn parse_cli_args(Array[String]) -> Result[CliCommand, String]
 pub(all) enum CliCommand {
   Demo
   Validate(String)
+  ValidateJson(String, String, Bool)
   Schema(String)
-  Decode(String, String, Bool)
-  Mask(String, String, String, Int32?, Bool)
+  Decode(String, String, Bool, Bool, Bool)
+  Mask(String, String, String, Int32?, Bool, Bool, Bool)
   Bench
   Help
 }

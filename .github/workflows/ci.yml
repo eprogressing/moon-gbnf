@@ -35,6 +35,13 @@ jobs:
           moon test --target native
           moon test --target js
 
+      - name: Run Official JSON-Schema-Test-Suite (Draft 2020-12)
+        run: |
+          cd e2e
+          moon test draft2020_12 --target wasm-gc
+          moon test draft2020_12 --target native
+          moon test draft2020_12 --target js
+
       - name: Build JS Target & Verify Playground
         run: |
           moon build --target js
@@ -48,8 +55,11 @@ jobs:
           moon run cmd -- --help
           moon run cmd -- validate 'root ::= "ok" [0-9]+'
           moon run cmd -- schema '{"type":"object","properties":{"n":{"type":"integer","minimum":1,"maximum":9}},"required":["n"],"additionalProperties":false}'
+          moon run cmd -- validate-json '{"type":"array","uniqueItems":true}' '[1,2,3]'
           moon run cmd -- decode 'root ::= "{\"ok\":" ("true" | "false") "}"' '{"ok":true}'
+          moon run cmd -- decode --schema '{"type":"array","uniqueItems":true}' '[1,2,3]'
           moon run cmd -- mask 'root ::= "ab"' "a" '["<eos>","a","b"]'
+          moon run cmd -- mask --schema '{"type":"array","uniqueItems":true}' '[1,' '["<eos>","1]","2]"]'
           moon run bench --target native --release
 
       - name: Check Package Listing

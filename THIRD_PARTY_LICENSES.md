@@ -2,7 +2,7 @@
 
 `moon-gbnf` original MoonBit library source code, test harness code, CLI code, and documentation are licensed under the **Apache License, Version 2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)).
 
-Certain test files embed and/or adapt third-party GBNF grammar fixtures for compatibility testing. Those third-party grammar fixtures remain governed by their original **MIT License**, which coexists with the Apache-2.0 license of the original `moon-gbnf` code.
+Certain test files embed and/or adapt third-party test fixtures (GBNF grammar fixtures and JSON Schema validation test cases) for compatibility and compliance testing. Those third-party test fixtures remain governed by their respective original **MIT Licenses**, which coexist with the Apache-2.0 license of the original `moon-gbnf` code.
 
 ---
 
@@ -55,4 +55,45 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+---
+
+## `json-schema-org/JSON-Schema-Test-Suite` Draft 2020-12 Validation Test Cases
+
+- **Component**: Official JSON Schema Draft 2020-12 validation test suite (`validation/tests/*.json` and `validation/tests/optional/*.json` filtered for Draft 2020-12 compatibility)
+- **Upstream Repository**: <https://github.com/json-schema-org/JSON-Schema-Test-Suite>
+- **License**: MIT License (full verbatim copy also distributed at [`licenses/LICENSE-JSON-Schema-Test-Suite-MIT.txt`](licenses/LICENSE-JSON-Schema-Test-Suite-MIT.txt))
+- **Files in `moon-gbnf` embedding these test cases** (E2E test suite under `e2e/`, excluded from `mooncakes.io` package archive via `e2e/.moonignore`):
+  - `e2e/draft2020_12/required_core_test.mbt`
+  - `e2e/draft2020_12/required_applicator_test.mbt`
+  - `e2e/draft2020_12/required_validation_test.mbt`
+  - `e2e/draft2020_12/required_unevaluated_test.mbt`
+  - `e2e/draft2020_12/format_core_test.mbt`
+  - `e2e/draft2020_12/format_extra_test.mbt`
+  - `e2e/draft2020_12/optional_core_test.mbt`
+- **Scope Note**: Only the embedded JSON Schema validation test cases (descriptions, schemas, external schemas, instance data, and expected validity booleans) in the files listed above originate from `json-schema-org/JSON-Schema-Test-Suite` and are subject to the MIT License below. The `e2e/` directory is excluded from `mooncakes.io` package archives via `e2e/.moonignore`. All original MoonBit test runner/harness code (including `e2e/draft2020_12/runner_test.mbt` and `e2e/draft2020_12/moon.pkg`) and all `moon-gbnf` library source code remain original works licensed under the Apache License, Version 2.0 (`LICENSE` and `NOTICE`).
+
+### Verbatim Upstream Copyright Notice and License Text (`JSON-Schema-Test-Suite`)
+
+```text
+Copyright (c) 2012 Julian Berman
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
 ```

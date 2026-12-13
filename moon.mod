@@ -1,6 +1,6 @@
 name = "eprogressing/moon-gbnf"
 
-version = "0.1.5"
+version = "0.2.0"
 
 readme = "README.md"
 
@@ -14,8 +14,9 @@ keywords = [
   "grammar",
   "constrained-decoding",
   "json-schema",
+  "draft-2020-12",
   "parser",
   "llama-cpp",
 ]
 
-description = "Pure MoonBit GBNF (GGML BNF) grammar compiler, static validator, JSON Schema to GBNF compiler, and incremental LLM constrained decoding engine."
+description = "Pure MoonBit GBNF compiler, full JSON Schema Draft 2020-12 validator, and dual-layer incremental LLM constrained decoding engine."

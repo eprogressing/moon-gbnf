@@ -2,11 +2,17 @@
 package "eprogressing/moon-gbnf"
 
 import {
+  "moonbitlang/core/bigint",
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
 pub fn all_unicode_ranges() -> Array[CharRange]
+
+pub fn build_layer2_domain_gbnf(@json.Json) -> String
+
+pub fn builtin_draft2020_12_metaschemas() -> Map[String, String]
 
 pub fn compile(String) -> Result[CompiledGrammar, CompileError]
 
@@ -14,11 +20,29 @@ pub fn compile_json_schema(String) -> Result[CompiledGrammar, SchemaError]
 
 pub fn complement_ranges(Array[CharRange]) -> Array[CharRange]
 
+pub fn dec_from_json_number(Double, String?) -> DecNum?
+
+pub fn ecma_regex_is_valid(String) -> Bool
+
+pub fn ecma_regex_matches(String, String) -> Result[Bool, String]
+
+pub fn is_valid_anchor_name(String) -> Bool
+
+pub fn json_deep_equal(@json.Json, @json.Json) -> Bool
+
+pub fn json_pointer_unescape(String) -> String
+
 pub fn json_schema_to_gbnf(String) -> Result[String, SchemaError]
 
 pub fn normalize_ranges(Array[CharRange]) -> Array[CharRange]
 
 pub fn parse(String) -> Result[Grammar, ParseError]
+
+pub fn parse_dec_num(String) -> DecNum?
+
+pub fn parse_json_exact(String) -> Result[@json.Json, String]
+
+pub fn percent_decode_utf8(String) -> Result[String, String]
 
 pub fn ranges_contains(Array[CharRange], Int32) -> Bool
 
@@ -31,6 +55,22 @@ pub fn regex_to_expr(String, json_string? : Bool) -> Result[Expr, RegexError]
 pub fn regex_to_gbnf(String, rule_name? : String, json_string? : Bool) -> Result[String, RegexError]
 
 pub fn resolve_char_class(Array[CharRange], Bool) -> Array[CharRange]
+
+pub fn resolve_rfc6901_pointer(@json.Json, String) -> @json.Json?
+
+pub fn resolve_uri_fragment_pointer(@json.Json, String) -> @json.Json?
+
+pub fn resolve_uri_ref(String, String) -> String
+
+pub fn split_uri_fragment(String) -> (String, String?)
+
+pub fn strip_empty_fragment(String) -> String
+
+pub fn unicode_codepoint_len(String) -> Int32
+
+pub fn validate_draft2020_12(String, String, format_assertion? : Bool) -> Result[Draft202012Result, Draft202012Error]
+
+pub fn validate_format_value(String, String) -> Bool
 
 // Errors
 
@@ -55,6 +95,48 @@ pub(all) struct CompiledGrammar {
   rule_index : Map[String, Int32]
 }
 pub fn CompiledGrammar::matches(Self, String) -> Bool
+
+pub struct DecNum {
+  neg : Bool
+  coeff : @bigint.BigInt
+  exp10 : Int64
+}
+pub fn DecNum::compare(Self, Self) -> Int32
+pub fn DecNum::eq(Self, Self) -> Bool
+pub fn DecNum::is_integer(Self) -> Bool
+pub fn DecNum::is_multiple_of(Self, Self) -> Bool
+pub fn DecNum::to_int_exact(Self) -> Int32?
+
+#derive(Eq, @debug.Debug)
+pub(all) enum DecoderMode {
+  PureGbnf
+  StatefulLayer2
+}
+pub impl Show for DecoderMode
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Draft202012Error {
+  InvalidJson(String)
+  InvalidSchema(String)
+  UnresolvedRef(String)
+  InvalidRegex(String)
+}
+pub impl Show for Draft202012Error
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Draft202012Result {
+  valid : Bool
+  errors : Array[ValidationDetail]
+}
+pub impl Show for Draft202012Result
+
+pub struct Draft202012Validator {
+  // private fields
+}
+pub fn Draft202012Validator::is_valid(Self, String) -> Bool
+pub fn Draft202012Validator::new(String, format_assertion? : Bool, remotes? : Map[String, String]) -> Result[Self, Draft202012Error]
+pub fn Draft202012Validator::validate(Self, String) -> Result[Draft202012Result, Draft202012Error]
+pub fn Draft202012Validator::validate_json(Self, @json.Json) -> Result[Draft202012Result, Draft202012Error]
 
 #derive(Eq, @debug.Debug)
 pub(all) enum Expr {
@@ -101,6 +183,29 @@ pub fn GrammarState::mask_vocab(Self, Array[String], eos_token_id? : Int32) -> A
 pub fn GrammarState::new(CompiledGrammar) -> Self
 pub fn GrammarState::reset(Self) -> Unit
 
+pub(all) enum IncJsonEvent {
+  KeyClosed(Array[PathSeg], String, Array[String], Bool)
+  PropertyValueClosed(Array[PathSeg], String, @json.Json, Map[String, @json.Json])
+  ArrayItemClosed(Array[PathSeg], Int32, @json.Json, Array[@json.Json])
+  ObjectClosed(Array[PathSeg], @json.Json)
+  ArrayClosed(Array[PathSeg], @json.Json)
+  RootClosed(@json.Json)
+}
+pub impl Show for IncJsonEvent
+
+pub struct IncJsonState {
+  // private fields
+}
+pub fn IncJsonState::accept_char(Self, Char) -> Result[Array[IncJsonEvent], String]
+pub fn IncJsonState::accept_str(Self, String) -> Result[Array[IncJsonEvent], String]
+pub fn IncJsonState::clone(Self) -> Self
+pub fn IncJsonState::current_root_json(Self) -> @json.Json?
+pub fn IncJsonState::finish(Self) -> Result[(@json.Json, Array[IncJsonEvent]), String]
+pub fn IncJsonState::is_complete_value(Self) -> Bool
+pub fn IncJsonState::is_in_error(Self) -> Bool
+pub fn IncJsonState::new() -> Self
+pub fn IncJsonState::reset(Self) -> Unit
+
 #derive(Eq, @debug.Debug)
 pub(all) enum IrElement {
   CharRanges(Array[CharRange])
@@ -121,6 +226,13 @@ pub(all) struct ParseError {
 pub impl Show for ParseError
 
 #derive(Eq, @debug.Debug)
+pub(all) enum PathSeg {
+  Key(String)
+  Index(Int32)
+}
+pub impl Show for PathSeg
+
+#derive(Eq, @debug.Debug)
 pub(all) enum RegexError {
   UnsupportedFeature(String)
   InvalidSyntax(String)
@@ -135,6 +247,27 @@ pub(all) struct Rule {
 }
 pub fn Rule::to_gbnf(Self) -> String
 
+pub struct SchemaDecoder {
+  // private fields
+}
+pub fn SchemaDecoder::accept_char(Self, Char) -> Bool
+pub fn SchemaDecoder::accept_codepoint(Self, Int32) -> Bool
+pub fn SchemaDecoder::accept_str(Self, String) -> Bool
+pub fn SchemaDecoder::active_stack_count(Self) -> Int32
+pub fn SchemaDecoder::allowed_ranges(Self) -> Array[CharRange]
+pub fn SchemaDecoder::allowed_token_ids(Self, Array[String], eos_token_id? : Int32) -> Array[Int32]
+pub fn SchemaDecoder::can_accept_codepoint(Self, Int32) -> Bool
+pub fn SchemaDecoder::can_accept_str(Self, String) -> Bool
+pub fn SchemaDecoder::clone(Self) -> Self
+pub fn SchemaDecoder::is_complete(Self) -> Bool
+pub fn SchemaDecoder::last_error(Self) -> String?
+pub fn SchemaDecoder::mask_vocab(Self, Array[String], eos_token_id? : Int32) -> Array[Bool]
+pub fn SchemaDecoder::matches(Self, String) -> Bool
+pub fn SchemaDecoder::mode(Self) -> DecoderMode
+pub fn SchemaDecoder::new(String, format_assertion? : Bool, remotes? : Map[String, String], force_layer2? : Bool) -> Result[Self, SchemaError]
+pub fn SchemaDecoder::reset(Self) -> Unit
+pub fn SchemaDecoder::validate_current(Self) -> Result[Draft202012Result, Draft202012Error]?
+
 #derive(Eq, @debug.Debug)
 pub(all) enum SchemaError {
   InvalidJson(String)
@@ -143,6 +276,21 @@ pub(all) enum SchemaError {
   CompileFailure(CompileError)
 }
 pub impl Show for SchemaError
+
+pub(all) struct SchemaRegistry {
+  resources : Map[String, SchemaResource]
+  root_uri : String
+}
+pub fn SchemaRegistry::lookup_resource(Self, String) -> SchemaResource?
+pub fn SchemaRegistry::new(@json.Json, Map[String, @json.Json]) -> Self
+pub fn SchemaRegistry::resolve_ref(Self, String, String) -> (SchemaResource, @json.Json, String, Bool)?
+
+pub(all) struct SchemaResource {
+  canonical_uri : String
+  schema : @json.Json
+  anchors : Map[String, (@json.Json, String)]
+  dynamic_anchors : Map[String, (@json.Json, String)]
+}
 
 #derive(Eq, @debug.Debug)
 pub(all) struct Span {
@@ -163,6 +311,15 @@ pub(all) enum ValidationCode {
   LeftRecursion
   EmptyCycle
 }
+
+#derive(Eq, @debug.Debug)
+pub(all) struct ValidationDetail {
+  instance_path : String
+  schema_path : String
+  keyword : String
+  message : String
+}
+pub impl Show for ValidationDetail
 
 #derive(Eq, @debug.Debug)
 pub(all) struct ValidationIssue {

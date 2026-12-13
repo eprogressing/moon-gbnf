@@ -1,0 +1,1626 @@
+///|
+/// Maximum backtracking steps allowed during a single `ecma_regex_matches` call.
+let ecma_max_steps : Int32 = 200_000
+
+///|
+/// Maximum nesting depth allowed in ECMA-262 regex parsing.
+let ecma_max_depth : Int32 = 128
+
+///|
+priv enum EcmaUnicodeProp {
+  Letter
+  UppercaseLetter
+  LowercaseLetter
+  DecimalDigit
+  Number
+  Mark
+  Punctuation
+  Symbol
+  Separator
+  Other
+  Ascii
+  AsciiHexDigit
+  WhiteSpace
+  Alphabetic
+}
+
+///|
+priv enum EcmaClassItem {
+  Single(Int32)
+  Range(Int32, Int32)
+  Digit(Bool)
+  Word(Bool)
+  Space(Bool)
+  Prop(Bool, EcmaUnicodeProp)
+}
+
+///|
+priv enum EcmaNode {
+  EEmpty
+  ELit(Int32)
+  EDot
+  ECharClass(Bool, Array[EcmaClassItem])
+  EUnicodeProp(Bool, EcmaUnicodeProp)
+  EStartAnchor
+  EEndAnchor
+  EWordBoundary(Bool)
+  ESeq(Array[EcmaNode])
+  EAlt(Array[EcmaNode])
+  EGroup(Int32, EcmaNode)
+  ERepeat(EcmaNode, Int32, Int32?, Bool, Int32, Int32)
+  ELookahead(Bool, EcmaNode)
+  ELookbehind(Bool, EcmaNode)
+  EBackref(Int32)
+  ENamedBackref(String)
+}
+
+///|
+priv enum EcmaClassAtom {
+  AtomCp(Int32)
+  AtomItem(EcmaClassItem)
+}
+
+///|
+priv struct EcmaRegex {
+  root : EcmaNode
+  num_groups : Int32
+  anchored_start : Bool
+}
+
+///|
+priv struct EcmaParser {
+  chars : Array[Char]
+  mut pos : Int32
+  mut depth : Int32
+  mut group_count : Int32
+  named_groups : Map[String, Int32]
+}
+
+///|
+fn EcmaParser::new(pattern : String) -> EcmaParser {
+  {
+    chars: pattern.to_array(),
+    pos: 0,
+    depth: 0,
+    group_count: 0,
+    named_groups: Map([]),
+  }
+}
+
+///|
+fn EcmaParser::peek(self : EcmaParser) -> Char? {
+  if self.pos < self.chars.length() {
+    Some(self.chars[self.pos])
+  } else {
+    None
+  }
+}
+
+///|
+fn EcmaParser::peek_at(self : EcmaParser, delta : Int32) -> Char? {
+  let idx = self.pos + delta
+  if idx >= 0 && idx < self.chars.length() {
+    Some(self.chars[idx])
+  } else {
+    None
+  }
+}
+
+///|
+fn EcmaParser::advance(self : EcmaParser) -> Char? {
+  if self.pos < self.chars.length() {
+    let c = self.chars[self.pos]
+    self.pos += 1
+    Some(c)
+  } else {
+    None
+  }
+}
+
+///|
+fn ecma_hex_val(c : Char) -> Int32? {
+  if c >= '0' && c <= '9' {
+    Some(c.to_int() - 48)
+  } else if c >= 'a' && c <= 'f' {
+    Some(c.to_int() - 87)
+  } else if c >= 'A' && c <= 'F' {
+    Some(c.to_int() - 55)
+  } else {
+    None
+  }
+}
+
+///|
+fn ecma_is_ascii_digit(c : Char) -> Bool {
+  c >= '0' && c <= '9'
+}
+
+///|
+fn ecma_is_syntax_char(c : Char) -> Bool {
+  match c {
+    '^'
+    | '$'
+    | '\\'
+    | '.'
+    | '*'
+    | '+'
+    | '?'
+    | '('
+    | ')'
+    | '['
+    | ']'
+    | '{'
+    | '}'
+    | '|'
+    | '/' => true
+    _ => false
+  }
+}
+
+///|
+fn ecma_is_line_terminator(cp : Int32) -> Bool {
+  cp == 0x0A || cp == 0x0D || cp == 0x2028 || cp == 0x2029
+}
+
+///|
+fn ecma_is_digit(cp : Int32) -> Bool {
+  cp >= 0x30 && cp <= 0x39
+}
+
+///|
+fn ecma_is_word(cp : Int32) -> Bool {
+  (cp >= 0x30 && cp <= 0x39) ||
+  (cp >= 0x41 && cp <= 0x5A) ||
+  (cp >= 0x61 && cp <= 0x7A) ||
+  cp == 0x5F
+}
+
+///|
+fn ecma_is_space(cp : Int32) -> Bool {
+  cp == 0x09 ||
+  cp == 0x0A ||
+  cp == 0x0B ||
+  cp == 0x0C ||
+  cp == 0x0D ||
+  cp == 0x20 ||
+  cp == 0xA0 ||
+  cp == 0x1680 ||
+  (cp >= 0x2000 && cp <= 0x200A) ||
+  cp == 0x2028 ||
+  cp == 0x2029 ||
+  cp == 0x202F ||
+  cp == 0x205F ||
+  cp == 0x3000 ||
+  cp == 0xFEFF
+}
+
+///|
+fn ecma_is_unicode_nd(cp : Int32) -> Bool {
+  (cp >= 0x0030 && cp <= 0x0039) ||
+  (cp >= 0x0660 && cp <= 0x0669) ||
+  (cp >= 0x06F0 && cp <= 0x06F9) ||
+  (cp >= 0x07C0 && cp <= 0x07C9) ||
+  (cp >= 0x0966 && cp <= 0x096F) ||
+  (cp >= 0x09E6 && cp <= 0x09EF) ||
+  (cp >= 0x0A66 && cp <= 0x0A6F) ||
+  (cp >= 0x0AE6 && cp <= 0x0AEF) ||
+  (cp >= 0x0B66 && cp <= 0x0B6F) ||
+  (cp >= 0x0BE6 && cp <= 0x0BEF) ||
+  (cp >= 0x0C66 && cp <= 0x0C6F) ||
+  (cp >= 0x0CE6 && cp <= 0x0CEF) ||
+  (cp >= 0x0D66 && cp <= 0x0D6F) ||
+  (cp >= 0x0DE6 && cp <= 0x0DEF) ||
+  (cp >= 0x0E50 && cp <= 0x0E59) ||
+  (cp >= 0x0ED0 && cp <= 0x0ED9) ||
+  (cp >= 0x0F20 && cp <= 0x0F29) ||
+  (cp >= 0x1040 && cp <= 0x1049) ||
+  (cp >= 0x1090 && cp <= 0x1099) ||
+  (cp >= 0x17E0 && cp <= 0x17E9) ||
+  (cp >= 0x1810 && cp <= 0x1819) ||
+  (cp >= 0x1946 && cp <= 0x194F) ||
+  (cp >= 0x19D0 && cp <= 0x19D9) ||
+  (cp >= 0x1A80 && cp <= 0x1A89) ||
+  (cp >= 0x1A90 && cp <= 0x1A99) ||
+  (cp >= 0x1B50 && cp <= 0x1B59) ||
+  (cp >= 0x1BB0 && cp <= 0x1BB9) ||
+  (cp >= 0x1C40 && cp <= 0x1C49) ||
+  (cp >= 0x1C50 && cp <= 0x1C59) ||
+  (cp >= 0xA620 && cp <= 0xA629) ||
+  (cp >= 0xA8D0 && cp <= 0xA8D9) ||
+  (cp >= 0xA900 && cp <= 0xA909) ||
+  (cp >= 0xA9D0 && cp <= 0xA9D9) ||
+  (cp >= 0xA9F0 && cp <= 0xA9F9) ||
+  (cp >= 0xAA50 && cp <= 0xAA59) ||
+  (cp >= 0xABF0 && cp <= 0xABF9) ||
+  (cp >= 0xFF10 && cp <= 0xFF19) ||
+  (cp >= 0x104A0 && cp <= 0x104A9) ||
+  (cp >= 0x11066 && cp <= 0x1106F) ||
+  (cp >= 0x1D7CE && cp <= 0x1D7FF)
+}
+
+///|
+fn ecma_is_unicode_upper(cp : Int32) -> Bool {
+  (cp >= 0x0041 && cp <= 0x005A) ||
+  (cp >= 0x00C0 && cp <= 0x00D6) ||
+  (cp >= 0x00D8 && cp <= 0x00DE) ||
+  (cp >= 0x0391 && cp <= 0x03A1) ||
+  (cp >= 0x03A3 && cp <= 0x03AB) ||
+  (cp >= 0x0400 && cp <= 0x042F) ||
+  (cp >= 0xFF21 && cp <= 0xFF3A)
+}
+
+///|
+fn ecma_is_unicode_lower(cp : Int32) -> Bool {
+  (cp >= 0x0061 && cp <= 0x007A) ||
+  cp == 0x00B5 ||
+  (cp >= 0x00DF && cp <= 0x00F6) ||
+  (cp >= 0x00F8 && cp <= 0x00FF) ||
+  (cp >= 0x03B1 && cp <= 0x03C9) ||
+  (cp >= 0x0430 && cp <= 0x045F) ||
+  (cp >= 0xFF41 && cp <= 0xFF5A)
+}
+
+///|
+fn ecma_is_unicode_letter(cp : Int32) -> Bool {
+  (cp >= 0x0041 && cp <= 0x005A) ||
+  (cp >= 0x0061 && cp <= 0x007A) ||
+  cp == 0x00AA ||
+  cp == 0x00B5 ||
+  cp == 0x00BA ||
+  (cp >= 0x00C0 && cp <= 0x00D6) ||
+  (cp >= 0x00D8 && cp <= 0x00F6) ||
+  (cp >= 0x00F8 && cp <= 0x02C1) ||
+  (cp >= 0x02C6 && cp <= 0x02D1) ||
+  (cp >= 0x02E0 && cp <= 0x02E4) ||
+  cp == 0x02EC ||
+  cp == 0x02EE ||
+  (cp >= 0x0370 && cp <= 0x0374) ||
+  (cp >= 0x0376 && cp <= 0x0377) ||
+  (cp >= 0x037A && cp <= 0x037D) ||
+  cp == 0x037F ||
+  cp == 0x0386 ||
+  (cp >= 0x0388 && cp <= 0x038A) ||
+  cp == 0x038C ||
+  (cp >= 0x038E && cp <= 0x03A1) ||
+  (cp >= 0x03A3 && cp <= 0x03F5) ||
+  (cp >= 0x03F7 && cp <= 0x0481) ||
+  (cp >= 0x048A && cp <= 0x052F) ||
+  (cp >= 0x0531 && cp <= 0x0556) ||
+  cp == 0x0559 ||
+  (cp >= 0x0560 && cp <= 0x0588) ||
+  (cp >= 0x05D0 && cp <= 0x05EA) ||
+  (cp >= 0x05EF && cp <= 0x05F2) ||
+  (cp >= 0x0620 && cp <= 0x064A) ||
+  (cp >= 0x066E && cp <= 0x066F) ||
+  (cp >= 0x0671 && cp <= 0x06D3) ||
+  cp == 0x06D5 ||
+  (cp >= 0x06E5 && cp <= 0x06E6) ||
+  (cp >= 0x06EE && cp <= 0x06EF) ||
+  (cp >= 0x06FA && cp <= 0x06FC) ||
+  cp == 0x06FF ||
+  (cp >= 0x0710 && cp <= 0x072F) ||
+  (cp >= 0x074D && cp <= 0x07A5) ||
+  (cp >= 0x07CA && cp <= 0x07EA) ||
+  (cp >= 0x0904 && cp <= 0x0939) ||
+  (cp >= 0x0958 && cp <= 0x0961) ||
+  (cp >= 0x0985 && cp <= 0x09B9) ||
+  (cp >= 0x0E01 && cp <= 0x0E30) ||
+  (cp >= 0x0E81 && cp <= 0x0EAE) ||
+  (cp >= 0x10A0 && cp <= 0x10FF) ||
+  (cp >= 0x1100 && cp <= 0x1248) ||
+  (cp >= 0x1E00 && cp <= 0x1EFF) ||
+  (cp >= 0x1F00 && cp <= 0x1FFF) ||
+  (cp >= 0x3041 && cp <= 0x3096) ||
+  (cp >= 0x309D && cp <= 0x309F) ||
+  (cp >= 0x30A1 && cp <= 0x30FA) ||
+  (cp >= 0x30FC && cp <= 0x30FF) ||
+  (cp >= 0x3105 && cp <= 0x312F) ||
+  (cp >= 0x3131 && cp <= 0x318E) ||
+  (cp >= 0x3400 && cp <= 0x4DBF) ||
+  (cp >= 0x4E00 && cp <= 0x9FFF) ||
+  (cp >= 0xAC00 && cp <= 0xD7A3) ||
+  (cp >= 0xF900 && cp <= 0xFAFF) ||
+  (cp >= 0xFF21 && cp <= 0xFF3A) ||
+  (cp >= 0xFF41 && cp <= 0xFF5A) ||
+  (cp >= 0xFF66 && cp <= 0xFFBE) ||
+  (cp >= 0x10000 && cp <= 0x103FF) ||
+  (cp >= 0x20000 && cp <= 0x2EBEF)
+}
+
+///|
+fn ecma_is_unicode_mark(cp : Int32) -> Bool {
+  (cp >= 0x0300 && cp <= 0x036F) ||
+  (cp >= 0x0483 && cp <= 0x0489) ||
+  (cp >= 0x0591 && cp <= 0x05BD) ||
+  (cp >= 0x064B && cp <= 0x065F) ||
+  (cp >= 0x0900 && cp <= 0x0903) ||
+  (cp >= 0x093A && cp <= 0x094F) ||
+  (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+  (cp >= 0x1DC0 && cp <= 0x1DFF) ||
+  (cp >= 0x20D0 && cp <= 0x20FF) ||
+  (cp >= 0x302A && cp <= 0x302F) ||
+  (cp >= 0xFE00 && cp <= 0xFE0F) ||
+  (cp >= 0xFE20 && cp <= 0xFE2F)
+}
+
+///|
+fn ecma_is_unicode_punct(cp : Int32) -> Bool {
+  (cp >= 0x21 && cp <= 0x23) ||
+  (cp >= 0x25 && cp <= 0x2A) ||
+  (cp >= 0x2C && cp <= 0x2F) ||
+  (cp >= 0x3A && cp <= 0x3B) ||
+  (cp >= 0x3F && cp <= 0x40) ||
+  (cp >= 0x5B && cp <= 0x5D) ||
+  cp == 0x5F ||
+  cp == 0x7B ||
+  cp == 0x7D ||
+  cp == 0xA1 ||
+  cp == 0xA7 ||
+  cp == 0xAB ||
+  cp == 0xB6 ||
+  cp == 0xB7 ||
+  cp == 0xBB ||
+  cp == 0xBF ||
+  (cp >= 0x2010 && cp <= 0x2027) ||
+  (cp >= 0x2030 && cp <= 0x205E) ||
+  (cp >= 0x3001 && cp <= 0x3003) ||
+  (cp >= 0x3008 && cp <= 0x3011) ||
+  (cp >= 0x3014 && cp <= 0x301F) ||
+  cp == 0x30FB
+}
+
+///|
+fn ecma_is_unicode_symbol(cp : Int32) -> Bool {
+  cp == 0x24 ||
+  cp == 0x2B ||
+  (cp >= 0x3C && cp <= 0x3E) ||
+  cp == 0x5E ||
+  cp == 0x60 ||
+  cp == 0x7C ||
+  cp == 0x7E ||
+  (cp >= 0xA2 && cp <= 0xA6) ||
+  (cp >= 0xA8 && cp <= 0xA9) ||
+  cp == 0xAC ||
+  (cp >= 0xAE && cp <= 0xB1) ||
+  cp == 0xB4 ||
+  cp == 0xB8 ||
+  cp == 0xD7 ||
+  cp == 0xF7 ||
+  (cp >= 0x2190 && cp <= 0x27BF) ||
+  (cp >= 0x1F300 && cp <= 0x1FAFF)
+}
+
+///|
+fn ecma_is_unicode_sep(cp : Int32) -> Bool {
+  cp == 0x20 ||
+  cp == 0xA0 ||
+  cp == 0x1680 ||
+  (cp >= 0x2000 && cp <= 0x200A) ||
+  cp == 0x2028 ||
+  cp == 0x2029 ||
+  cp == 0x202F ||
+  cp == 0x205F ||
+  cp == 0x3000
+}
+
+///|
+fn ecma_is_unicode_other(cp : Int32) -> Bool {
+  (cp >= 0x00 && cp <= 0x1F) ||
+  (cp >= 0x7F && cp <= 0x9F) ||
+  cp == 0xAD ||
+  (cp >= 0x200B && cp <= 0x200F) ||
+  (cp >= 0x202A && cp <= 0x202E) ||
+  (cp >= 0x2060 && cp <= 0x206F) ||
+  cp == 0xFEFF ||
+  (cp >= 0xE000 && cp <= 0xF8FF) ||
+  (cp >= 0xF0000 && cp <= 0x10FFFF)
+}
+
+///|
+fn ecma_match_unicode_prop(prop : EcmaUnicodeProp, cp : Int32) -> Bool {
+  match prop {
+    Letter => ecma_is_unicode_letter(cp)
+    UppercaseLetter => ecma_is_unicode_upper(cp)
+    LowercaseLetter => ecma_is_unicode_lower(cp)
+    DecimalDigit => ecma_is_unicode_nd(cp)
+    Number =>
+      ecma_is_unicode_nd(cp) ||
+      (cp >= 0xB2 && cp <= 0xB3) ||
+      cp == 0xB9 ||
+      (cp >= 0xBC && cp <= 0xBE) ||
+      (cp >= 0x2150 && cp <= 0x2189)
+    Mark => ecma_is_unicode_mark(cp)
+    Punctuation => ecma_is_unicode_punct(cp)
+    Symbol => ecma_is_unicode_symbol(cp)
+    Separator => ecma_is_unicode_sep(cp)
+    Other => ecma_is_unicode_other(cp)
+    Ascii => cp >= 0 && cp <= 0x7F
+    AsciiHexDigit =>
+      (cp >= 0x30 && cp <= 0x39) ||
+      (cp >= 0x41 && cp <= 0x46) ||
+      (cp >= 0x61 && cp <= 0x66)
+    WhiteSpace => ecma_is_space(cp) || cp == 0x85
+    Alphabetic => ecma_is_unicode_letter(cp)
+  }
+}
+
+///|
+fn ecma_parse_prop_name(raw : String) -> EcmaUnicodeProp? {
+  // Strip optional "General_Category=" or "gc=" prefix
+  let name = if raw.has_prefix("General_Category=") {
+    raw.unsafe_substring(start=17, end=raw.length())
+  } else if raw.has_prefix("gc=") {
+    raw.unsafe_substring(start=3, end=raw.length())
+  } else {
+    raw
+  }
+  match name {
+    "L" | "Letter" => Some(Letter)
+    "Lu" | "Uppercase_Letter" => Some(UppercaseLetter)
+    "Ll" | "Lowercase_Letter" => Some(LowercaseLetter)
+    "Nd" | "Decimal_Number" | "digit" => Some(DecimalDigit)
+    "N" | "Number" => Some(Number)
+    "M" | "Mark" => Some(Mark)
+    "P" | "Punctuation" => Some(Punctuation)
+    "S" | "Symbol" => Some(Symbol)
+    "Z" | "Separator" => Some(Separator)
+    "C" | "Other" => Some(Other)
+    "ASCII" => Some(Ascii)
+    "ASCII_Hex_Digit" | "AHex" => Some(AsciiHexDigit)
+    "White_Space" | "WSpace" => Some(WhiteSpace)
+    "Alphabetic" | "Alpha" => Some(Alphabetic)
+    _ => None
+  }
+}
+
+///|
+fn EcmaParser::read_fixed_hex(self : EcmaParser, count : Int32) -> Int32? {
+  let mut val = 0
+  for i = 0; i < count; i = i + 1 {
+    match self.advance() {
+      Some(c) =>
+        match ecma_hex_val(c) {
+          Some(d) => val = (val << 4) | d
+          None => return None
+        }
+      None => return None
+    }
+  }
+  Some(val)
+}
+
+///|
+/// Parse `\uHHHH` (combining UTF-16 surrogate pairs `\uD800..\uDBFF\uDC00..\uDFFF`)
+/// or `\u{H+}` after `\u` has been consumed.
+fn EcmaParser::read_unicode_escape(self : EcmaParser) -> Result[Int32, String] {
+  match self.peek() {
+    Some('{') => {
+      let _ = self.advance()
+      let mut val = 0
+      let mut digits = 0
+      while true {
+        match self.advance() {
+          Some('}') => break
+          Some(c) =>
+            match ecma_hex_val(c) {
+              Some(d) => {
+                digits += 1
+                if val <= 0x10FFFF {
+                  val = (val << 4) | d
+                }
+              }
+              None => return Err("invalid hex digit in \\u{...} escape")
+            }
+          None => return Err("unterminated \\u{...} escape")
+        }
+      }
+      if digits == 0 || val > 0x10FFFF {
+        return Err("unicode escape out of range")
+      }
+      Ok(val)
+    }
+    _ =>
+      match self.read_fixed_hex(4) {
+        None => Err("invalid \\uHHHH escape")
+        Some(hi) => {
+          // Combine surrogate pair if high surrogate is followed by \u<low surrogate>
+          if hi >= 0xD800 && hi <= 0xDBFF {
+            let saved = self.pos
+            if self.peek() == Some('\\') && self.peek_at(1) == Some('u') {
+              let _ = self.advance()
+              let _ = self.advance()
+              match self.peek() {
+                Some('{') => self.pos = saved
+                _ =>
+                  match self.read_fixed_hex(4) {
+                    Some(lo) if lo >= 0xDC00 && lo <= 0xDFFF => {
+                      let combined = ((hi - 0xD800) << 10) +
+                        (lo - 0xDC00) +
+                        0x10000
+                      return Ok(combined)
+                    }
+                    _ => self.pos = saved
+                  }
+              }
+            }
+          }
+          Ok(hi)
+        }
+      }
+  }
+}
+
+///|
+/// Parse `{PropName}` after `\p` or `\P`.
+fn EcmaParser::read_unicode_prop(
+  self : EcmaParser,
+) -> Result[EcmaUnicodeProp, String] {
+  if self.advance() != Some('{') {
+    return Err("expected '{' after \\p or \\P")
+  }
+  let buf = StringBuilder()
+  let mut closed = false
+  while true {
+    match self.advance() {
+      Some('}') => {
+        closed = true
+        break
+      }
+      Some(c) => buf.write_char(c)
+      None => break
+    }
+  }
+  if !closed {
+    return Err("unterminated unicode property escape")
+  }
+  let name = buf.to_string()
+  match ecma_parse_prop_name(name) {
+    Some(prop) => Ok(prop)
+    None => Err("unknown unicode property '\{name}'")
+  }
+}
+
+///|
+/// Parse group identifier name up to `'>'`.
+fn EcmaParser::read_group_name(self : EcmaParser) -> Result[String, String] {
+  let buf = StringBuilder()
+  let mut first = true
+  let mut closed = false
+  while true {
+    match self.advance() {
+      Some('>') => {
+        closed = true
+        break
+      }
+      Some(c) => {
+        let cp = c.to_int()
+        let ok = if first {
+          (c >= 'a' && c <= 'z') ||
+          (c >= 'A' && c <= 'Z') ||
+          c == '_' ||
+          c == '$' ||
+          cp >= 0x80
+        } else {
+          (c >= 'a' && c <= 'z') ||
+          (c >= 'A' && c <= 'Z') ||
+          (c >= '0' && c <= '9') ||
+          c == '_' ||
+          c == '$' ||
+          cp >= 0x80
+        }
+        if !ok {
+          return Err("invalid character in group name")
+        }
+        buf.write_char(c)
+        first = false
+      }
+      None => break
+    }
+  }
+  if !closed || first {
+    return Err("invalid or unterminated group name")
+  }
+  Ok(buf.to_string())
+}
+
+///|
+/// Parse a single class atom inside `[...]`.
+fn EcmaParser::read_class_atom(
+  self : EcmaParser,
+) -> Result[EcmaClassAtom, String] {
+  match self.advance() {
+    None => Err("unterminated character class")
+    Some('\\') =>
+      match self.advance() {
+        None => Err("trailing backslash in character class")
+        Some('d') => Ok(AtomItem(Digit(false)))
+        Some('D') => Ok(AtomItem(Digit(true)))
+        Some('w') => Ok(AtomItem(Word(false)))
+        Some('W') => Ok(AtomItem(Word(true)))
+        Some('s') => Ok(AtomItem(Space(false)))
+        Some('S') => Ok(AtomItem(Space(true)))
+        Some('p') =>
+          match self.read_unicode_prop() {
+            Ok(prop) => Ok(AtomItem(Prop(false, prop)))
+            Err(e) => Err(e)
+          }
+        Some('P') =>
+          match self.read_unicode_prop() {
+            Ok(prop) => Ok(AtomItem(Prop(true, prop)))
+            Err(e) => Err(e)
+          }
+        Some('b') => Ok(AtomCp(0x08))
+        Some('f') => Ok(AtomCp(0x0C))
+        Some('n') => Ok(AtomCp(0x0A))
+        Some('r') => Ok(AtomCp(0x0D))
+        Some('t') => Ok(AtomCp(0x09))
+        Some('v') => Ok(AtomCp(0x0B))
+        Some('0') =>
+          match self.peek() {
+            Some(d) if ecma_is_ascii_digit(d) =>
+              Err("invalid decimal escape in character class")
+            _ => Ok(AtomCp(0x00))
+          }
+        Some('c') =>
+          match self.advance() {
+            Some(c) if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') =>
+              Ok(AtomCp(c.to_int() % 32))
+            _ => Err("invalid control escape \\c in character class")
+          }
+        Some('x') =>
+          match self.read_fixed_hex(2) {
+            Some(v) => Ok(AtomCp(v))
+            None => Err("invalid \\xHH escape in character class")
+          }
+        Some('u') =>
+          match self.read_unicode_escape() {
+            Ok(v) => Ok(AtomCp(v))
+            Err(e) => Err(e)
+          }
+        Some('-') => Ok(AtomCp(0x2D))
+        Some(c) if ecma_is_syntax_char(c) => Ok(AtomCp(c.to_int()))
+        Some(_) => Err("invalid escape in character class")
+      }
+    Some(c) => Ok(AtomCp(c.to_int()))
+  }
+}
+
+///|
+/// Parse `[...]` or `[^...]` after `[` has been consumed.
+fn EcmaParser::parse_char_class(self : EcmaParser) -> Result[EcmaNode, String] {
+  let mut negated = false
+  if self.peek() == Some('^') {
+    let _ = self.advance()
+    negated = true
+  }
+  let items : Array[EcmaClassItem] = []
+  while true {
+    match self.peek() {
+      None => return Err("unterminated character class")
+      Some(']') => {
+        let _ = self.advance()
+        break
+      }
+      _ => {
+        let first = match self.read_class_atom() {
+          Ok(a) => a
+          Err(e) => return Err(e)
+        }
+        // Check for range `first - second`
+        if self.peek() == Some('-') && self.peek_at(1) != Some(']') {
+          let _ = self.advance() // consume '-'
+          let second = match self.read_class_atom() {
+            Ok(a) => a
+            Err(e) => return Err(e)
+          }
+          match (first, second) {
+            (AtomCp(lo), AtomCp(hi)) => {
+              if lo > hi {
+                return Err("character class range out of order")
+              }
+              items.push(Range(lo, hi))
+            }
+            _ => return Err("invalid character class range")
+          }
+        } else {
+          match first {
+            AtomCp(cp) => items.push(Single(cp))
+            AtomItem(item) => items.push(item)
+          }
+        }
+      }
+    }
+  }
+  Ok(ECharClass(negated, items))
+}
+
+///|
+/// Parse an escape sequence outside a character class after `\` has been consumed.
+fn EcmaParser::parse_escape_outside(
+  self : EcmaParser,
+) -> Result[EcmaNode, String] {
+  match self.advance() {
+    None => Err("trailing backslash")
+    Some('b') => Ok(EWordBoundary(true))
+    Some('B') => Ok(EWordBoundary(false))
+    Some('d') => Ok(ECharClass(false, [Digit(false)]))
+    Some('D') => Ok(ECharClass(false, [Digit(true)]))
+    Some('w') => Ok(ECharClass(false, [Word(false)]))
+    Some('W') => Ok(ECharClass(false, [Word(true)]))
+    Some('s') => Ok(ECharClass(false, [Space(false)]))
+    Some('S') => Ok(ECharClass(false, [Space(true)]))
+    Some('p') =>
+      match self.read_unicode_prop() {
+        Ok(prop) => Ok(EUnicodeProp(false, prop))
+        Err(e) => Err(e)
+      }
+    Some('P') =>
+      match self.read_unicode_prop() {
+        Ok(prop) => Ok(EUnicodeProp(true, prop))
+        Err(e) => Err(e)
+      }
+    Some('f') => Ok(ELit(0x0C))
+    Some('n') => Ok(ELit(0x0A))
+    Some('r') => Ok(ELit(0x0D))
+    Some('t') => Ok(ELit(0x09))
+    Some('v') => Ok(ELit(0x0B))
+    Some('0') =>
+      match self.peek() {
+        Some(d) if ecma_is_ascii_digit(d) =>
+          Err("octal escapes are not allowed in unicode mode")
+        _ => Ok(ELit(0x00))
+      }
+    Some(c) if c >= '1' && c <= '9' => {
+      let mut n = c.to_int() - 48
+      while true {
+        match self.peek() {
+          Some(d) if ecma_is_ascii_digit(d) => {
+            let _ = self.advance()
+            if n < 1_000_000 {
+              n = n * 10 + (d.to_int() - 48)
+            }
+          }
+          _ => break
+        }
+      }
+      Ok(EBackref(n))
+    }
+    Some('k') => {
+      if self.advance() != Some('<') {
+        return Err("expected '<' after \\k")
+      }
+      match self.read_group_name() {
+        Ok(name) => Ok(ENamedBackref(name))
+        Err(e) => Err(e)
+      }
+    }
+    Some('c') =>
+      match self.advance() {
+        Some(c) if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') =>
+          Ok(ELit(c.to_int() % 32))
+        _ => Err("invalid control escape \\c")
+      }
+    Some('x') =>
+      match self.read_fixed_hex(2) {
+        Some(v) => Ok(ELit(v))
+        None => Err("invalid \\xHH escape")
+      }
+    Some('u') =>
+      match self.read_unicode_escape() {
+        Ok(v) => Ok(ELit(v))
+        Err(e) => Err(e)
+      }
+    Some(c) if ecma_is_syntax_char(c) => Ok(ELit(c.to_int()))
+    Some(_) => Err("invalid identity escape in unicode mode")
+  }
+}
+
+///|
+/// Parse a parenthesized group or assertion after `(` has been consumed.
+fn EcmaParser::parse_group(self : EcmaParser) -> Result[EcmaNode, String] {
+  if self.depth >= ecma_max_depth {
+    return Err("regex nesting depth exceeded")
+  }
+  self.depth += 1
+  let result : Result[EcmaNode, String] = match self.peek() {
+    Some('?') => {
+      let _ = self.advance()
+      match self.peek() {
+        Some(':') => {
+          let _ = self.advance()
+          match self.parse_alt() {
+            Ok(inner) => Ok(EGroup(0, inner))
+            Err(e) => Err(e)
+          }
+        }
+        Some('=') => {
+          let _ = self.advance()
+          match self.parse_alt() {
+            Ok(inner) => Ok(ELookahead(true, inner))
+            Err(e) => Err(e)
+          }
+        }
+        Some('!') => {
+          let _ = self.advance()
+          match self.parse_alt() {
+            Ok(inner) => Ok(ELookahead(false, inner))
+            Err(e) => Err(e)
+          }
+        }
+        Some('<') => {
+          let _ = self.advance()
+          match self.peek() {
+            Some('=') => {
+              let _ = self.advance()
+              match self.parse_alt() {
+                Ok(inner) => Ok(ELookbehind(true, inner))
+                Err(e) => Err(e)
+              }
+            }
+            Some('!') => {
+              let _ = self.advance()
+              match self.parse_alt() {
+                Ok(inner) => Ok(ELookbehind(false, inner))
+                Err(e) => Err(e)
+              }
+            }
+            _ =>
+              match self.read_group_name() {
+                Err(e) => Err(e)
+                Ok(name) => {
+                  if self.named_groups.contains(name) {
+                    return Err("duplicate capture group name '\{name}'")
+                  }
+                  self.group_count += 1
+                  let gid = self.group_count
+                  self.named_groups[name] = gid
+                  match self.parse_alt() {
+                    Ok(inner) => Ok(EGroup(gid, inner))
+                    Err(e) => Err(e)
+                  }
+                }
+              }
+          }
+        }
+        _ => Err("invalid group syntax '(?...'")
+      }
+    }
+    _ => {
+      self.group_count += 1
+      let gid = self.group_count
+      match self.parse_alt() {
+        Ok(inner) => Ok(EGroup(gid, inner))
+        Err(e) => Err(e)
+      }
+    }
+  }
+  self.depth -= 1
+  match result {
+    Err(e) => Err(e)
+    Ok(node) =>
+      if self.advance() != Some(')') {
+        Err("unclosed group '('")
+      } else {
+        Ok(node)
+      }
+  }
+}
+
+///|
+fn EcmaParser::read_quant_uint(self : EcmaParser) -> Int32? {
+  let mut val = 0
+  let mut count = 0
+  while true {
+    match self.peek() {
+      Some(c) if ecma_is_ascii_digit(c) => {
+        let _ = self.advance()
+        count += 1
+        if val < 100_000_000 {
+          val = val * 10 + (c.to_int() - 48)
+        }
+      }
+      _ => break
+    }
+  }
+  if count == 0 {
+    None
+  } else {
+    Some(val)
+  }
+}
+
+///|
+fn EcmaParser::parse_brace_quant(
+  self : EcmaParser,
+) -> Result[(Int32, Int32?), String] {
+  // '{' already consumed
+  let min_v = match self.read_quant_uint() {
+    Some(v) => v
+    None => return Err("invalid brace quantifier")
+  }
+  match self.advance() {
+    Some('}') => Ok((min_v, Some(min_v)))
+    Some(',') =>
+      if self.peek() == Some('}') {
+        let _ = self.advance()
+        Ok((min_v, None))
+      } else {
+        let max_v = match self.read_quant_uint() {
+          Some(v) => v
+          None => return Err("invalid brace quantifier upper bound")
+        }
+        if self.advance() != Some('}') {
+          return Err("unterminated brace quantifier")
+        }
+        if max_v < min_v {
+          return Err("quantifier range out of order")
+        }
+        Ok((min_v, Some(max_v)))
+      }
+    _ => Err("unterminated brace quantifier")
+  }
+}
+
+///|
+fn ecma_is_assertion(node : EcmaNode) -> Bool {
+  match node {
+    EStartAnchor
+    | EEndAnchor
+    | EWordBoundary(_)
+    | ELookahead(_, _)
+    | ELookbehind(_, _) => true
+    _ => false
+  }
+}
+
+///|
+fn EcmaParser::parse_term(self : EcmaParser) -> Result[EcmaNode, String] {
+  let g_start = self.group_count + 1
+  let atom = match self.peek() {
+    None | Some('|') | Some(')') => return Ok(EEmpty)
+    Some('*') | Some('+') | Some('?') | Some('{') =>
+      return Err("nothing to repeat")
+    Some('}') | Some(']') => return Err("lone closing delimiter")
+    Some('^') => {
+      let _ = self.advance()
+      EStartAnchor
+    }
+    Some('$') => {
+      let _ = self.advance()
+      EEndAnchor
+    }
+    Some('.') => {
+      let _ = self.advance()
+      EDot
+    }
+    Some('[') => {
+      let _ = self.advance()
+      match self.parse_char_class() {
+        Ok(n) => n
+        Err(e) => return Err(e)
+      }
+    }
+    Some('(') => {
+      let _ = self.advance()
+      match self.parse_group() {
+        Ok(n) => n
+        Err(e) => return Err(e)
+      }
+    }
+    Some('\\') => {
+      let _ = self.advance()
+      match self.parse_escape_outside() {
+        Ok(n) => n
+        Err(e) => return Err(e)
+      }
+    }
+    Some(c) => {
+      let _ = self.advance()
+      ELit(c.to_int())
+    }
+  }
+  let g_end = self.group_count
+  // Check for quantifier
+  let quant : (Int32, Int32?)? = match self.peek() {
+    Some('*') => {
+      let _ = self.advance()
+      Some((0, None))
+    }
+    Some('+') => {
+      let _ = self.advance()
+      Some((1, None))
+    }
+    Some('?') => {
+      let _ = self.advance()
+      Some((0, Some(1)))
+    }
+    Some('{') => {
+      let _ = self.advance()
+      match self.parse_brace_quant() {
+        Ok(q) => Some(q)
+        Err(e) => return Err(e)
+      }
+    }
+    _ => None
+  }
+  match quant {
+    None => Ok(atom)
+    Some((min_v, max_v)) => {
+      if ecma_is_assertion(atom) {
+        return Err("assertion cannot be quantified")
+      }
+      let greedy = if self.peek() == Some('?') {
+        let _ = self.advance()
+        false
+      } else {
+        true
+      }
+      // Reject chained quantifiers like `a**`, `a+?+`, `a{1}{2}`
+      match self.peek() {
+        Some('*') | Some('+') | Some('?') | Some('{') =>
+          return Err("unexpected repeated quantifier")
+        _ => ()
+      }
+      Ok(ERepeat(atom, min_v, max_v, greedy, g_start, g_end))
+    }
+  }
+}
+
+///|
+fn EcmaParser::parse_seq(self : EcmaParser) -> Result[EcmaNode, String] {
+  let items : Array[EcmaNode] = []
+  while true {
+    match self.peek() {
+      None | Some('|') | Some(')') => break
+      _ =>
+        match self.parse_term() {
+          Ok(term) => items.push(term)
+          Err(e) => return Err(e)
+        }
+    }
+  }
+  if items.length() == 0 {
+    Ok(EEmpty)
+  } else if items.length() == 1 {
+    Ok(items[0])
+  } else {
+    Ok(ESeq(items))
+  }
+}
+
+///|
+fn EcmaParser::parse_alt(self : EcmaParser) -> Result[EcmaNode, String] {
+  let branches : Array[EcmaNode] = []
+  match self.parse_seq() {
+    Ok(seq) => branches.push(seq)
+    Err(e) => return Err(e)
+  }
+  while self.peek() == Some('|') {
+    let _ = self.advance()
+    match self.parse_seq() {
+      Ok(seq) => branches.push(seq)
+      Err(e) => return Err(e)
+    }
+  }
+  if branches.length() == 1 {
+    Ok(branches[0])
+  } else {
+    Ok(EAlt(branches))
+  }
+}
+
+///|
+/// Resolve named backreferences and validate numeric backreference indices.
+fn ecma_resolve_refs(
+  node : EcmaNode,
+  num_groups : Int32,
+  named_groups : Map[String, Int32],
+) -> Result[EcmaNode, String] {
+  match node {
+    EBackref(n) =>
+      if n < 1 || n > num_groups {
+        Err("backreference \\\{n} out of range")
+      } else {
+        Ok(EBackref(n))
+      }
+    ENamedBackref(name) =>
+      match named_groups.get(name) {
+        Some(gid) => Ok(EBackref(gid))
+        None => Err("unknown named backreference '\\k<\{name}>'")
+      }
+    ESeq(items) => {
+      let out : Array[EcmaNode] = []
+      for item in items {
+        match ecma_resolve_refs(item, num_groups, named_groups) {
+          Ok(n) => out.push(n)
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(ESeq(out))
+    }
+    EAlt(branches) => {
+      let out : Array[EcmaNode] = []
+      for br in branches {
+        match ecma_resolve_refs(br, num_groups, named_groups) {
+          Ok(n) => out.push(n)
+          Err(e) => return Err(e)
+        }
+      }
+      Ok(EAlt(out))
+    }
+    EGroup(gid, inner) =>
+      match ecma_resolve_refs(inner, num_groups, named_groups) {
+        Ok(n) => Ok(EGroup(gid, n))
+        Err(e) => Err(e)
+      }
+    ERepeat(body, min_v, max_v, greedy, g_lo, g_hi) =>
+      match ecma_resolve_refs(body, num_groups, named_groups) {
+        Ok(n) => Ok(ERepeat(n, min_v, max_v, greedy, g_lo, g_hi))
+        Err(e) => Err(e)
+      }
+    ELookahead(pos_la, inner) =>
+      match ecma_resolve_refs(inner, num_groups, named_groups) {
+        Ok(n) => Ok(ELookahead(pos_la, n))
+        Err(e) => Err(e)
+      }
+    ELookbehind(pos_lb, inner) =>
+      match ecma_resolve_refs(inner, num_groups, named_groups) {
+        Ok(n) => Ok(ELookbehind(pos_lb, n))
+        Err(e) => Err(e)
+      }
+    _ => Ok(node)
+  }
+}
+
+///|
+fn ecma_node_anchored_start(node : EcmaNode) -> Bool {
+  match node {
+    EStartAnchor => true
+    ESeq(items) => items.length() > 0 && ecma_node_anchored_start(items[0])
+    EGroup(_, inner) => ecma_node_anchored_start(inner)
+    EAlt(branches) => {
+      for br in branches {
+        if !ecma_node_anchored_start(br) {
+          return false
+        }
+      }
+      branches.length() > 0
+    }
+    _ => false
+  }
+}
+
+///|
+fn ecma_compile_regex(pattern : String) -> Result[EcmaRegex, String] {
+  let parser = EcmaParser::new(pattern)
+  let raw_root = match parser.parse_alt() {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  if parser.pos != parser.chars.length() {
+    return Err("unexpected character in regex")
+  }
+  let root = match
+    ecma_resolve_refs(raw_root, parser.group_count, parser.named_groups) {
+    Ok(n) => n
+    Err(e) => return Err(e)
+  }
+  let anchored_start = ecma_node_anchored_start(root)
+  Ok({ root, num_groups: parser.group_count, anchored_start, })
+}
+
+///|
+fn ecma_match_class_item(item : EcmaClassItem, cp : Int32) -> Bool {
+  match item {
+    Single(c) => cp == c
+    Range(lo, hi) => cp >= lo && cp <= hi
+    Digit(neg) => if neg { !ecma_is_digit(cp) } else { ecma_is_digit(cp) }
+    Word(neg) => if neg { !ecma_is_word(cp) } else { ecma_is_word(cp) }
+    Space(neg) => if neg { !ecma_is_space(cp) } else { ecma_is_space(cp) }
+    Prop(neg, prop) => {
+      let m = ecma_match_unicode_prop(prop, cp)
+      if neg {
+        !m
+      } else {
+        m
+      }
+    }
+  }
+}
+
+///|
+fn ecma_match_class(
+  negated : Bool,
+  items : Array[EcmaClassItem],
+  cp : Int32,
+) -> Bool {
+  let mut matched = false
+  for item in items {
+    if ecma_match_class_item(item, cp) {
+      matched = true
+      break
+    }
+  }
+  if negated {
+    !matched
+  } else {
+    matched
+  }
+}
+
+///|
+fn ecma_clone_caps(caps : Array[(Int32, Int32)?]) -> Array[(Int32, Int32)?] {
+  let out : Array[(Int32, Int32)?] = []
+  for c in caps {
+    out.push(c)
+  }
+  out
+}
+
+///|
+fn ecma_restore_caps(
+  dst : Array[(Int32, Int32)?],
+  src : Array[(Int32, Int32)?],
+) -> Unit {
+  for i = 0; i < dst.length(); i = i + 1 {
+    dst[i] = src[i]
+  }
+}
+
+///|
+fn ecma_match_seq_from(
+  items : Array[EcmaNode],
+  idx : Int32,
+  text : Array[Char],
+  pos : Int32,
+  dir : Int32,
+  caps : Array[(Int32, Int32)?],
+  steps : Ref[Int32],
+  cont : (Int32, Array[(Int32, Int32)?]) -> Bool,
+) -> Bool {
+  if dir == 1 {
+    if idx >= items.length() {
+      return cont(pos, caps)
+    }
+    ecma_match_node(items[idx], text, pos, 1, caps, steps, fn(next_pos, c2) {
+      ecma_match_seq_from(items, idx + 1, text, next_pos, 1, c2, steps, cont)
+    })
+  } else {
+    if idx < 0 {
+      return cont(pos, caps)
+    }
+    ecma_match_node(items[idx], text, pos, -1, caps, steps, fn(next_pos, c2) {
+      ecma_match_seq_from(items, idx - 1, text, next_pos, -1, c2, steps, cont)
+    })
+  }
+}
+
+///|
+fn ecma_match_repeat(
+  body : EcmaNode,
+  min_v : Int32,
+  max_v : Int32?,
+  greedy : Bool,
+  g_lo : Int32,
+  g_hi : Int32,
+  text : Array[Char],
+  pos : Int32,
+  count : Int32,
+  dir : Int32,
+  caps : Array[(Int32, Int32)?],
+  steps : Ref[Int32],
+  cont : (Int32, Array[(Int32, Int32)?]) -> Bool,
+) -> Bool {
+  steps.val += 1
+  if steps.val > ecma_max_steps {
+    return false
+  }
+  let can_stop = count >= min_v
+  let can_more = match max_v {
+    None => true
+    Some(m) => count < m
+  }
+  let try_more = fn() -> Bool {
+    let saved = if g_lo <= g_hi { Some(ecma_clone_caps(caps)) } else { None }
+    if g_lo <= g_hi {
+      for g = g_lo; g <= g_hi; g = g + 1 {
+        caps[g - 1] = None
+      }
+    }
+    let ok = ecma_match_node(body, text, pos, dir, caps, steps, fn(
+      next_pos,
+      c2,
+    ) {
+      if count >= min_v && next_pos == pos {
+        false
+      } else {
+        ecma_match_repeat(
+          body,
+          min_v,
+          max_v,
+          greedy,
+          g_lo,
+          g_hi,
+          text,
+          next_pos,
+          count + 1,
+          dir,
+          c2,
+          steps,
+          cont,
+        )
+      }
+    })
+    if !ok {
+      match saved {
+        Some(s) => ecma_restore_caps(caps, s)
+        None => ()
+      }
+    }
+    ok
+  }
+  if greedy {
+    if can_more && try_more() {
+      return true
+    }
+    if can_stop {
+      return cont(pos, caps)
+    }
+    false
+  } else {
+    if can_stop && cont(pos, caps) {
+      return true
+    }
+    if can_more {
+      return try_more()
+    }
+    false
+  }
+}
+
+///|
+fn ecma_match_node(
+  node : EcmaNode,
+  text : Array[Char],
+  pos : Int32,
+  dir : Int32,
+  caps : Array[(Int32, Int32)?],
+  steps : Ref[Int32],
+  cont : (Int32, Array[(Int32, Int32)?]) -> Bool,
+) -> Bool {
+  steps.val += 1
+  if steps.val > ecma_max_steps {
+    return false
+  }
+  match node {
+    EEmpty => cont(pos, caps)
+    ELit(cp) =>
+      if dir == 1 {
+        if pos < text.length() && text[pos].to_int() == cp {
+          cont(pos + 1, caps)
+        } else {
+          false
+        }
+      } else if pos > 0 && text[pos - 1].to_int() == cp {
+        cont(pos - 1, caps)
+      } else {
+        false
+      }
+    EDot =>
+      if dir == 1 {
+        if pos < text.length() && !ecma_is_line_terminator(text[pos].to_int()) {
+          cont(pos + 1, caps)
+        } else {
+          false
+        }
+      } else if pos > 0 && !ecma_is_line_terminator(text[pos - 1].to_int()) {
+        cont(pos - 1, caps)
+      } else {
+        false
+      }
+    ECharClass(negated, items) =>
+      if dir == 1 {
+        if pos < text.length() &&
+          ecma_match_class(negated, items, text[pos].to_int()) {
+          cont(pos + 1, caps)
+        } else {
+          false
+        }
+      } else if pos > 0 &&
+        ecma_match_class(negated, items, text[pos - 1].to_int()) {
+        cont(pos - 1, caps)
+      } else {
+        false
+      }
+    EUnicodeProp(negated, prop) =>
+      if dir == 1 {
+        if pos < text.length() {
+          let m = ecma_match_unicode_prop(prop, text[pos].to_int())
+          if (if negated { !m } else { m }) {
+            cont(pos + 1, caps)
+          } else {
+            false
+          }
+        } else {
+          false
+        }
+      } else if pos > 0 {
+        let m = ecma_match_unicode_prop(prop, text[pos - 1].to_int())
+        if (if negated { !m } else { m }) {
+          cont(pos - 1, caps)
+        } else {
+          false
+        }
+      } else {
+        false
+      }
+    EStartAnchor => if pos == 0 { cont(pos, caps) } else { false }
+    EEndAnchor => if pos == text.length() { cont(pos, caps) } else { false }
+    EWordBoundary(positive) => {
+      let left_w = pos > 0 && ecma_is_word(text[pos - 1].to_int())
+      let right_w = pos < text.length() && ecma_is_word(text[pos].to_int())
+      let is_b = left_w != right_w
+      if (if positive { is_b } else { !is_b }) {
+        cont(pos, caps)
+      } else {
+        false
+      }
+    }
+    ESeq(items) => {
+      let start_idx = if dir == 1 { 0 } else { items.length() - 1 }
+      ecma_match_seq_from(items, start_idx, text, pos, dir, caps, steps, cont)
+    }
+    EAlt(branches) => {
+      let saved = ecma_clone_caps(caps)
+      for br in branches {
+        if ecma_match_node(br, text, pos, dir, caps, steps, cont) {
+          return true
+        }
+        ecma_restore_caps(caps, saved)
+      }
+      false
+    }
+    EGroup(gid, inner) =>
+      if gid == 0 {
+        ecma_match_node(inner, text, pos, dir, caps, steps, cont)
+      } else {
+        let saved_entry = caps[gid - 1]
+        let ok = ecma_match_node(inner, text, pos, dir, caps, steps, fn(
+          end_pos,
+          c2,
+        ) {
+          let lo = if dir == 1 { pos } else { end_pos }
+          let hi = if dir == 1 { end_pos } else { pos }
+          let prev = c2[gid - 1]
+          c2[gid - 1] = Some((lo, hi))
+          if cont(end_pos, c2) {
+            true
+          } else {
+            c2[gid - 1] = prev
+            false
+          }
+        })
+        if !ok {
+          caps[gid - 1] = saved_entry
+        }
+        ok
+      }
+    ERepeat(body, min_v, max_v, greedy, g_lo, g_hi) =>
+      ecma_match_repeat(
+        body, min_v, max_v, greedy, g_lo, g_hi, text, pos, 0, dir, caps, steps, cont,
+      )
+    ELookahead(positive, sub) => {
+      let saved = ecma_clone_caps(caps)
+      let matched = ecma_match_node(sub, text, pos, 1, caps, steps, fn(_, _) {
+        true
+      })
+      if positive {
+        if !matched {
+          ecma_restore_caps(caps, saved)
+          false
+        } else if cont(pos, caps) {
+          true
+        } else {
+          ecma_restore_caps(caps, saved)
+          false
+        }
+      } else {
+        ecma_restore_caps(caps, saved)
+        if matched {
+          false
+        } else {
+          cont(pos, caps)
+        }
+      }
+    }
+    ELookbehind(positive, sub) => {
+      let saved = ecma_clone_caps(caps)
+      let matched = ecma_match_node(sub, text, pos, -1, caps, steps, fn(_, _) {
+        true
+      })
+      if positive {
+        if !matched {
+          ecma_restore_caps(caps, saved)
+          false
+        } else if cont(pos, caps) {
+          true
+        } else {
+          ecma_restore_caps(caps, saved)
+          false
+        }
+      } else {
+        ecma_restore_caps(caps, saved)
+        if matched {
+          false
+        } else {
+          cont(pos, caps)
+        }
+      }
+    }
+    EBackref(gid) =>
+      match caps[gid - 1] {
+        None => cont(pos, caps)
+        Some((lo, hi)) => {
+          let slen = hi - lo
+          if dir == 1 {
+            if pos + slen > text.length() {
+              return false
+            }
+            for k = 0; k < slen; k = k + 1 {
+              if text[pos + k] != text[lo + k] {
+                return false
+              }
+            }
+            cont(pos + slen, caps)
+          } else {
+            if pos - slen < 0 {
+              return false
+            }
+            for k = 0; k < slen; k = k + 1 {
+              if text[pos - slen + k] != text[lo + k] {
+                return false
+              }
+            }
+            cont(pos - slen, caps)
+          }
+        }
+      }
+    ENamedBackref(_) => false
+  }
+}
+
+///|
+/// Return `true` iff `pattern` is syntactically valid under ECMA-262 Unicode mode.
+pub fn ecma_regex_is_valid(pattern : String) -> Bool {
+  match ecma_compile_regex(pattern) {
+    Ok(_) => true
+    Err(_) => false
+  }
+}
+
+///|
+/// Match `pattern` (ECMA-262 Unicode mode, unanchored substring search) against `text`.
+pub fn ecma_regex_matches(
+  pattern : String,
+  text : String,
+) -> Result[Bool, String] {
+  let compiled = match ecma_compile_regex(pattern) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
+  let chars = text.to_array()
+  let max_start = if compiled.anchored_start { 0 } else { chars.length() }
+  let steps : Ref[Int32] = { val: 0, }
+  for start = 0; start <= max_start; start = start + 1 {
+    let caps : Array[(Int32, Int32)?] = Array::make(compiled.num_groups, None)
+    if ecma_match_node(compiled.root, chars, start, 1, caps, steps, fn(_, _) {
+        true
+      }) {
+      return Ok(true)
+    }
+    if steps.val > ecma_max_steps {
+      return Ok(false)
+    }
+  }
+  Ok(false)
+}
