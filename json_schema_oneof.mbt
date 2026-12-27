@@ -390,14 +390,22 @@ fn SchemaCompiler::try_compile_oneof_finite(
     )
   }
   if survivors.length() == 1 {
-    return Ok(Some("(\{json_value_to_gbnf(survivors[0], self)})"))
+    let lit = match json_value_to_gbnf(survivors[0], self, 0) {
+      Ok(s) => s
+      Err(e) => return Err(e)
+    }
+    return Ok(Some("(\{lit})"))
   }
   let buf = StringBuilder()
   for i = 0; i < survivors.length(); i = i + 1 {
     if i > 0 {
       buf.write_string(" | ")
     }
-    buf.write_string(json_value_to_gbnf(survivors[i], self))
+    let lit = match json_value_to_gbnf(survivors[i], self, 0) {
+      Ok(s) => s
+      Err(e) => return Err(e)
+    }
+    buf.write_string(lit)
   }
   let rule_name = self.fresh_name(name_hint)
   let _ = self.add_rule(rule_name, buf.to_string())

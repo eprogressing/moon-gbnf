@@ -679,15 +679,22 @@ export function initPlayground({ document, bridge }) {
     const eosId = resolveEosTokenId(res, els.vocabInput ? els.vocabInput.value : "");
     state.eosTokenId = eosId;
     if (!state.compileOk || !res || !res.ok) {
-      const isVocabError = Boolean(state.compileOk && res && !res.ok);
+      const isRuntimeError = Boolean(res && res.runtime_error);
+      const isVocabError = Boolean(state.compileOk && res && !res.ok && !isRuntimeError);
       if (els.decodeStatusBadge) {
         els.decodeStatusBadge.setAttribute(
           "data-status",
-          isVocabError ? "vocab-invalid" : "invalid-grammar",
+          isRuntimeError
+            ? "runtime-error"
+            : isVocabError
+              ? "vocab-invalid"
+              : "invalid-grammar",
         );
-        els.decodeStatusBadge.textContent = isVocabError
-          ? "Vocab Invalid"
-          : "Grammar Invalid";
+        els.decodeStatusBadge.textContent = isRuntimeError
+          ? "Runtime Error"
+          : isVocabError
+            ? "Vocab Invalid"
+            : "Grammar Invalid";
       }
       if (els.activeStacksCount) {
         els.activeStacksCount.setAttribute("data-count", "0");
@@ -914,6 +921,7 @@ export function initPlayground({ document, bridge }) {
       parsed = {
         ok: false,
         accepted: false,
+        runtime_error: true,
         error: `Decoder runtime error: ${err instanceof Error ? err.message : String(err)}`,
       };
     }
@@ -1231,13 +1239,27 @@ export function initPlayground({ document, bridge }) {
         }
       }
       for (const ch of candidates) {
-        const probeRaw = bridge.step_decode_playground(
-          source,
-          stepMode,
-          `${curText}${ch}`,
-          "[]",
-        );
-        const probe = JSON.parse(probeRaw);
+        let probe;
+        try {
+          const probeRaw = bridge.step_decode_playground(
+            source,
+            stepMode,
+            `${curText}${ch}`,
+            "[]",
+          );
+          probe = JSON.parse(probeRaw);
+        } catch (err) {
+          renderDecodeResult(
+            {
+              ok: false,
+              accepted: false,
+              runtime_error: true,
+              error: `Decoder runtime error: ${err instanceof Error ? err.message : String(err)}`,
+            },
+            curText,
+          );
+          return;
+        }
         if (probe && probe.ok && probe.accepted) {
           els.decodeInput.value = `${curText}${ch}`;
           evaluateDecode();

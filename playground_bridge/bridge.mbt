@@ -725,6 +725,11 @@ pub fn step_decode_playground(
               let d = vr.errors[0]
               eos_block_reason = Json::string("[\{d.keyword}] \{d.message}")
             }
+          Some(Err(e)) => {
+            let msg = "Draft202012Error: \{e}"
+            layer2_err = Json::string(msg)
+            eos_block_reason = Json::string(msg)
+          }
           _ => ()
         }
       }

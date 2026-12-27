@@ -628,3 +628,13 @@ test "inc_json single char closes number and container together plus Show format
   assert_true(Show::to_string(arr_close_evts[1]).contains("ArrayClosed"))
   assert_true(Show::to_string(arr_close_evts[2]).contains("RootClosed"))
 }
+
+///|
+test "inc_json iterative clone_json_deep handles 6000-level nesting without stack overflow" {
+  let mut deep = Json::number(1.0)
+  for i = 0; i < 6000; i = i + 1 {
+    deep = Json::array([deep])
+  }
+  let cloned = clone_json_deep(deep)
+  assert_true(json_deep_equal(deep, cloned))
+}

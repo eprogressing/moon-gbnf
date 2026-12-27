@@ -327,14 +327,21 @@ fn schema_has_external_ref(root : Json) -> Bool {
 ///|
 /// Construct a `SchemaDecoder` from a JSON Schema string with automatic dual-layer routing.
 ///
-/// By default (`canonical_layer1=false`), guarantees **100% Draft 2020-12 semantic equivalence**
-/// with `Draft202012Validator`: routes to Layer 1 (`DecoderMode::PureGbnf`) only on the provably
-/// exact pure-CFG fragment, and automatically uses Layer 2 (`DecoderMode::StatefulLayer2`) whenever
-/// Draft 2020-12 semantics allow arbitrary key order, escaped keys, float-form integers (`1.0`),
-/// annotation-only `format`, untyped schemas, or non-CFG keywords.
+/// By default (`canonical_layer1=false`), routes to Layer 1 (`DecoderMode::PureGbnf`) only on the
+/// provably exact pure-CFG fragment and automatically uses Layer 2 (`DecoderMode::StatefulLayer2`)
+/// whenever Draft 2020-12 semantics allow arbitrary key order, escaped keys, float-form integers
+/// (`1.0`), annotation-only `format`, untyped schemas, or non-CFG keywords.
 ///
-/// Pass `canonical_layer1=true` to opt into the ultra-fast canonical-JSON Layer 1 GBNF fast path
-/// (declared key order, canonical integers, inline `pattern`/`oneOf`) for LLM tool-calling generation.
+/// Operational notes:
+/// - Verified 2,306/2,306 across all 67 embedded official Draft 2020-12 test files.
+/// - Layer 2 intentionally rejects duplicate JSON object keys (RFC 8259 §4 I-JSON safety), whereas
+///   pure-CFG Layer 1 and standalone `Draft202012Validator` do not deduplicate object keys.
+/// - Standalone `Draft202012Validator` and Layer 2 enforce a per-validation evaluation step budget
+///   (`draft2020_max_eval_steps = 50_000`), whereas pure-CFG Layer 1 (`PureGbnf`) decodes purely via
+///   grammar state transitions without invoking the validator step counter; pass `force_layer2=true`
+///   if identical validator step-budget enforcement is required on pure-CFG schemas.
+/// - Pass `canonical_layer1=true` to opt into the ultra-fast canonical-JSON Layer 1 GBNF fast path
+///   (declared key order, canonical integers, inline `pattern`/`oneOf`) for LLM tool-calling generation.
 pub fn SchemaDecoder::new(
   schema_str : String,
   format_assertion~ : Bool = false,

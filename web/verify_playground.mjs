@@ -481,6 +481,34 @@ async function runSuiteA(bridge) {
   assert.equal(deepAnnotStep.accepted, true);
   assert.equal(deepAnnotStep.is_complete, true);
 
+  // Regression R5: deepAllOf, deepConst, longKey, and exponential $ref DAG return controlled Layer 2 fallback (no RangeError)
+  const deepAllOf = '{"allOf":['.repeat(2000) + "true" + "]}".repeat(2000);
+  const deepAllOfRes = JSON.parse(bridge.compile_schema_playground(deepAllOf));
+  assert.equal(deepAllOfRes.ok, false);
+  assert.equal(deepAllOfRes.layer2_supported, true);
+
+  const deepConst = '{"const":' + "[".repeat(6000) + "true" + "]".repeat(6000) + "}";
+  const deepConstRes = JSON.parse(bridge.compile_schema_playground(deepConst));
+  assert.equal(deepConstRes.ok, false);
+  assert.equal(deepConstRes.layer2_supported, true);
+
+  const longKeySchema = JSON.stringify({
+    type: "object",
+    properties: { ["a".repeat(6000)]: false },
+  });
+  const longKeyRes = JSON.parse(bridge.compile_schema_playground(longKeySchema));
+  assert.equal(longKeyRes.ok, false);
+  assert.equal(longKeyRes.layer2_supported, true);
+
+  // Regression R5: EvaluationLimit in Playground step_decode_playground populates eos_block_reason & layer2_error
+  const selfRefStep = JSON.parse(
+    bridge.step_decode_playground('{"$ref":"#"}', "schema", "1", '["<eos>"]'),
+  );
+  assert.equal(selfRefStep.ok, true);
+  assert.equal(selfRefStep.is_complete, false);
+  assert.ok(typeof selfRefStep.eos_block_reason === "string" && selfRefStep.eos_block_reason.includes("EvaluationLimit"));
+  assert.ok(typeof selfRefStep.layer2_error === "string" && selfRefStep.layer2_error.includes("EvaluationLimit"));
+
   console.log("[Suite A] PASS");
 }
 

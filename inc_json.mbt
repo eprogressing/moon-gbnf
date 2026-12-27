@@ -471,12 +471,78 @@ fn clone_strings(src : Array[String]) -> Array[String] {
 }
 
 ///|
-fn clone_json_deep(v : Json) -> Json {
-  match v {
-    Array(arr) => Json::array(clone_json_array(arr))
-    Object(map) => Json::object(clone_json_map(map))
-    _ => v
+priv enum CloneJsonFrame {
+  Arr(Array[Json], Array[Json], Int32)
+  Obj(Array[(String, Json)], Map[String, Json], Int32)
+}
+
+///|
+/// Iterative deep clone of a `Json` value using an explicit heap stack so deeply
+/// nested arrays/objects never overflow host JS/WASM call stacks.
+fn clone_json_deep(root : Json) -> Json {
+  let stack : Array[CloneJsonFrame] = []
+  let mut cur = root
+  while true {
+    // Descend into `cur` until we reach a primitive or empty container.
+    let mut ready : Json? = None
+    while ready is None {
+      match cur {
+        Array(src) =>
+          if src.length() == 0 {
+            ready = Some(Json::array([]))
+          } else {
+            let dst : Array[Json] = Array(capacity=src.length())
+            stack.push(Arr(src, dst, 0))
+            cur = src[0]
+          }
+        Object(src_map) => {
+          let entries : Array[(String, Json)] = []
+          for k, v in src_map {
+            entries.push((k, v))
+          }
+          if entries.length() == 0 {
+            ready = Some(Json::object(Map([])))
+          } else {
+            let dst : Map[String, Json] = Map([])
+            stack.push(Obj(entries, dst, 0))
+            cur = entries[0].1
+          }
+        }
+        _ => ready = Some(cur)
+      }
+    }
+    let mut val = ready.unwrap()
+    // Bubble `val` up into parent frames until a sibling needs descending or stack is empty.
+    let mut descend_next = false
+    while !descend_next {
+      match stack.pop() {
+        None => return val
+        Some(Arr(src, dst, idx)) => {
+          dst.push(val)
+          let next_idx = idx + 1
+          if next_idx < src.length() {
+            stack.push(Arr(src, dst, next_idx))
+            cur = src[next_idx]
+            descend_next = true
+          } else {
+            val = Json::array(dst)
+          }
+        }
+        Some(Obj(entries, dst, idx)) => {
+          dst[entries[idx].0] = val
+          let next_idx = idx + 1
+          if next_idx < entries.length() {
+            stack.push(Obj(entries, dst, next_idx))
+            cur = entries[next_idx].1
+            descend_next = true
+          } else {
+            val = Json::object(dst)
+          }
+        }
+      }
+    }
   }
+  root
 }
 
 ///|

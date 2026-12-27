@@ -11,6 +11,7 @@ let ecma_max_depth : Int32 = 128
 let ecma_max_live_frames : Int32 = 280
 
 ///|
+#derive(Eq)
 priv enum EcmaUnicodeProp {
   Letter
   CasedLetter
@@ -97,6 +98,7 @@ priv enum EcmaUnicodeProp {
 }
 
 ///|
+#derive(Eq)
 priv enum EcmaClassItem {
   Single(Int32)
   Range(Int32, Int32)
@@ -111,7 +113,7 @@ priv enum EcmaNode {
   EEmpty
   ELit(Int32)
   EDot
-  ECharClass(Bool, Array[EcmaClassItem])
+  ECharClass(Bool, Array[CharRange], Array[EcmaClassItem])
   EUnicodeProp(Bool, EcmaUnicodeProp)
   EStartAnchor
   EEndAnchor
@@ -119,7 +121,7 @@ priv enum EcmaNode {
   ESeq(Array[EcmaNode])
   EAlt(Array[EcmaNode])
   EGroup(Int32, EcmaNode)
-  ERepeat(EcmaNode, Int32, Int32?, Bool, Int32, Int32)
+  ERepeat(EcmaNode, Int32, Int32?, Bool, Int32, Int32, Bool)
   ELookahead(Bool, EcmaNode)
   ELookbehind(Bool, EcmaNode)
   EBackref(Int32)
@@ -772,7 +774,16 @@ fn EcmaParser::parse_char_class(self : EcmaParser) -> Result[EcmaNode, String] {
       }
     }
   }
-  Ok(ECharClass(negated, items))
+  let raw_ranges : Array[CharRange] = []
+  let extras : Array[EcmaClassItem] = []
+  for item in items {
+    match item {
+      Single(cp) => raw_ranges.push({ start: cp, end: cp, })
+      Range(lo, hi) => raw_ranges.push({ start: lo, end: hi, })
+      _ => if !extras.contains(item) { extras.push(item) }
+    }
+  }
+  Ok(ECharClass(negated, normalize_ranges(raw_ranges), extras))
 }
 
 ///|
@@ -784,12 +795,12 @@ fn EcmaParser::parse_escape_outside(
     None => Err("trailing backslash")
     Some('b') => Ok(EWordBoundary(true))
     Some('B') => Ok(EWordBoundary(false))
-    Some('d') => Ok(ECharClass(false, [Digit(false)]))
-    Some('D') => Ok(ECharClass(false, [Digit(true)]))
-    Some('w') => Ok(ECharClass(false, [Word(false)]))
-    Some('W') => Ok(ECharClass(false, [Word(true)]))
-    Some('s') => Ok(ECharClass(false, [Space(false)]))
-    Some('S') => Ok(ECharClass(false, [Space(true)]))
+    Some('d') => Ok(ECharClass(false, [], [Digit(false)]))
+    Some('D') => Ok(ECharClass(false, [], [Digit(true)]))
+    Some('w') => Ok(ECharClass(false, [], [Word(false)]))
+    Some('W') => Ok(ECharClass(false, [], [Word(true)]))
+    Some('s') => Ok(ECharClass(false, [], [Space(false)]))
+    Some('S') => Ok(ECharClass(false, [], [Space(true)]))
     Some('p') =>
       match self.read_unicode_prop() {
         Ok(prop) => Ok(EUnicodeProp(false, prop))
@@ -1102,7 +1113,7 @@ fn EcmaParser::parse_term(self : EcmaParser) -> Result[EcmaNode, String] {
           return Err("unexpected repeated quantifier")
         _ => ()
       }
-      Ok(ERepeat(atom, min_v, max_v, greedy, g_start, g_end))
+      Ok(ERepeat(atom, min_v, max_v, greedy, g_start, g_end, false))
     }
   }
 }
@@ -1194,9 +1205,20 @@ fn ecma_resolve_refs(
         Ok(n) => Ok(EGroup(gid, n))
         Err(e) => Err(e)
       }
-    ERepeat(body, min_v, max_v, greedy, g_lo, g_hi) =>
+    ERepeat(body, min_v, max_v, greedy, g_lo, g_hi, _) =>
       match ecma_resolve_refs(body, num_groups, named_groups) {
-        Ok(n) => Ok(ERepeat(n, min_v, max_v, greedy, g_lo, g_hi))
+        Ok(n) =>
+          Ok(
+            ERepeat(
+              n,
+              min_v,
+              max_v,
+              greedy,
+              g_lo,
+              g_hi,
+              ecma_body_is_unique_match(n),
+            ),
+          )
         Err(e) => Err(e)
       }
     ELookahead(pos_la, inner) =>
@@ -1270,16 +1292,91 @@ fn ecma_match_class_item(item : EcmaClassItem, cp : Int32) -> Bool {
 }
 
 ///|
+fn ecma_ranges_contain(ranges : Array[CharRange], cp : Int32) -> Bool {
+  let mut lo : Int32 = 0
+  let mut hi : Int32 = ranges.length() - 1
+  while lo <= hi {
+    let mid = lo + (hi - lo) / 2
+    let r = ranges[mid]
+    if cp < r.start {
+      hi = mid - 1
+    } else if cp > r.end {
+      lo = mid + 1
+    } else {
+      return true
+    }
+  }
+  false
+}
+
+///|
 fn ecma_match_class(
   negated : Bool,
-  items : Array[EcmaClassItem],
+  ranges : Array[CharRange],
+  extras : Array[EcmaClassItem],
   cp : Int32,
 ) -> Bool {
+  let mut matched = ranges.length() > 0 && ecma_ranges_contain(ranges, cp)
+  if !matched {
+    for item in extras {
+      if ecma_match_class_item(item, cp) {
+        matched = true
+        break
+      }
+    }
+  }
+  if negated {
+    !matched
+  } else {
+    matched
+  }
+}
+
+///|
+/// Match a normalized character class while charging binary-search probes and
+/// every extra class-item check against `steps`.
+fn ecma_match_class_charged(
+  negated : Bool,
+  ranges : Array[CharRange],
+  extras : Array[EcmaClassItem],
+  cp : Int32,
+  steps : Ref[Int32],
+  budget_exceeded : Ref[Bool],
+) -> Bool {
   let mut matched = false
-  for item in items {
-    if ecma_match_class_item(item, cp) {
-      matched = true
-      break
+  if ranges.length() > 0 {
+    // Binary search over normalized disjoint ranges (`<= 21` steps max for all Unicode)
+    let mut lo : Int32 = 0
+    let mut hi : Int32 = ranges.length() - 1
+    while lo <= hi {
+      steps.val += 1
+      if steps.val > ecma_max_steps {
+        budget_exceeded.val = true
+        return false
+      }
+      let mid = lo + (hi - lo) / 2
+      let r = ranges[mid]
+      if cp < r.start {
+        hi = mid - 1
+      } else if cp > r.end {
+        lo = mid + 1
+      } else {
+        matched = true
+        break
+      }
+    }
+  }
+  if !matched {
+    for item in extras {
+      steps.val += 1
+      if steps.val > ecma_max_steps {
+        budget_exceeded.val = true
+        return false
+      }
+      if ecma_match_class_item(item, cp) {
+        matched = true
+        break
+      }
     }
   }
   if negated {
@@ -1318,6 +1415,8 @@ fn ecma_match_single_atom(
   text : Array[Char],
   pos : Int32,
   dir : Int32,
+  steps : Ref[Int32],
+  budget_exceeded : Ref[Bool],
 ) -> Bool? {
   match node {
     ELit(cp) =>
@@ -1334,15 +1433,30 @@ fn ecma_match_single_atom(
       } else {
         Some(pos > 0 && !ecma_is_line_terminator(text[pos - 1].to_int()))
       }
-    ECharClass(negated, items) =>
+    ECharClass(negated, ranges, extras) =>
       if dir == 1 {
         Some(
           pos < text.length() &&
-          ecma_match_class(negated, items, text[pos].to_int()),
+          ecma_match_class_charged(
+            negated,
+            ranges,
+            extras,
+            text[pos].to_int(),
+            steps,
+            budget_exceeded,
+          ),
         )
       } else {
         Some(
-          pos > 0 && ecma_match_class(negated, items, text[pos - 1].to_int()),
+          pos > 0 &&
+          ecma_match_class_charged(
+            negated,
+            ranges,
+            extras,
+            text[pos - 1].to_int(),
+            steps,
+            budget_exceeded,
+          ),
         )
       }
     EUnicodeProp(negated, prop) =>
@@ -1359,7 +1473,8 @@ fn ecma_match_single_atom(
       } else {
         Some(false)
       }
-    EGroup(0, inner) => ecma_match_single_atom(inner, text, pos, dir)
+    EGroup(0, inner) =>
+      ecma_match_single_atom(inner, text, pos, dir, steps, budget_exceeded)
     EAlt(branches) => {
       for br in branches {
         if !ecma_is_single_atom(br) {
@@ -1367,9 +1482,15 @@ fn ecma_match_single_atom(
         }
       }
       for br in branches {
-        match ecma_match_single_atom(br, text, pos, dir) {
+        steps.val += 1
+        if steps.val > ecma_max_steps {
+          budget_exceeded.val = true
+          return Some(false)
+        }
+        match
+          ecma_match_single_atom(br, text, pos, dir, steps, budget_exceeded) {
           Some(true) => return Some(true)
-          _ => ()
+          _ => if budget_exceeded.val { return Some(false) }
         }
       }
       Some(false)
@@ -1382,7 +1503,7 @@ fn ecma_match_single_atom(
 /// Check whether `node` is a single-codepoint non-capturing atom (eligible for flat scanning).
 fn ecma_is_single_atom(node : EcmaNode) -> Bool {
   match node {
-    ELit(_) | EDot | ECharClass(_, _) | EUnicodeProp(_, _) => true
+    ELit(_) | EDot | ECharClass(_, _, _) | EUnicodeProp(_, _) => true
     EGroup(0, inner) => ecma_is_single_atom(inner)
     EAlt(branches) => {
       if branches.length() == 0 {
@@ -1405,7 +1526,8 @@ fn ecma_single_atom_matches_cp(node : EcmaNode, cp : Int32) -> Bool {
   match node {
     ELit(lit) => cp == lit
     EDot => !ecma_is_line_terminator(cp)
-    ECharClass(negated, items) => ecma_match_class(negated, items, cp)
+    ECharClass(negated, ranges, extras) =>
+      ecma_match_class(negated, ranges, extras, cp)
     EUnicodeProp(negated, prop) => {
       let m = ecma_match_unicode_prop(prop, cp)
       if negated {
@@ -1451,7 +1573,8 @@ fn ecma_extract_fixed_atom_seq(
           out.push(item)
         } else {
           match item {
-            ERepeat(inner, min_v, Some(max_v), _, g_lo, g_hi) if min_v == max_v &&
+            ERepeat(inner, min_v, Some(max_v), _, g_lo, g_hi, _) if min_v ==
+              max_v &&
               min_v >= 1 &&
               min_v <= 32 &&
               g_lo > g_hi => {
@@ -1513,7 +1636,7 @@ fn ecma_body_is_unique_match(node : EcmaNode) -> Bool {
   }
   match node {
     EGroup(_, inner) => ecma_body_is_unique_match(inner)
-    ERepeat(inner, min_v, Some(max_v), _, _, _) if min_v == max_v =>
+    ERepeat(inner, min_v, Some(max_v), _, _, _, _) if min_v == max_v =>
       ecma_body_is_unique_match(inner)
     ESeq(items) => {
       let n = items.length()
@@ -1525,7 +1648,7 @@ fn ecma_body_is_unique_match(node : EcmaNode) -> Bool {
           // Delimited greedy single-atom repeat followed by a disjoint literal separator
           // (e.g., `[a-z0-9]+\.`, `[a-z]+,`, `[^/]+/`): stops uniquely at the first separator.
           match items[i] {
-            ERepeat(atom, _, None, true, g_lo, g_hi) if g_lo > g_hi &&
+            ERepeat(atom, _, None, true, g_lo, g_hi, _) if g_lo > g_hi &&
               ecma_is_single_atom(atom) &&
               i + 1 < n =>
               match ecma_leading_atom(items[i + 1]) {
@@ -1540,7 +1663,8 @@ fn ecma_body_is_unique_match(node : EcmaNode) -> Bool {
       true
     }
     EAlt(branches) => {
-      if branches.length() == 0 {
+      // Bound compile-time pairwise disjointness checks (`<= 16` branches -> `<= 120` checks).
+      if branches.length() == 0 || branches.length() > 16 {
         return false
       }
       for br in branches {
@@ -1592,7 +1716,15 @@ fn ecma_match_fixed_atoms_at(
         budget_exceeded.val = true
         return false
       }
-      match ecma_match_single_atom(atoms[i], text, pos + i, 1) {
+      match
+        ecma_match_single_atom(
+          atoms[i],
+          text,
+          pos + i,
+          1,
+          steps,
+          budget_exceeded,
+        ) {
         Some(true) => ()
         _ => return false
       }
@@ -1609,7 +1741,15 @@ fn ecma_match_fixed_atoms_at(
         return false
       }
       let atom_idx = n - 1 - i
-      match ecma_match_single_atom(atoms[atom_idx], text, pos - i, -1) {
+      match
+        ecma_match_single_atom(
+          atoms[atom_idx],
+          text,
+          pos - i,
+          -1,
+          steps,
+          budget_exceeded,
+        ) {
         Some(true) => ()
         _ => return false
       }
@@ -1653,7 +1793,15 @@ fn ecma_match_seq_from(
         out = false
         break
       }
-      match ecma_match_single_atom(items[cur_idx], text, cur_pos, 1) {
+      match
+        ecma_match_single_atom(
+          items[cur_idx],
+          text,
+          cur_pos,
+          1,
+          steps,
+          budget_exceeded,
+        ) {
         Some(true) => {
           cur_pos += 1
           cur_idx += 1
@@ -1709,7 +1857,15 @@ fn ecma_match_seq_from(
         out = false
         break
       }
-      match ecma_match_single_atom(items[cur_idx], text, cur_pos, -1) {
+      match
+        ecma_match_single_atom(
+          items[cur_idx],
+          text,
+          cur_pos,
+          -1,
+          steps,
+          budget_exceeded,
+        ) {
         Some(true) => {
           cur_pos -= 1
           cur_idx -= 1
@@ -1765,6 +1921,7 @@ fn ecma_match_repeat(
   greedy : Bool,
   g_lo : Int32,
   g_hi : Int32,
+  unique_body : Bool,
   text : Array[Char],
   pos : Int32,
   count : Int32,
@@ -1903,9 +2060,9 @@ fn ecma_match_repeat(
       }
       None => ()
     }
-    // Fast Path B: O(1)-stack iterative repeat for provably unique-match bodies
+    // Fast Path B: O(1)-stack iterative repeat for compile-time proven unique-match bodies
     // (e.g., `(?:\\.|[^"\\])*`, `(?:[a-z0-9]+\.)+`, `(?:[a-z]+,)+`).
-    if dir == 1 && ecma_body_is_unique_match(body) {
+    if dir == 1 && unique_body {
       let has_inner_caps = g_lo <= g_hi
       let saved_caps = if has_inner_caps {
         Some(ecma_clone_caps(caps))
@@ -2122,6 +2279,7 @@ fn ecma_match_repeat(
             greedy,
             g_lo,
             g_hi,
+            unique_body,
             text,
             next_pos,
             count + 1,
@@ -2218,16 +2376,30 @@ fn ecma_match_node(
       } else {
         false
       }
-    ECharClass(negated, items) =>
+    ECharClass(negated, ranges, extras) =>
       if dir == 1 {
         if pos < text.length() &&
-          ecma_match_class(negated, items, text[pos].to_int()) {
+          ecma_match_class_charged(
+            negated,
+            ranges,
+            extras,
+            text[pos].to_int(),
+            steps,
+            budget_exceeded,
+          ) {
           cont(pos + 1, caps)
         } else {
           false
         }
       } else if pos > 0 &&
-        ecma_match_class(negated, items, text[pos - 1].to_int()) {
+        ecma_match_class_charged(
+          negated,
+          ranges,
+          extras,
+          text[pos - 1].to_int(),
+          steps,
+          budget_exceeded,
+        ) {
         cont(pos - 1, caps)
       } else {
         false
@@ -2325,10 +2497,10 @@ fn ecma_match_node(
         }
         ok
       }
-    ERepeat(body, min_v, max_v, greedy, g_lo, g_hi) =>
+    ERepeat(body, min_v, max_v, greedy, g_lo, g_hi, unique_body) =>
       ecma_match_repeat(
-        body, min_v, max_v, greedy, g_lo, g_hi, text, pos, 0, dir, caps, steps, budget_exceeded,
-        live_frames, cont,
+        body, min_v, max_v, greedy, g_lo, g_hi, unique_body, text, pos, 0, dir, caps,
+        steps, budget_exceeded, live_frames, cont,
       )
     ELookahead(positive, sub) => {
       let saved = ecma_clone_caps(caps)

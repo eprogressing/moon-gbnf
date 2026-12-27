@@ -24,15 +24,26 @@ pub impl Show for SchemaError with fn output(self, logger) {
 let max_schema_compile_depth : Int32 = 64
 
 ///|
+/// Maximum cumulative compilation work steps allowed during Layer 1 JSON Schema compilation
+/// (bounds exponential acyclic `$ref` DAG expansion and massive literal/trie generation).
+let max_schema_compile_steps : Int32 = 10_000
+
+///|
+/// Maximum property key length supported by Layer 1 key-exclusion tries.
+let max_key_trie_depth : Int32 = 128
+
+///|
 priv struct SchemaCompiler {
   root_doc : Json
   rules : Map[String, String]
   rule_order : Array[String]
   mut counter : Int32
   mut depth : Int32
+  mut work_steps : Int32
   mut last_err_unsatisfiable : Bool
   used_primitives : Map[String, Bool]
   ref_rules : Map[String, String]
+  ref_unsat : Map[String, String]
   active_allof_checks : Map[String, Bool]
 }
 
@@ -44,10 +55,72 @@ fn SchemaCompiler::new(root_doc : Json) -> SchemaCompiler {
     rule_order: [],
     counter: 0,
     depth: 0,
+    work_steps: 0,
     last_err_unsatisfiable: false,
     used_primitives: Map([]),
     ref_rules: Map([]),
+    ref_unsat: Map([]),
     active_allof_checks: Map([]),
+  }
+}
+
+///|
+fn SchemaCompiler::check_work_step(
+  self : SchemaCompiler,
+) -> Result[Unit, SchemaError] {
+  self.work_steps += 1
+  if self.work_steps > max_schema_compile_steps {
+    self.last_err_unsatisfiable = false
+    return Err(
+      UnsupportedSchema(
+        "maximum Layer 1 schema compilation step budget (\{max_schema_compile_steps}) exceeded",
+      ),
+    )
+  }
+  Ok(())
+}
+
+///|
+/// Roll back speculative non-primitive rules and any cached `$ref` bindings created
+/// since `saved_order_len`, preventing failed or pruned branches from leaking empty
+/// or unreachable productions.
+fn SchemaCompiler::rollback_rules_to(
+  self : SchemaCompiler,
+  saved_order_len : Int32,
+) -> Unit {
+  if self.rule_order.length() <= saved_order_len {
+    return
+  }
+  let kept_tail : Array[String] = []
+  let removed : Map[String, Bool] = Map([])
+  for i = saved_order_len; i < self.rule_order.length(); i = i + 1 {
+    let rname = self.rule_order[i]
+    let is_prim = self.used_primitives.contains(rname) ||
+      rname == "object" ||
+      rname == "array"
+    if is_prim {
+      kept_tail.push(rname)
+    } else {
+      self.rules.remove(rname)
+      removed[rname] = true
+    }
+  }
+  while self.rule_order.length() > saved_order_len {
+    let _ = self.rule_order.pop()
+  }
+  for rname in kept_tail {
+    self.rule_order.push(rname)
+  }
+  if !removed.is_empty() {
+    let dead_refs : Array[String] = []
+    self.ref_rules.each(fn(rk, rname) {
+      if removed.contains(rname) {
+        dead_refs.push(rk)
+      }
+    })
+    for rk in dead_refs {
+      self.ref_rules.remove(rk)
+    }
   }
 }
 
@@ -138,27 +211,44 @@ fn gbnf_quote_literal(raw : String) -> String {
 }
 
 ///|
-/// Format a JSON value into a GBNF expression matching that exact JSON literal.
-fn json_value_to_gbnf(val : Json, compiler : SchemaCompiler) -> String {
+/// Format a JSON value into a GBNF expression matching that exact JSON literal,
+/// enforcing Layer 1 nesting depth and compilation work budgets.
+fn json_value_to_gbnf(
+  val : Json,
+  compiler : SchemaCompiler,
+  depth : Int32,
+) -> Result[String, SchemaError] {
+  if depth >= max_schema_compile_depth {
+    compiler.last_err_unsatisfiable = false
+    return Err(
+      UnsupportedSchema(
+        "maximum Layer 1 JSON literal nesting depth (\{max_schema_compile_depth}) exceeded",
+      ),
+    )
+  }
+  match compiler.check_work_step() {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   compiler.need_ws()
   match val {
-    Null => "\"null\" ws"
-    True => "\"true\" ws"
-    False => "\"false\" ws"
+    Null => Ok("\"null\" ws")
+    True => Ok("\"true\" ws")
+    False => Ok("\"false\" ws")
     Number(n, repr~) => {
       let s = match repr {
         Some(r) => r
         None => n.to_string()
       }
-      "\{gbnf_quote_literal(s)} ws"
+      Ok("\{gbnf_quote_literal(s)} ws")
     }
     String(_) => {
       let json_encoded = val.stringify()
-      "\{gbnf_quote_literal(json_encoded)} ws"
+      Ok("\{gbnf_quote_literal(json_encoded)} ws")
     }
     Array(items) => {
       if items.length() == 0 {
-        return "\"[\" ws \"]\" ws"
+        return Ok("\"[\" ws \"]\" ws")
       }
       let buf = StringBuilder()
       buf.write_string("\"[\" ws ")
@@ -166,16 +256,20 @@ fn json_value_to_gbnf(val : Json, compiler : SchemaCompiler) -> String {
         if i > 0 {
           buf.write_string(" \",\" ws ")
         }
-        buf.write_string(json_value_to_gbnf(items[i], compiler))
+        let elem = match json_value_to_gbnf(items[i], compiler, depth + 1) {
+          Ok(s) => s
+          Err(e) => return Err(e)
+        }
+        buf.write_string(elem)
       }
       buf.write_string(" \"]\" ws")
-      buf.to_string()
+      Ok(buf.to_string())
     }
     Object(map) => {
       let keys : Array[String] = []
       map.each(fn(k, _) { keys.push(k) })
       if keys.length() == 0 {
-        return "\"{\" ws \"}\" ws"
+        return Ok("\"{\" ws \"}\" ws")
       }
       let buf = StringBuilder()
       buf.write_string("\"{\" ws ")
@@ -186,12 +280,14 @@ fn json_value_to_gbnf(val : Json, compiler : SchemaCompiler) -> String {
         let k = keys[i]
         let key_lit = gbnf_quote_literal(Json::string(k).stringify())
         let v = map.get(k).unwrap_or(Json::null())
-        buf.write_string(
-          "\{key_lit} ws \":\" ws \{json_value_to_gbnf(v, compiler)}",
-        )
+        let val_s = match json_value_to_gbnf(v, compiler, depth + 1) {
+          Ok(s) => s
+          Err(e) => return Err(e)
+        }
+        buf.write_string("\{key_lit} ws \":\" ws \{val_s}")
       }
       buf.write_string(" \"}\" ws")
-      buf.to_string()
+      Ok(buf.to_string())
     }
   }
 }
@@ -1204,10 +1300,23 @@ fn SchemaCompiler::compile_key_trie_node(
   self : SchemaCompiler,
   node : KeyTrieNode,
   name_hint : String,
-) -> String {
+  trie_depth : Int32,
+) -> Result[String, SchemaError] {
+  if trie_depth >= max_key_trie_depth {
+    self.last_err_unsatisfiable = false
+    return Err(
+      UnsupportedSchema(
+        "property key length exceeds Layer 1 key-exclusion trie depth limit (\{max_key_trie_depth})",
+      ),
+    )
+  }
+  match self.check_work_step() {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   self.need_char()
   if node.is_terminal && node.children.length() == 0 {
-    return "char+"
+    return Ok("char+")
   }
   let other_char = trie_other_char_gbnf(node.children)
   let branches : Array[String] = ["(\{other_char}) char*"]
@@ -1217,7 +1326,11 @@ fn SchemaCompiler::compile_key_trie_node(
     if child.is_terminal && child.children.length() == 0 {
       branches.push("\{atom_gbnf} char+")
     } else {
-      let child_ref = self.compile_key_trie_node(child, name_hint)
+      let child_ref = match
+        self.compile_key_trie_node(child, name_hint, trie_depth + 1) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
       branches.push("\{atom_gbnf} \{child_ref}")
     }
   }
@@ -1234,7 +1347,7 @@ fn SchemaCompiler::compile_key_trie_node(
     "(\{buf.to_string()})?"
   }
   let rule_name = self.fresh_name(name_hint)
-  self.add_rule(rule_name, body)
+  Ok(self.add_rule(rule_name, body))
 }
 
 ///|
@@ -1242,20 +1355,33 @@ fn SchemaCompiler::build_additional_key_rule(
   self : SchemaCompiler,
   declared_keys : Array[String],
   name_hint : String,
-) -> String {
+) -> Result[String, SchemaError] {
   self.need_ws()
   if declared_keys.length() == 0 {
     self.need_string()
-    return "string"
+    return Ok("string")
   }
   let root = KeyTrieNode::new()
   for k in declared_keys {
-    insert_key_trie(root, string_to_key_atoms(k))
+    let atoms = string_to_key_atoms(k)
+    if atoms.length() > max_key_trie_depth {
+      self.last_err_unsatisfiable = false
+      return Err(
+        UnsupportedSchema(
+          "property key length (\{atoms.length()}) exceeds Layer 1 key-exclusion trie limit (\{max_key_trie_depth})",
+        ),
+      )
+    }
+    insert_key_trie(root, atoms)
   }
-  let body_rule = self.compile_key_trie_node(root, "\{name_hint}-addk-trie")
+  let body_rule = match
+    self.compile_key_trie_node(root, "\{name_hint}-addk-trie", 0) {
+    Ok(r) => r
+    Err(e) => return Err(e)
+  }
   let key_rule = self.fresh_name("\{name_hint}-addk")
   let _ = self.add_rule(key_rule, "\"\\\"\" \{body_rule} \"\\\"\" ws")
-  key_rule
+  Ok(key_rule)
 }
 
 ///|
@@ -1301,11 +1427,13 @@ fn SchemaCompiler::compile_object(
     Some(False) => Disallow
     Some(Object(_)) => {
       let ap_schema = obj.get("additionalProperties").unwrap_or(Json::null())
+      let saved_len = self.rule_order.length()
       match self.compile_node(ap_schema, "\{name_hint}-addprop") {
         Ok(r) => WithSchema(r)
         Err(_) if self.last_err_unsatisfiable => {
           // An unsatisfiable `additionalProperties` subschema forbids extra keys
           // identically to `additionalProperties: false` while preserving valid objects.
+          self.rollback_rules_to(saved_len)
           self.last_err_unsatisfiable = false
           Disallow
         }
@@ -1352,6 +1480,7 @@ fn SchemaCompiler::compile_object(
     declared_keys.push(k)
     let sub_schema = props.get(k).unwrap_or(Json::null())
     let is_req = req_set.contains(k)
+    let saved_len = self.rule_order.length()
     let val_expr = match self.compile_node(sub_schema, "\{name_hint}-\{k}") {
       Ok(e) => e
       Err(_) if !is_req && self.last_err_unsatisfiable => {
@@ -1359,6 +1488,7 @@ fn SchemaCompiler::compile_object(
         // cannot appear in any valid object, while objects omitting `k` (such as `{}`)
         // remain completely valid. Keeping `k` in `declared_keys` prevents
         // `additionalProperties` from re-allowing it.
+        self.rollback_rules_to(saved_len)
         self.last_err_unsatisfiable = false
         continue
       }
@@ -1403,13 +1533,21 @@ fn SchemaCompiler::compile_object(
     Disallow => None
     AllowAll => {
       self.need_generic_value()
-      let key_rule = self.build_additional_key_rule(declared_keys, name_hint)
+      let key_rule = match
+        self.build_additional_key_rule(declared_keys, name_hint) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
       let kv_rule = self.fresh_name("\{name_hint}-add-kv")
       let _ = self.add_rule(kv_rule, "\{key_rule} \":\" ws value")
       Some(kv_rule)
     }
     WithSchema(ap_val) => {
-      let key_rule = self.build_additional_key_rule(declared_keys, name_hint)
+      let key_rule = match
+        self.build_additional_key_rule(declared_keys, name_hint) {
+        Ok(r) => r
+        Err(e) => return Err(e)
+      }
       let kv_rule = self.fresh_name("\{name_hint}-add-kv")
       let _ = self.add_rule(kv_rule, "\{key_rule} \":\" ws \{ap_val}")
       Some(kv_rule)
@@ -1503,10 +1641,12 @@ fn SchemaCompiler::compile_array(
     _ => ()
   }
   let item_expr = match obj.get("items") {
-    Some(item_schema) =>
+    Some(item_schema) => {
+      let saved_len = self.rule_order.length()
       match self.compile_node(item_schema, "\{name_hint}-item") {
         Ok(e) => e
         Err(_) if self.last_err_unsatisfiable => {
+          self.rollback_rules_to(saved_len)
           if min_items == 0 {
             // An array with `minItems == 0` and an unsatisfiable `items` schema
             // (e.g. `items: false`) is still satisfied by the empty array `[]`.
@@ -1521,6 +1661,7 @@ fn SchemaCompiler::compile_array(
         }
         Err(err) => return Err(err)
       }
+    }
     None => {
       self.need_generic_value()
       "value"
@@ -1579,6 +1720,10 @@ fn SchemaCompiler::compile_ref(
   self : SchemaCompiler,
   ref_str : String,
 ) -> Result[String, SchemaError] {
+  match self.ref_unsat.get(ref_str) {
+    Some(msg) => return self.contradiction(msg)
+    None => ()
+  }
   match self.ref_rules.get(ref_str) {
     Some(existing_rule) => return Ok(existing_rule)
     None => ()
@@ -1587,7 +1732,9 @@ fn SchemaCompiler::compile_ref(
     Ok(node) => node
     Err(e) => return Err(e)
   }
-  // Reserve a deterministic rule name BEFORE recursing so self-referential schemas work!
+  // Reserve a deterministic rule name BEFORE recursing so self-referential schemas work,
+  // and roll back transactionally on any compilation error so failed refs never leave
+  // reusable empty or dangling productions.
   let hint = {
     let parts = ref_str.split("/").collect()
     if parts.length() > 0 {
@@ -1601,12 +1748,25 @@ fn SchemaCompiler::compile_ref(
       "ref"
     }
   }
+  let saved_order_len = self.rule_order.length()
   let rule_name = self.fresh_name("ref-\{hint}")
   let _ = self.add_rule(rule_name, "")
   self.ref_rules[ref_str] = rule_name
   let expr = match self.compile_node(target, hint) {
     Ok(e) => e
-    Err(e) => return Err(e)
+    Err(e) => {
+      let was_unsat = self.last_err_unsatisfiable
+      self.ref_rules.remove(ref_str)
+      self.rollback_rules_to(saved_order_len)
+      if was_unsat {
+        match e {
+          UnsupportedSchema(msg) => self.ref_unsat[ref_str] = msg
+          _ => ()
+        }
+      }
+      self.last_err_unsatisfiable = was_unsat
+      return Err(e)
+    }
   }
   let _ = self.add_rule(rule_name, expr)
   Ok(rule_name)
@@ -1636,6 +1796,34 @@ priv struct AllOfBranch {
 
 ///|
 fn SchemaCompiler::flatten_allof(
+  self : SchemaCompiler,
+  node : Json,
+  visiting_refs : Map[String, Bool],
+  out_branches : Array[AllOfBranch],
+  is_outer : Bool,
+) -> Result[Unit, SchemaError] {
+  if self.depth >= max_schema_compile_depth {
+    self.last_err_unsatisfiable = false
+    return Err(
+      UnsupportedSchema(
+        "maximum Layer 1 schema nesting depth (\{max_schema_compile_depth}) exceeded",
+      ),
+    )
+  }
+  match self.check_work_step() {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  self.depth += 1
+  let res = self.flatten_allof_inner(
+    node, visiting_refs, out_branches, is_outer,
+  )
+  self.depth -= 1
+  res
+}
+
+///|
+fn SchemaCompiler::flatten_allof_inner(
   self : SchemaCompiler,
   node : Json,
   visiting_refs : Map[String, Bool],
@@ -2636,25 +2824,71 @@ fn SchemaCompiler::compile_allof(
       None => ()
     }
   }
-  // Bounds consistency checks
-  match (lo_bound, hi_bound) {
-    (Some(lo), Some(hi)) => {
-      let cmp = cmp_num_bound(lo, hi)
-      if cmp > 0 || (cmp == 0 && (lo.excl || hi.excl)) {
-        return self.contradiction("unsatisfiable numeric bounds in allOf")
+  // Draft 2020-12 §7.6.1 keyword-applicability & type-scoped contradiction checks:
+  // Type-specific assertions only constrain values of their own JSON primitive type.
+  // An unsatisfiable assertion removes ONLY its applicable type bit(s) from `type_mask`;
+  // the schema is globally unsatisfiable iff `type_mask` becomes 0.
+  let type_bit_num = type_bit_int | type_bit_frac
+  if (type_mask & type_bit_num) == 0 {
+    lo_bound = None
+    hi_bound = None
+  } else {
+    match (lo_bound, hi_bound) {
+      (Some(lo), Some(hi)) => {
+        let cmp = cmp_num_bound(lo, hi)
+        if cmp > 0 || (cmp == 0 && (lo.excl || hi.excl)) {
+          type_mask = type_mask & type_bit_num.lnot()
+          lo_bound = None
+          hi_bound = None
+          if type_mask == 0 {
+            return self.contradiction("unsatisfiable numeric bounds in allOf")
+          }
+        }
       }
+      _ => ()
     }
-    _ => ()
   }
-  match (min_len, max_len) {
-    (Some(lo), Some(hi)) if lo > hi =>
-      return self.contradiction("maxLength cannot be smaller than minLength")
-    _ => ()
+  if (type_mask & type_bit_str) == 0 {
+    min_len = None
+    max_len = None
+    enforced_fmt = None
+    any_fmt = None
+    pat_str = None
+  } else {
+    match (min_len, max_len) {
+      (Some(lo), Some(hi)) if lo > hi => {
+        type_mask = type_mask & type_bit_str.lnot()
+        min_len = None
+        max_len = None
+        enforced_fmt = None
+        any_fmt = None
+        pat_str = None
+        if type_mask == 0 {
+          return self.contradiction(
+            "maxLength cannot be smaller than minLength",
+          )
+        }
+      }
+      _ => ()
+    }
   }
-  match (min_items, max_items) {
-    (Some(lo), Some(hi)) if lo > hi =>
-      return self.contradiction("maxItems cannot be smaller than minItems")
-    _ => ()
+  if (type_mask & type_bit_arr) == 0 {
+    min_items = None
+    max_items = None
+    item_schemas.clear()
+  } else {
+    match (min_items, max_items) {
+      (Some(lo), Some(hi)) if lo > hi => {
+        type_mask = type_mask & type_bit_arr.lnot()
+        min_items = None
+        max_items = None
+        item_schemas.clear()
+        if type_mask == 0 {
+          return self.contradiction("maxItems cannot be smaller than minItems")
+        }
+      }
+      _ => ()
+    }
   }
   // Check additionalProperties conflicts and propagate schema-valued additionalProperties
   // strictly per Draft 2020-12 §10.3.2.3: every schema object's `additionalProperties`
@@ -2662,46 +2896,64 @@ fn SchemaCompiler::compile_allof(
   let mut inner_add_false = false
   let inner_add_prop_schemas : Array[Json] = []
   let forbidden_opt_props : Map[String, Bool] = Map([])
-  for i = 0; i < branches.length(); i = i + 1 {
-    let b_props = branch_prop_sets[i]
-    let (_, ap) = branch_add_props[i]
-    match ap {
-      False => {
-        inner_add_false = true
-        for rk in req_order {
-          if !b_props.contains(rk) {
-            return self.contradiction(
-              "allOf conflict: required key '\{rk}' forbidden by additionalProperties: false",
-            )
+  let mut obj_conflict_msg : String? = None
+  if (type_mask & type_bit_obj) != 0 {
+    for i = 0; i < branches.length(); i = i + 1 {
+      let b_props = branch_prop_sets[i]
+      let (_, ap) = branch_add_props[i]
+      match ap {
+        False => {
+          inner_add_false = true
+          for rk in req_order {
+            if !b_props.contains(rk) {
+              obj_conflict_msg = Some(
+                "allOf conflict: required key '\{rk}' forbidden by additionalProperties: false",
+              )
+              break
+            }
           }
-        }
-        // Optional properties declared in another branch that are forbidden by this
-        // branch's `additionalProperties: false` cannot appear in any valid instance,
-        // while objects omitting them (e.g. `{}`) remain completely valid.
-        for pk in prop_order {
-          if !b_props.contains(pk) {
-            forbidden_opt_props[pk] = true
+          if obj_conflict_msg is Some(_) {
+            break
           }
-        }
-      }
-      True => ()
-      Object(_) => {
-        for pk in prop_order {
-          if !b_props.contains(pk) {
-            match prop_schemas.get(pk) {
-              Some(arr) => arr.push(ap)
-              None => ()
+          // Optional properties declared in another branch that are forbidden by this
+          // branch's `additionalProperties: false` cannot appear in any valid instance,
+          // while objects omitting them (e.g. `{}`) remain completely valid.
+          for pk in prop_order {
+            if !b_props.contains(pk) {
+              forbidden_opt_props[pk] = true
             }
           }
         }
-        inner_add_prop_schemas.push(ap)
+        True => ()
+        Object(_) => {
+          for pk in prop_order {
+            if !b_props.contains(pk) {
+              match prop_schemas.get(pk) {
+                Some(arr) => arr.push(ap)
+                None => ()
+              }
+            }
+          }
+          inner_add_prop_schemas.push(ap)
+        }
+        _ =>
+          return Err(
+            UnsupportedSchema(
+              "'additionalProperties' must be a boolean or schema object",
+            ),
+          )
       }
-      _ =>
-        return Err(
-          UnsupportedSchema(
-            "'additionalProperties' must be a boolean or schema object",
-          ),
-        )
+    }
+    match obj_conflict_msg {
+      Some(msg) => {
+        type_mask = type_mask & type_bit_obj.lnot()
+        inner_add_false = false
+        inner_add_prop_schemas.clear()
+        if type_mask == 0 {
+          return self.contradiction(msg)
+        }
+      }
+      None => ()
     }
   }
   // Build merged base schema map (without anyOf, const, enum)
@@ -2710,39 +2962,41 @@ fn SchemaCompiler::compile_allof(
     Some(t_json) => merged["type"] = t_json
     None => ()
   }
-  let effective_prop_order : Array[String] = []
-  for pk in prop_order {
-    if !forbidden_opt_props.contains(pk) {
-      effective_prop_order.push(pk)
-    }
-  }
-  if effective_prop_order.length() > 0 {
-    let pm : Map[String, Json] = Map([])
-    for pk in effective_prop_order {
-      let arr = prop_schemas.get(pk).unwrap_or([])
-      if arr.length() == 1 {
-        pm[pk] = arr[0]
-      } else {
-        pm[pk] = Json::object(Map([("allOf", Json::array(arr))]))
+  if (type_mask & type_bit_obj) != 0 {
+    let effective_prop_order : Array[String] = []
+    for pk in prop_order {
+      if !forbidden_opt_props.contains(pk) {
+        effective_prop_order.push(pk)
       }
     }
-    merged["properties"] = Json::object(pm)
-  }
-  if req_order.length() > 0 {
-    let rarr : Array[Json] = []
-    for rk in req_order {
-      rarr.push(Json::string(rk))
+    if effective_prop_order.length() > 0 {
+      let pm : Map[String, Json] = Map([])
+      for pk in effective_prop_order {
+        let arr = prop_schemas.get(pk).unwrap_or([])
+        if arr.length() == 1 {
+          pm[pk] = arr[0]
+        } else {
+          pm[pk] = Json::object(Map([("allOf", Json::array(arr))]))
+        }
+      }
+      merged["properties"] = Json::object(pm)
     }
-    merged["required"] = Json::array(rarr)
-  }
-  if inner_add_false {
-    merged["additionalProperties"] = Json::boolean(false)
-  } else if inner_add_prop_schemas.length() == 1 {
-    merged["additionalProperties"] = inner_add_prop_schemas[0]
-  } else if inner_add_prop_schemas.length() > 1 {
-    merged["additionalProperties"] = Json::object(
-      Map([("allOf", Json::array(inner_add_prop_schemas))]),
-    )
+    if req_order.length() > 0 {
+      let rarr : Array[Json] = []
+      for rk in req_order {
+        rarr.push(Json::string(rk))
+      }
+      merged["required"] = Json::array(rarr)
+    }
+    if inner_add_false {
+      merged["additionalProperties"] = Json::boolean(false)
+    } else if inner_add_prop_schemas.length() == 1 {
+      merged["additionalProperties"] = inner_add_prop_schemas[0]
+    } else if inner_add_prop_schemas.length() > 1 {
+      merged["additionalProperties"] = Json::object(
+        Map([("allOf", Json::array(inner_add_prop_schemas))]),
+      )
+    }
   }
   match lo_bound {
     Some(lo) =>
@@ -2812,11 +3066,13 @@ fn SchemaCompiler::compile_allof(
         let combined = Json::object(
           Map([("allOf", Json::array([base_json, variants[i]]))]),
         )
+        let saved_len = self.rule_order.length()
         match self.compile_node(combined, "\{name_hint}-v\{i}") {
           Ok(r) => parts.push(r)
           Err(InvalidRef(msg)) => return Err(InvalidRef(msg))
           Err(UnsupportedSchema(msg)) =>
             if self.last_err_unsatisfiable {
+              self.rollback_rules_to(saved_len)
               self.last_err_unsatisfiable = false
               last_err = Some(UnsupportedSchema(msg))
             } else {
@@ -2901,14 +3157,22 @@ fn SchemaCompiler::compile_allof(
       )
     }
     if valid_cands.length() == 1 {
-      return Ok("(\{json_value_to_gbnf(valid_cands[0], self)})")
+      let lit = match json_value_to_gbnf(valid_cands[0], self, 0) {
+        Ok(s) => s
+        Err(e) => return Err(e)
+      }
+      return Ok("(\{lit})")
     }
     let buf = StringBuilder()
     for i = 0; i < valid_cands.length(); i = i + 1 {
       if i > 0 {
         buf.write_string(" | ")
       }
-      buf.write_string(json_value_to_gbnf(valid_cands[i], self))
+      let lit = match json_value_to_gbnf(valid_cands[i], self, 0) {
+        Ok(s) => s
+        Err(e) => return Err(e)
+      }
+      buf.write_string(lit)
     }
     let rule_name = self.fresh_name("\{name_hint}-enum")
     let _ = self.add_rule(rule_name, buf.to_string())
@@ -2967,9 +3231,11 @@ fn SchemaCompiler::compile_union(
   let parts : Array[String] = []
   let mut last_contra : String? = None
   for i = 0; i < variants.length(); i = i + 1 {
+    let saved_len = self.rule_order.length()
     match self.compile_node(variants[i], "\{name_hint}-v\{i}") {
       Ok(expr) => parts.push(expr)
       Err(UnsupportedSchema(msg)) if self.last_err_unsatisfiable => {
+        self.rollback_rules_to(saved_len)
         self.last_err_unsatisfiable = false
         last_contra = Some(msg)
       }
@@ -3029,7 +3295,11 @@ fn SchemaCompiler::compile_object_or_type(
           Err(e) => return Err(e)
         }
       }
-      return Ok("(\{json_value_to_gbnf(val, self)})")
+      let lit = match json_value_to_gbnf(val, self, 0) {
+        Ok(s) => s
+        Err(e) => return Err(e)
+      }
+      return Ok("(\{lit})")
     }
     None => ()
   }
@@ -3072,7 +3342,11 @@ fn SchemaCompiler::compile_object_or_type(
         if i > 0 {
           buf.write_string(" | ")
         }
-        buf.write_string(json_value_to_gbnf(valid_vals[i], self))
+        let lit = match json_value_to_gbnf(valid_vals[i], self, 0) {
+          Ok(s) => s
+          Err(e) => return Err(e)
+        }
+        buf.write_string(lit)
       }
       let rule_name = self.fresh_name("\{name_hint}-enum")
       let _ = self.add_rule(rule_name, buf.to_string())
@@ -3113,9 +3387,11 @@ fn SchemaCompiler::compile_object_or_type(
         match types[i] {
           String(t) => {
             self.last_err_unsatisfiable = false
+            let saved_len = self.rule_order.length()
             match self.compile_type_name(t, obj, "\{name_hint}-\{t}") {
               Ok(e) => parts.push(e)
               Err(UnsupportedSchema(msg)) if self.last_err_unsatisfiable => {
+                self.rollback_rules_to(saved_len)
                 self.last_err_unsatisfiable = false
                 last_contra = Some(msg)
               }
@@ -3228,6 +3504,10 @@ fn SchemaCompiler::compile_node(
         "maximum Layer 1 schema nesting depth (\{max_schema_compile_depth}) exceeded",
       ),
     )
+  }
+  match self.check_work_step() {
+    Ok(_) => ()
+    Err(e) => return Err(e)
   }
   self.depth += 1
   let res = self.compile_node_inner(node, name_hint)

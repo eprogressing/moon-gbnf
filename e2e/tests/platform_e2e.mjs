@@ -1174,7 +1174,7 @@ export async function test_f7_repo_benchmark_suite_passes(ctx, args = {}) {
           "-p",
           "eprogressing/moon-gbnf-e2e/platform",
           "-f",
-          "E3-F7-T1-02",
+          "E3-F7-T1-02*",
           "--target",
           "native",
           "--target-dir",
@@ -1184,6 +1184,11 @@ export async function test_f7_repo_benchmark_suite_passes(ctx, args = {}) {
       );
       interactiveMs = Math.round(performance.now() - t0);
       assert.equal(e2eRes.code, 0, `E3-F7-T1-02 native timing check failed:\n${e2eRes.stdout}\n${e2eRes.stderr}`);
+      assert.match(
+        `${e2eRes.stdout}\n${e2eRes.stderr}`,
+        /Total tests:\s*1,\s*passed:\s*1,\s*failed:\s*0/,
+        `E3-F7-T1-02 filter must execute exactly 1 passing test:\n${e2eRes.stdout}\n${e2eRes.stderr}`,
+      );
       assert.ok(
         interactiveMs < 60000,
         `E3-F7-T1-02 native execution exceeded interactive 60s bound: ${interactiveMs}ms`,

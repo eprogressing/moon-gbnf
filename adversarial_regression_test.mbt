@@ -822,3 +822,165 @@ test "adversarial R4: Layer 1 depth guard, iterative json_deep_equal, optional-f
     is Some(Err(@moon-gbnf.Draft202012Error::EvaluationLimit(_))),
   )
 }
+
+///|
+test "adversarial R5: transactional $ref rollback, allOf/const/key depth+work bounds, type-scoped contradictions, regex class+alt budgets, iterative clone" {
+  // 1. P0-01 / P0-R5-02: Failed $ref compilation rolls back cleanly (never leaves empty epsilon production)
+  let ref_arr_unsat =
+    #|{"$defs":{"x":false},"anyOf":[{"$ref":"#/$defs/x"},{"type":"array","items":{"$ref":"#/$defs/x"},"minItems":1}]}
+  assert_true(@moon-gbnf.compile_json_schema(ref_arr_unsat) is Err(_))
+
+  let ref_obj_opt =
+    #|{"$defs":{"x":false},"type":"object","properties":{"a":{"$ref":"#/$defs/x"},"b":{"$ref":"#/$defs/x"}}}
+  let cg_ref_opt = @moon-gbnf.compile_json_schema(ref_obj_opt).unwrap()
+  assert_true(cg_ref_opt.matches("{}"))
+  assert_false(cg_ref_opt.matches("{\"b\":}"))
+  assert_false(cg_ref_opt.matches("{\"b\":1}"))
+
+  let ref_obj_req =
+    #|{"$defs":{"never":false},"type":"object","properties":{"a":{"$ref":"#/$defs/never"},"b":{"$ref":"#/$defs/never"}},"required":["b"]}
+  assert_true(@moon-gbnf.compile_json_schema(ref_obj_req) is Err(_))
+
+  let ref_any_unsat =
+    #|{"$defs":{"never":false},"anyOf":[{"$ref":"#/$defs/never"},{"$ref":"#/$defs/never"}]}
+  assert_true(@moon-gbnf.compile_json_schema(ref_any_unsat) is Err(_))
+
+  let ref_any_valid =
+    #|{"$defs":{"never":false},"anyOf":[{"$ref":"#/$defs/never"},{"type":"integer"}]}
+  let gbnf_ref_valid = @moon-gbnf.json_schema_to_gbnf(ref_any_valid).unwrap()
+  let parsed_ref_valid = @moon-gbnf.parse(gbnf_ref_valid).unwrap()
+  assert_eq(parsed_ref_valid.validate().issues.length(), 0)
+  let cg_ref_valid = @moon-gbnf.compile(gbnf_ref_valid).unwrap()
+  assert_true(cg_ref_valid.matches("42"))
+  assert_false(cg_ref_valid.matches(""))
+
+  // 2. P0-02 / P0-R5-01: Deep allOf, deep const/enum, and long property keys return controlled UnsupportedSchema (no RangeError)
+  let ao_open = StringBuilder()
+  let ao_close = StringBuilder()
+  for i = 0; i < 2000; i = i + 1 {
+    ao_open.write_string("{\"allOf\":[")
+    ao_close.write_string("]}")
+  }
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      "\{ao_open.to_string()}true\{ao_close.to_string()}",
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  let c_open = StringBuilder()
+  let c_close = StringBuilder()
+  for i = 0; i < 6000; i = i + 1 {
+    c_open.write_char('[')
+    c_close.write_char(']')
+  }
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      "{\"const\":\{c_open.to_string()}true\{c_close.to_string()}}",
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  let long_key = StringBuilder()
+  for i = 0; i < 6000; i = i + 1 {
+    long_key.write_char('a')
+  }
+  let long_key_schema = "{\"type\":\"object\",\"properties\":{\"" +
+    long_key.to_string() +
+    "\":false}}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(long_key_schema)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 3. P1-01 / P1-R5-01: Type-scoped contradiction pruning respects Draft 2020-12 §7.6.1 keyword applicability
+  let s_int_strlen =
+    #|{"anyOf":[{"allOf":[{"type":"integer"},{"minLength":2,"maxLength":1}]},{"type":"null"}]}
+  let cg_int_strlen = @moon-gbnf.compile_json_schema(s_int_strlen).unwrap()
+  assert_true(cg_int_strlen.matches("1"))
+  assert_true(cg_int_strlen.matches("null"))
+  assert_false(cg_int_strlen.matches("\"a\""))
+
+  let s_str_num =
+    #|{"anyOf":[{"type":"boolean"},{"allOf":[{"type":"string"},{"minimum":10,"maximum":5}]}]}
+  let cg_str_num = @moon-gbnf.compile_json_schema(s_str_num).unwrap()
+  assert_true(cg_str_num.matches("\"hello\""))
+  assert_true(cg_str_num.matches("true"))
+
+  let s_int_arr =
+    #|{"anyOf":[{"type":"boolean"},{"allOf":[{"type":"integer"},{"minItems":5,"maxItems":2}]}]}
+  let cg_int_arr = @moon-gbnf.compile_json_schema(s_int_arr).unwrap()
+  assert_true(cg_int_arr.matches("1"))
+
+  let s_int_obj =
+    #|{"anyOf":[{"type":"boolean"},{"allOf":[{"type":"integer"},{"required":["x"]},{"additionalProperties":false}]}]}
+  let cg_int_obj = @moon-gbnf.compile_json_schema(s_int_obj).unwrap()
+  assert_true(cg_int_obj.matches("1"))
+
+  let s_untyped_allof_anyof =
+    #|{"allOf":[{"anyOf":[{"type":"boolean"},{"minLength":5,"maxLength":2}]}]}
+  let cg_untyped = @moon-gbnf.compile_json_schema(s_untyped_allof_anyof).unwrap()
+  assert_true(cg_untyped.matches("1"))
+  assert_true(cg_untyped.matches("true"))
+  assert_false(cg_untyped.matches("\"abc\""))
+
+  let s_multi_type =
+    #|{"allOf":[{"type":["string","integer"]},{"minLength":5,"maxLength":2}]}
+  let cg_multi = @moon-gbnf.compile_json_schema(s_multi_type).unwrap()
+  assert_true(cg_multi.matches("1"))
+  assert_false(cg_multi.matches("\"abc\""))
+
+  // 4. P1-02: Normalized regex char classes & compile-time bounded unique-body alternation
+  let b8000 = StringBuilder()
+  let a8000 = StringBuilder()
+  for i = 0; i < 8000; i = i + 1 {
+    b8000.write_char('b')
+    a8000.write_char('a')
+  }
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches(
+      "^[^\{b8000.to_string()}]+$",
+      a8000.to_string(),
+    ),
+    Ok(true),
+  )
+  let alt512 = StringBuilder()
+  alt512.write_string("^(?:")
+  for i = 0; i < 512; i = i + 1 {
+    if i > 0 {
+      alt512.write_char('|')
+    }
+    alt512.write_string("a\{i}")
+  }
+  alt512.write_string(")+$")
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches(alt512.to_string(), "a0a511"),
+    Ok(true),
+  )
+
+  // 5. P1-03: Layer 1 compilation step budget bounds exponential acyclic $ref DAG
+  let defs_buf = StringBuilder()
+  defs_buf.write_string("{\"$defs\":{\"d0\":{\"type\":\"integer\"}")
+  for i = 1; i <= 17; i = i + 1 {
+    defs_buf.write_string(
+      ",\"d\{i}\":{\"allOf\":[{\"$ref\":\"#/$defs/d\{i - 1}\"},{\"$ref\":\"#/$defs/d\{i - 1}\"}]}",
+    )
+  }
+  defs_buf.write_string("},\"$ref\":\"#/$defs/d17\"}")
+  assert_true(
+    @moon-gbnf.compile_json_schema(defs_buf.to_string())
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 6. P2-R5-01: IncJsonState iterative deep clone handles deeply nested arrays cleanly
+  let deep_arr_open = StringBuilder()
+  let deep_arr_close = StringBuilder()
+  for i = 0; i < 300; i = i + 1 {
+    deep_arr_open.write_char('[')
+    deep_arr_close.write_char(']')
+  }
+  let deep_arr_json = "\{deep_arr_open.to_string()}1\{deep_arr_close.to_string()}"
+  let inc_deep = @moon-gbnf.IncJsonState::new()
+  assert_true(inc_deep.accept_str(deep_arr_json) is Ok(_))
+  assert_true(inc_deep.clone().current_root_json() is Some(_))
+}
