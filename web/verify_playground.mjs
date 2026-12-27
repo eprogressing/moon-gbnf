@@ -738,6 +738,71 @@ async function runSuiteA(bridge) {
   assert.equal(r9CeStep.is_complete, true);
   assert.ok(performance.now() - tCe0 < 5000);
 
+  // Regression R10: checked candidate pattern matching (no oneOf inversion), propertyNames enum_cache slot isolation, non-saturated enum_cache, nested wide enum/anyOf guard
+  const r10InvSchema = JSON.stringify({
+    oneOf: [
+      { const: "a0" },
+      {
+        enum: ["a0", "a1"],
+        pattern: "^(?:(?:" + Array.from({ length: 100 }, (_, i) => `a${i}`).join("|") + ")?){21}$",
+      },
+    ],
+  });
+  const r10InvComp = JSON.parse(bridge.compile_schema_playground(r10InvSchema));
+  assert.equal(r10InvComp.ok, false);
+  assert.equal(r10InvComp.layer2_supported, true);
+  const r10InvA0 = JSON.parse(
+    bridge.step_decode_playground(r10InvSchema, "schema_canonical", '"a0"', '["<eos>"]'),
+  );
+  const r10InvA1 = JSON.parse(
+    bridge.step_decode_playground(r10InvSchema, "schema_canonical", '"a1"', '["<eos>"]'),
+  );
+  assert.equal(r10InvA0.is_complete, false);
+  assert.equal(r10InvA1.is_complete, true);
+
+  const r10PropNames = JSON.stringify({
+    allOf: [
+      { propertyNames: { anyOf: [{ enum: Array.from({ length: 16 }, (_, i) => `a${i}`) }, { type: "string" }] } },
+      { propertyNames: { anyOf: [{ enum: Array.from({ length: 16 }, (_, i) => `b${i}`) }, { const: "z" }] } },
+    ],
+  });
+  const r10PnStep = JSON.parse(
+    bridge.step_decode_playground(r10PropNames, "schema_layer2", '{"b0":1}', '["<eos>"]'),
+  );
+  assert.equal(r10PnStep.ok, true);
+  assert.equal(r10PnStep.accepted, true);
+  assert.equal(r10PnStep.is_complete, true);
+
+  const r10Arr400 = JSON.stringify({
+    type: "array",
+    items: { enum: Array.from({ length: 400 }, (_, i) => i) },
+  });
+  const r10Arr400Step = JSON.parse(
+    bridge.step_decode_playground(
+      r10Arr400,
+      "schema_layer2",
+      JSON.stringify(Array.from({ length: 130 }, () => 0)),
+      '["<eos>"]',
+    ),
+  );
+  assert.equal(r10Arr400Step.ok, true);
+  assert.equal(r10Arr400Step.accepted, true);
+  assert.equal(r10Arr400Step.is_complete, true);
+
+  const r10NestedWide = JSON.stringify({
+    type: "array",
+    items: { enum: Array.from({ length: 4095 }, (_, i) => i) },
+  });
+  const r10NwComp = JSON.parse(bridge.compile_schema_playground(r10NestedWide));
+  assert.equal(r10NwComp.ok, false);
+  assert.equal(r10NwComp.layer2_supported, true);
+  const r10NwStep = JSON.parse(
+    bridge.step_decode_playground(r10NestedWide, "schema_canonical", "[0]", '["<eos>"]'),
+  );
+  assert.equal(r10NwStep.ok, true);
+  assert.equal(r10NwStep.accepted, true);
+  assert.equal(r10NwStep.is_complete, true);
+
   // Regression R5: EvaluationLimit in Playground step_decode_playground populates eos_block_reason & layer2_error
   const selfRefStep = JSON.parse(
     bridge.step_decode_playground('{"$ref":"#"}', "schema", "1", '["<eos>"]'),

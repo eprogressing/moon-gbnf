@@ -33,6 +33,11 @@ let max_schema_compile_steps : Int32 = 10_000
 let max_key_trie_depth : Int32 = 128
 
 ///|
+/// Maximum distinct alternatives emitted in a single Layer 1 `enum` / `anyOf` / `oneOf` rule
+/// (leaves ample headroom inside `max_active_stacks = 4096` for nested containers).
+let max_layer1_union_alts : Int32 = 2048
+
+///|
 priv struct CandidateMatchCache {
   pattern_cache : Map[String, Result[CompiledGrammar, SchemaError]]
   format_cache : Map[String, Result[CompiledGrammar, SchemaError]]
@@ -1900,6 +1905,100 @@ fn SchemaCompiler::flatten_allof(
 }
 
 ///|
+
+///|
+/// Validate basic JSON Schema keyword value shapes inside `allOf` branches so
+/// malformed keyword values (e.g. `{"type": 123}`) are still diagnosed even when
+/// paired with `false` under `maxItems: 0`.
+fn validate_schema_object_shape(
+  m : Map[String, Json],
+) -> Result[Unit, SchemaError] {
+  match m.get("type") {
+    Some(tv) =>
+      match parse_type_mask(tv) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+    None => ()
+  }
+  match m.get("enum") {
+    Some(Array(vals)) =>
+      if vals.length() == 0 {
+        return Err(UnsupportedSchema("enum cannot be empty"))
+      }
+    Some(_) => return Err(UnsupportedSchema("'enum' must be an array"))
+    None => ()
+  }
+  match m.get("anyOf") {
+    Some(Array(vals)) =>
+      if vals.length() == 0 {
+        return Err(UnsupportedSchema("anyOf cannot be empty"))
+      }
+    Some(_) => return Err(UnsupportedSchema("'anyOf' must be an array"))
+    None => ()
+  }
+  match m.get("oneOf") {
+    Some(Array(vals)) =>
+      if vals.length() == 0 {
+        return Err(UnsupportedSchema("oneOf cannot be empty"))
+      }
+    Some(_) => return Err(UnsupportedSchema("'oneOf' must be an array"))
+    None => ()
+  }
+  match m.get("properties") {
+    Some(Object(_)) | None => ()
+    Some(_) =>
+      return Err(UnsupportedSchema("'properties' must be a JSON object"))
+  }
+  match m.get("required") {
+    Some(Array(arr)) =>
+      for item in arr {
+        match item {
+          String(_) => ()
+          _ =>
+            return Err(UnsupportedSchema("'required' entries must be strings"))
+        }
+      }
+    Some(_) => return Err(UnsupportedSchema("'required' must be an array"))
+    None => ()
+  }
+  match m.get("additionalProperties") {
+    None | Some(True) | Some(False) | Some(Object(_)) => ()
+    Some(_) =>
+      return Err(
+        UnsupportedSchema(
+          "'additionalProperties' must be a boolean or schema object",
+        ),
+      )
+  }
+  match m.get("pattern") {
+    None | Some(String(_)) => ()
+    Some(_) => return Err(UnsupportedSchema("'pattern' must be a string"))
+  }
+  match m.get("format") {
+    None | Some(String(_)) => ()
+    Some(_) => return Err(UnsupportedSchema("'format' must be a string"))
+  }
+  match parse_non_neg_int_opt(m, "minLength") {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match parse_non_neg_int_opt(m, "maxLength") {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match parse_non_neg_int_opt(m, "minItems") {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  match parse_non_neg_int_opt(m, "maxItems") {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  Ok(())
+}
+
+///|
 fn SchemaCompiler::flatten_allof_inner(
   self : SchemaCompiler,
   node : Json,
@@ -1915,6 +2014,10 @@ fn SchemaCompiler::flatten_allof_inner(
     }
     Object(m) => {
       match reject_unsupported_keywords(m) {
+        Ok(_) => ()
+        Err(e) => return Err(e)
+      }
+      match validate_schema_object_shape(m) {
         Ok(_) => ()
         Err(e) => return Err(e)
       }
@@ -2471,8 +2574,15 @@ fn validate_json_against_schema(
             if work_steps.val > max_schema_compile_steps {
               return Err(schema_step_budget_err())
             }
-            if !cg.matches(val_s) {
-              return Ok(false)
+            match cg.matches_checked(val_s) {
+              Ok(true) => ()
+              Ok(false) => return Ok(false)
+              Err(_) =>
+                return Err(
+                  UnsupportedSchema(
+                    "Layer 1 candidate format matching exceeded active-stack limit (\{max_active_stacks})",
+                  ),
+                )
             }
           }
         Some(_) => return Err(UnsupportedSchema("'format' must be a string"))
@@ -2495,10 +2605,10 @@ fn validate_json_against_schema(
                     let gbnf = "root ::= ws \"\\\"\" (\{expr.to_gbnf()}) \"\\\"\" ws\nws ::= [ \\t\\n\\r]*"
                     match compile(gbnf) {
                       Ok(c) =>
-                        if GrammarState::new(c).stack_limit_exceeded() {
+                        if c.has_unexpandable_rule() {
                           Err(
                             UnsupportedSchema(
-                              "compiled Layer 1 grammar exceeds initial active-stack limit (\{max_active_stacks})",
+                              "compiled Layer 1 grammar exceeds active-stack limit (\{max_active_stacks})",
                             ),
                           )
                         } else {
@@ -2524,8 +2634,15 @@ fn validate_json_against_schema(
           if work_steps.val > max_schema_compile_steps {
             return Err(schema_step_budget_err())
           }
-          if !cg.matches(val_s) {
-            return Ok(false)
+          match cg.matches_checked(val_s) {
+            Ok(true) => ()
+            Ok(false) => return Ok(false)
+            Err(_) =>
+              return Err(
+                UnsupportedSchema(
+                  "Layer 1 candidate pattern matching exceeded active-stack limit (\{max_active_stacks})",
+                ),
+              )
           }
         }
         Some(_) => return Err(UnsupportedSchema("'pattern' must be a string"))
@@ -3542,6 +3659,13 @@ fn SchemaCompiler::compile_union(
   if parts.length() == 1 {
     return Ok(parts[0])
   }
+  if parts.length() > max_layer1_union_alts {
+    return Err(
+      UnsupportedSchema(
+        "Layer 1 anyOf/oneOf exceeds maximum branch limit (\{max_layer1_union_alts})",
+      ),
+    )
+  }
   let buf = StringBuilder()
   for i = 0; i < parts.length(); i = i + 1 {
     if i > 0 {
@@ -3640,6 +3764,13 @@ fn SchemaCompiler::compile_object_or_type(
       if valid_vals.length() == 0 {
         return self.contradiction(
           "enum has no values satisfying sibling schema constraints",
+        )
+      }
+      if valid_vals.length() > max_layer1_union_alts {
+        return Err(
+          UnsupportedSchema(
+            "Layer 1 enum exceeds maximum branch limit (\{max_layer1_union_alts})",
+          ),
         )
       }
       let buf = StringBuilder()
@@ -3914,10 +4045,10 @@ fn compile_json_schema_with_gbnf(
     Ok(c) => c
     Err(e) => return Err(CompileFailure(e))
   }
-  if GrammarState::new(cg).stack_limit_exceeded() {
+  if GrammarState::new(cg).stack_limit_exceeded() || cg.has_unexpandable_rule() {
     return Err(
       UnsupportedSchema(
-        "compiled Layer 1 grammar exceeds initial active-stack limit (\{max_active_stacks})",
+        "compiled Layer 1 grammar exceeds active-stack limit (\{max_active_stacks})",
       ),
     )
   }

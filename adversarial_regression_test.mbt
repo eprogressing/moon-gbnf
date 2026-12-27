@@ -1424,8 +1424,10 @@ test "adversarial R9: dynamicAnchor uniqueItems closure, 4096-enum stack guard, 
   let s4096 = e4096.to_string()
   match @moon-gbnf.compile_json_schema(s4096) {
     Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
-      assert_true(msg.contains("initial active-stack limit"))
-    _ => fail("expected initial active-stack limit error on 4096-value enum")
+      assert_true(
+        msg.contains("branch limit") || msg.contains("active-stack limit"),
+      )
+    _ => fail("expected branch/active-stack limit error on 4096-value enum")
   }
   let dec_4096 = @moon-gbnf.SchemaDecoder::new(s4096, canonical_layer1=true).unwrap()
   assert_eq(dec_4096.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
@@ -1540,5 +1542,156 @@ test "adversarial R9: dynamicAnchor uniqueItems closure, 4096-enum stack guard, 
       "{\"type\":\"array\",\"maxItems\":0,\"items\":{\"allOf\":[false,{\"$ref\":\"#/$defs/missing\"}]}}",
     )
     is Err(@moon-gbnf.SchemaError::InvalidRef(_)),
+  )
+}
+
+///|
+test "adversarial R10: checked pattern matching (no oneOf inversion), propertyNames enum_cache slot isolation, non-saturated RootClosed enum_cache, nested wide enum/anyOf guard & allOf shape check" {
+  // 1. R10-P0-01 (Codex): Candidate pattern matching hitting active-stack limit MUST fail closed (never invert oneOf!)
+  let rx_parts = StringBuilder()
+  rx_parts.write_string("^(?:(?:")
+  for i = 0; i < 100; i = i + 1 {
+    if i > 0 {
+      rx_parts.write_char('|')
+    }
+    rx_parts.write_string("a\{i}")
+  }
+  rx_parts.write_string(")?){21}$")
+  let s_oneof_inv = "{\"oneOf\":[{\"const\":\"a0\"},{\"enum\":[\"a0\",\"a1\"],\"pattern\":\"\{rx_parts.to_string()}\"}]}"
+  match @moon-gbnf.compile_json_schema(s_oneof_inv) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("active-stack limit"))
+    _ =>
+      fail("expected active-stack limit fail-closed on ambiguous oneOf pattern")
+  }
+  let dec_inv = @moon-gbnf.SchemaDecoder::new(
+    s_oneof_inv,
+    canonical_layer1=true,
+  ).unwrap()
+  assert_eq(dec_inv.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_false(dec_inv.matches("\"a0\""))
+  assert_true(dec_inv.matches("\"a1\""))
+  assert_false(dec_inv.matches("\"b\""))
+
+  // 2. R10-P1-01 (Gemini + Codex): propertyNames enum_cache isolated per allOf slot
+  let a16 = StringBuilder()
+  let b16 = StringBuilder()
+  for i = 0; i < 16; i = i + 1 {
+    if i > 0 {
+      a16.write_char(',')
+      b16.write_char(',')
+    }
+    a16.write_string("\"a\{i}\"")
+    b16.write_string("\"b\{i}\"")
+  }
+  let s_pnames = "{\"allOf\":[{\"propertyNames\":{\"anyOf\":[{\"enum\":[\{a16.to_string()}]},{\"type\":\"string\"}]}},{\"propertyNames\":{\"anyOf\":[{\"enum\":[\{b16.to_string()}]},{\"const\":\"z\"}]}}]}"
+  let dec_pn = @moon-gbnf.SchemaDecoder::new(s_pnames, force_layer2=true).unwrap()
+  assert_true(dec_pn.accept_str("{\"b0\":1}"))
+  assert_true(dec_pn.is_complete())
+  let s_pnames_disj = "{\"allOf\":[{\"propertyNames\":{\"enum\":[\{a16.to_string()}]}},{\"propertyNames\":{\"enum\":[\{b16.to_string()}]}}]}"
+  let dec_pn2 = @moon-gbnf.SchemaDecoder::new(s_pnames_disj, force_layer2=true).unwrap()
+  assert_false(dec_pn2.accept_str("{\"a0\":"))
+
+  // 3. R10-P1-02 (Gemini + Codex): Per-element items/additionalProperties checks must not saturate RootClosed enum_cache
+  let e400 = StringBuilder()
+  e400.write_string("[")
+  for i = 0; i < 400; i = i + 1 {
+    if i > 0 {
+      e400.write_char(',')
+    }
+    e400.write_string("\{i}")
+  }
+  e400.write_char(']')
+  let s_arr_e400 = "{\"type\":\"array\",\"items\":{\"enum\":\{e400.to_string()}}}"
+  let doc_z130 = StringBuilder()
+  doc_z130.write_char('[')
+  for i = 0; i < 130; i = i + 1 {
+    if i > 0 {
+      doc_z130.write_char(',')
+    }
+    doc_z130.write_char('0')
+  }
+  doc_z130.write_char(']')
+  let dec_e400 = @moon-gbnf.SchemaDecoder::new(s_arr_e400, force_layer2=true).unwrap()
+  assert_true(dec_e400.accept_str(doc_z130.to_string()))
+  assert_true(dec_e400.is_complete())
+
+  let s_obj_e400 = "{\"type\":\"object\",\"additionalProperties\":{\"enum\":\{e400.to_string()}}}"
+  let doc_o200 = StringBuilder()
+  doc_o200.write_char('{')
+  for i = 0; i < 200; i = i + 1 {
+    if i > 0 {
+      doc_o200.write_char(',')
+    }
+    doc_o200.write_string("\"k\{i}\":\{i}")
+  }
+  doc_o200.write_char('}')
+  let dec_oe400 = @moon-gbnf.SchemaDecoder::new(s_obj_e400, force_layer2=true).unwrap()
+  assert_true(dec_oe400.accept_str(doc_o200.to_string()))
+  assert_true(dec_oe400.is_complete())
+
+  // 4. R10-P1-03 (Gemini): Nested >=4095 enum/anyOf inside array/object rejects Layer 1 cleanly & falls back to Layer 2
+  let e4095 = StringBuilder()
+  e4095.write_string("[")
+  for i = 0; i < 4095; i = i + 1 {
+    if i > 0 {
+      e4095.write_char(',')
+    }
+    e4095.write_string("\{i}")
+  }
+  e4095.write_char(']')
+  let s_nested_arr = "{\"type\":\"array\",\"items\":{\"enum\":\{e4095.to_string()}}}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_nested_arr)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let dec_narr = @moon-gbnf.SchemaDecoder::new(
+    s_nested_arr,
+    canonical_layer1=true,
+  ).unwrap()
+  assert_eq(dec_narr.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_true(dec_narr.matches("[]"))
+  assert_true(dec_narr.matches("[0]"))
+  assert_true(dec_narr.matches("[4094]"))
+
+  // Nested anyOf combining two 2,048-value enums (4,096 total stacks in child rule) caught by has_unexpandable_rule
+  let e_lo = StringBuilder()
+  let e_hi = StringBuilder()
+  e_lo.write_char('[')
+  e_hi.write_char('[')
+  for i = 0; i < 2048; i = i + 1 {
+    if i > 0 {
+      e_lo.write_char(',')
+      e_hi.write_char(',')
+    }
+    e_lo.write_string("\{i}")
+    e_hi.write_string("\{i + 2048}")
+  }
+  e_lo.write_char(']')
+  e_hi.write_char(']')
+  let s_nested_any = "{\"type\":\"array\",\"items\":{\"anyOf\":[{\"enum\":\{e_lo.to_string()}},{\"enum\":\{e_hi.to_string()}}]}}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_nested_any)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let dec_nany = @moon-gbnf.SchemaDecoder::new(
+    s_nested_any,
+    canonical_layer1=true,
+  ).unwrap()
+  assert_eq(dec_nany.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_true(dec_nany.matches("[0,4095]"))
+
+  // 5. R10-P2-01 (Gemini): Malformed keyword value alongside `false` inside allOf under maxItems:0 rejects
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"array\",\"maxItems\":0,\"items\":{\"allOf\":[false,{\"type\":123}]}}",
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"array\",\"maxItems\":0,\"items\":{\"allOf\":[{\"type\":123},false]}}",
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
   )
 }

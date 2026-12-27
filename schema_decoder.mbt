@@ -757,20 +757,15 @@ fn SchemaDecoder::validate_must_hold(
   schemas : Array[(Json, String)],
   val : Json,
   prune_steps : Ref[Int32],
-  ptr_prefix : String,
 ) -> Result[Unit, String] {
   for i = 0; i < schemas.length(); i = i + 1 {
     if prune_steps.val >= max_layer2_prune_steps {
       return Ok(())
     }
     let (schema, base_uri) = schemas[i]
-    match
-      self.validator.validate_subschema(
-        schema,
-        val,
-        base_uri,
-        schema_ptr="\{ptr_prefix}#\{i}",
-      ) {
+    // Keep per-element/per-key mid-stream subschema checks out of `validator.enum_cache`
+    // (`schema_ptr=""`) so per-index paths never saturate the 128-entry cache needed at `RootClosed`.
+    match self.validator.validate_subschema(schema, val, base_uri) {
       Ok(res) => {
         prune_steps.val += self.validator.last_eval_steps()
         if !res.valid {
@@ -804,8 +799,8 @@ fn SchemaDecoder::check_events(
         }
         let schemas = self.resolve_must_hold(obj_path)
         let seen_keys_opt = inc.seen_keys_at_path(obj_path)
-        for pair in schemas {
-          let (schema, base_uri) = pair
+        for slot = 0; slot < schemas.length(); slot = slot + 1 {
+          let (schema, base_uri) = schemas[slot]
           match schema {
             False => return Err("boolean schema 'false' rejects object")
             Object(obj) => {
@@ -892,7 +887,7 @@ fn SchemaDecoder::check_events(
                           prop_names_schema,
                           Json::string(key),
                           base_uri,
-                          schema_ptr="__l2_propnames:\{path_cache_key(obj_path)}",
+                          schema_ptr="__l2_propnames:\{path_cache_key(obj_path)}:\{slot}",
                         ) {
                         Ok(res) => {
                           prune_steps.val += self.validator.last_eval_steps()
@@ -969,13 +964,7 @@ fn SchemaDecoder::check_events(
             _ => {
               let child_path = append_path_seg(obj_path, PathSeg::Key(key))
               let child_schemas = self.resolve_must_hold(child_path)
-              match
-                self.validate_must_hold(
-                  child_schemas,
-                  val,
-                  prune_steps,
-                  "__l2_prop:\{path_cache_key(child_path)}",
-                ) {
+              match self.validate_must_hold(child_schemas, val, prune_steps) {
                 Ok(_) => ()
                 Err(reason) => return Err(reason)
               }
@@ -1075,13 +1064,7 @@ fn SchemaDecoder::check_events(
             _ => {
               let child_path = append_path_seg(arr_path, PathSeg::Index(idx))
               let child_schemas = self.resolve_must_hold(child_path)
-              match
-                self.validate_must_hold(
-                  child_schemas,
-                  val,
-                  prune_steps,
-                  "__l2_item:\{path_cache_key(child_path)}",
-                ) {
+              match self.validate_must_hold(child_schemas, val, prune_steps) {
                 Ok(_) => ()
                 Err(reason) => return Err(reason)
               }
@@ -1093,13 +1076,7 @@ fn SchemaDecoder::check_events(
         // Root object closure is immediately followed by `RootClosed` in the same batch.
         if !self.has_dynamic_ref && obj_path.length() > 0 {
           let schemas = self.resolve_must_hold(obj_path)
-          match
-            self.validate_must_hold(
-              schemas,
-              obj_json,
-              prune_steps,
-              "__l2_obj:\{path_cache_key(obj_path)}",
-            ) {
+          match self.validate_must_hold(schemas, obj_json, prune_steps) {
             Ok(_) => ()
             Err(reason) => return Err(reason)
           }
@@ -1108,13 +1085,7 @@ fn SchemaDecoder::check_events(
         // Root array closure is immediately followed by `RootClosed` in the same batch.
         if !self.has_dynamic_ref && arr_path.length() > 0 {
           let schemas = self.resolve_must_hold(arr_path)
-          match
-            self.validate_must_hold(
-              schemas,
-              arr_json,
-              prune_steps,
-              "__l2_arr:\{path_cache_key(arr_path)}",
-            ) {
+          match self.validate_must_hold(schemas, arr_json, prune_steps) {
             Ok(_) => ()
             Err(reason) => return Err(reason)
           }

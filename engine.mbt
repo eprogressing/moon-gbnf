@@ -759,3 +759,45 @@ pub fn CompiledGrammar::matches(self : CompiledGrammar, s : String) -> Bool {
   }
   state.is_complete()
 }
+
+///|
+/// Checked whole-string matcher returning `Err(())` whenever active-stack expansion
+/// exceeds `max_active_stacks` (preventing Layer 1 candidate matching from misinterpreting
+/// stack-limit exhaustion as a negative match).
+fn CompiledGrammar::matches_checked(
+  self : CompiledGrammar,
+  s : String,
+) -> Result[Bool, Unit] {
+  let state = GrammarState::new(self)
+  if state.stack_limit_exceeded() {
+    return Err(())
+  }
+  if !state.accept_str(s) {
+    return if state.stack_limit_exceeded() { Err(()) } else { Ok(false) }
+  }
+  Ok(state.is_complete())
+}
+
+///|
+/// Verify that every compiled rule in this grammar (not just `root`) can expand within
+/// `max_active_stacks` with safe headroom for enclosing container delimiters (`ws`, `]`, `}`).
+fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
+  let scratch = ExpandScratch::new()
+  let safe_cap = max_active_stacks - 64
+  for rule_id = 0; rule_id < self.rules.length(); rule_id = rule_id + 1 {
+    scratch.work.clear()
+    let alts = self.rules[rule_id].alts
+    for alt_i = 0; alt_i < alts.length(); alt_i = alt_i + 1 {
+      if alts[alt_i].length() == 0 {
+        scratch.work.push([])
+      } else {
+        scratch.work.push([{ rule_id, alt_idx: alt_i, elem_idx: 0, }])
+      }
+    }
+    let stacks = expand_work(self, scratch)
+    if scratch.overflowed || stacks.length() > safe_cap {
+      return true
+    }
+  }
+  false
+}

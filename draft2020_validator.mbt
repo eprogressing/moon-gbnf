@@ -1574,62 +1574,52 @@ fn Draft202012Validator::eval_schema_object(
     match obj.get("enum") {
       Some(Array(allowed)) => {
         let mut found = false
-        if allowed.length() >= 16 && schema_ptr.length() > 0 {
-          let cache_key = "\{active_res.canonical_uri}\u0000\{schema_ptr}"
-          let enum_set = match self.enum_cache.get(cache_key) {
-            Some(cached) => cached
-            None => {
-              let built : Map[String, Bool] = Map([])
-              for candidate in allowed {
-                match
-                  json_canonical_key_budgeted(
-                    candidate,
-                    self.eval_steps,
-                    draft2020_max_eval_steps,
-                  ) {
-                  Ok(ck) => built[ck] = true
-                  Err(_) =>
-                    return Err(
-                      EvaluationLimit(
-                        "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
-                      ),
-                    )
-                }
-              }
-              if self.enum_cache.length() < 128 {
-                self.enum_cache[cache_key] = built
-              }
-              built
-            }
-          }
-          match
-            json_canonical_key_budgeted(
-              val,
-              self.eval_steps,
-              draft2020_max_eval_steps,
-            ) {
-            Ok(vk) => found = enum_set.contains(vk)
-            Err(_) =>
-              return Err(
-                EvaluationLimit(
-                  "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
-                ),
-              )
-          }
+        let cache_key = if allowed.length() >= 16 && schema_ptr.length() > 0 {
+          Some("\{active_res.canonical_uri}\u0000\{schema_ptr}")
         } else {
-          for candidate in allowed {
+          None
+        }
+        let cached_set_opt : Map[String, Bool]? = match cache_key {
+          Some(ck_str) =>
+            match self.enum_cache.get(ck_str) {
+              Some(cached) => Some(cached)
+              None =>
+                if self.enum_cache.length() < 128 {
+                  let built : Map[String, Bool] = Map([])
+                  for candidate in allowed {
+                    match
+                      json_canonical_key_budgeted(
+                        candidate,
+                        self.eval_steps,
+                        draft2020_max_eval_steps,
+                      ) {
+                      Ok(ck) => built[ck] = true
+                      Err(_) =>
+                        return Err(
+                          EvaluationLimit(
+                            "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+                          ),
+                        )
+                    }
+                  }
+                  self.enum_cache[ck_str] = built
+                  Some(built)
+                } else {
+                  // Cache full: fall back to early-exit comparison instead of building & discarding a Map.
+                  None
+                }
+            }
+          None => None
+        }
+        match cached_set_opt {
+          Some(enum_set) =>
             match
-              json_deep_equal_budgeted(
+              json_canonical_key_budgeted(
                 val,
-                candidate,
                 self.eval_steps,
                 draft2020_max_eval_steps,
               ) {
-              Ok(true) => {
-                found = true
-                break
-              }
-              Ok(false) => ()
+              Ok(vk) => found = enum_set.contains(vk)
               Err(_) =>
                 return Err(
                   EvaluationLimit(
@@ -1637,7 +1627,28 @@ fn Draft202012Validator::eval_schema_object(
                   ),
                 )
             }
-          }
+          None =>
+            for candidate in allowed {
+              match
+                json_deep_equal_budgeted(
+                  val,
+                  candidate,
+                  self.eval_steps,
+                  draft2020_max_eval_steps,
+                ) {
+                Ok(true) => {
+                  found = true
+                  break
+                }
+                Ok(false) => ()
+                Err(_) =>
+                  return Err(
+                    EvaluationLimit(
+                      "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+                    ),
+                  )
+              }
+            }
         }
         if !found {
           all_valid = false
