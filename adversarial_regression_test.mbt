@@ -1395,3 +1395,150 @@ test "adversarial R8: iterative regex RAlt/budget, O(N) finite oneOf/enum, O(1) 
     0,
   )
 }
+
+///|
+test "adversarial R9: dynamicAnchor uniqueItems closure, 4096-enum stack guard, 4097 non-BMP escapes, cached enum pattern, O(1) contains+enum & prune cap, P2 depth/allOf/noop" {
+  // 1. R9-P1-01: Dynamic-anchor nested uniqueItems rejects closing `]` on duplicate prefix `[[1,1`
+  let dyn_uniq_schema = "{\"$dynamicAnchor\":\"node\",\"type\":\"array\",\"maxItems\":1,\"items\":{\"type\":\"array\",\"uniqueItems\":true}}"
+  let dec_dyn = @moon-gbnf.SchemaDecoder::new(
+    dyn_uniq_schema,
+    force_layer2=true,
+  ).unwrap()
+  assert_true(dec_dyn.accept_str("[[1,1"))
+  let vocab = ["<eos>", "]", " ", ",", "0]]", "]]"]
+  assert_eq(dec_dyn.allowed_token_ids(vocab, eos_token_id=0), [4])
+  assert_false(dec_dyn.accept_char(']'))
+  assert_true(dec_dyn.accept_str("0]]"))
+  assert_true(dec_dyn.is_complete())
+
+  // 2. R9-P1-02: 4,096-value enum rejects unusable 0-stack Layer 1 grammar & falls back cleanly to Layer 2
+  let e4096 = StringBuilder()
+  e4096.write_string("{\"enum\":[")
+  for i = 0; i < 4096; i = i + 1 {
+    if i > 0 {
+      e4096.write_char(',')
+    }
+    e4096.write_string("\{i}")
+  }
+  e4096.write_string("]}")
+  let s4096 = e4096.to_string()
+  match @moon-gbnf.compile_json_schema(s4096) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("initial active-stack limit"))
+    _ => fail("expected initial active-stack limit error on 4096-value enum")
+  }
+  let dec_4096 = @moon-gbnf.SchemaDecoder::new(s4096, canonical_layer1=true).unwrap()
+  assert_eq(dec_4096.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_true(dec_4096.accept_str("0"))
+  assert_true(dec_4096.is_complete())
+
+  // 3. R9-P1-03: 4,097 disjoint non-BMP codepoints accept both raw and JSON-escaped surrogate pairs
+  let pat_nbmp = StringBuilder()
+  pat_nbmp.write_string("^[")
+  for i = 0; i < 4097; i = i + 1 {
+    match (0x10000 + 2 * i).to_char() {
+      Some(c) => pat_nbmp.write_char(c)
+      None => ()
+    }
+  }
+  pat_nbmp.write_string("]$")
+  let cg_nbmp = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"\{pat_nbmp.to_string()}\"}",
+  ).unwrap()
+  assert_true(cg_nbmp.matches("\"\{(0x10000).unsafe_to_char()}\""))
+  assert_true(cg_nbmp.matches("\"\\uD800\\uDC00\""))
+  assert_false(cg_nbmp.matches("\"\\uD800\\uDC01\""))
+
+  // 4. R9-P1-04: Enum with sibling pattern caches compiled regex and accounts for work once
+  let e_pat = StringBuilder()
+  e_pat.write_string("{\"type\":\"string\",\"enum\":[")
+  for i = 0; i < 512; i = i + 1 {
+    if i > 0 {
+      e_pat.write_char(',')
+    }
+    e_pat.write_string("\"x\{i}\"")
+  }
+  e_pat.write_string("],\"pattern\":\"^x|^")
+  for _i = 0; _i < 512; _i = _i + 1 {
+    e_pat.write_char('a')
+  }
+  e_pat.write_string("$\"}")
+  let cg_epat = @moon-gbnf.compile_json_schema(e_pat.to_string()).unwrap()
+  assert_true(cg_epat.matches("\"x0\""))
+  assert_true(cg_epat.matches("\"x511\""))
+  assert_false(cg_epat.matches("\"x512\""))
+
+  // 5. R9-P1-05: 1,024-value enum inside contains runs O(1) via validator enum_cache
+  let c_enum = StringBuilder()
+  c_enum.write_string("{\"type\":\"array\",\"contains\":{\"enum\":[")
+  let c_doc = StringBuilder()
+  c_doc.write_char('[')
+  for i = 0; i < 1024; i = i + 1 {
+    if i > 0 {
+      c_enum.write_char(',')
+      c_doc.write_char(',')
+    }
+    c_enum.write_string("\{i}")
+    c_doc.write_string("\{i + 1024}")
+  }
+  c_enum.write_string("]},\"minContains\":0,\"maxContains\":1024}")
+  c_doc.write_char(']')
+  let dec_ce = @moon-gbnf.SchemaDecoder::new(
+    c_enum.to_string(),
+    force_layer2=true,
+  ).unwrap()
+  assert_true(dec_ce.accept_str(c_doc.to_string()))
+  assert_true(dec_ce.is_complete())
+
+  // 6. R9-P2-01: 127 empty schemas in allOf do not crowd out downstream maxLength:1 pruning
+  let noop_s = StringBuilder()
+  noop_s.write_string("{\"allOf\":[")
+  for _i = 0; _i < 127; _i = _i + 1 {
+    noop_s.write_string("{},")
+  }
+  noop_s.write_string("{\"maxLength\":1}]}")
+  let dec_noop = @moon-gbnf.SchemaDecoder::new(
+    noop_s.to_string(),
+    force_layer2=true,
+  ).unwrap()
+  assert_true(dec_noop.accept_str("\"a"))
+  assert_false(dec_noop.can_accept_codepoint('b'.to_int()))
+  assert_true(dec_noop.accept_char('"'))
+  assert_true(dec_noop.is_complete())
+
+  // 7. R9-P2-02: 30 enclosing arrays + 45 local $ref hops inside integer oneOf hit depth-64 limit
+  let ref_defs = StringBuilder()
+  ref_defs.write_string(
+    "{\"r0\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10}",
+  )
+  for i = 1; i <= 45; i = i + 1 {
+    ref_defs.write_string(",\"r\{i}\":{\"$ref\":\"#/$defs/r\{i - 1}\"}")
+  }
+  ref_defs.write_char('}')
+  let a30_open = StringBuilder()
+  let a30_close = StringBuilder()
+  for _i = 0; _i < 29; _i = _i + 1 {
+    a30_open.write_string("{\"type\":\"array\",\"items\":")
+    a30_close.write_char('}')
+  }
+  let s_int_depth = "{\"$defs\":\{ref_defs.to_string()},\"type\":\"array\",\"items\":\{a30_open.to_string()}{\"oneOf\":[{\"$ref\":\"#/$defs/r45\"},{\"type\":\"integer\",\"minimum\":20,\"maximum\":30}]}\{a30_close.to_string()}}"
+  match @moon-gbnf.compile_json_schema(s_int_depth) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("nesting depth (64)"))
+    _ => fail("expected depth-64 error on nested integer oneOf $ref chain")
+  }
+
+  // 8. R9-P2-03: Compound malformed items under maxItems:0 reject regardless of allOf order
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"array\",\"maxItems\":0,\"items\":{\"allOf\":[false,42]}}",
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"array\",\"maxItems\":0,\"items\":{\"allOf\":[false,{\"$ref\":\"#/$defs/missing\"}]}}",
+    )
+    is Err(@moon-gbnf.SchemaError::InvalidRef(_)),
+  )
+}

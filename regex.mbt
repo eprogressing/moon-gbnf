@@ -1512,14 +1512,17 @@ fn build_bmp_hex_trie(
     let tail = grouped_suffixes[i]
     let branch = match tail {
       Literal(codes) if codes.length() == 0 => head
-      _ => simplify_expr(Seq([head, tail]))
+      _ => simplify_seq_shallow([head, tail])
     }
     branches.push(branch)
   }
   if branches.length() == 1 {
     Some(branches[0])
   } else {
-    Some(simplify_expr(Alt(branches)))
+    match simplify_alt_shallow(branches) {
+      Ok(e) => Some(e)
+      Err(_) => Some(Alt(branches))
+    }
   }
 }
 
@@ -1580,17 +1583,22 @@ fn encode_lit_json(cp : Int32) -> Expr {
 
 ///|
 /// Encode any non-BMP Unicode code point range set (`U+10000..U+10FFFF`) into exact
-/// UTF-16 surrogate pair escape sub-expressions (`uXXXX\\uYYYY`) with O(1) branches per range.
-fn encode_non_bmp_ranges_u_subs(non_bmp : Array[CharRange]) -> Array[Expr] {
+/// UTF-16 surrogate pair escape sub-expressions (`uXXXX\\uYYYY`), grouped by high
+/// surrogate (`0xD800..0xDBFF`) so ANY Unicode character class produces at most
+/// 1,025 branches (strictly within `max_regex_alt_branches` and `max_active_stacks`).
+fn encode_non_bmp_ranges_u_subs(
+  non_bmp : Array[CharRange],
+  steps : Ref[Int32],
+) -> Result[Array[Expr], RegexError] {
   let out : Array[Expr] = []
   if non_bmp.length() == 0 {
-    return out
+    return Ok(out)
   }
   if non_bmp.length() == 1 &&
     non_bmp[0].start == 0x10000 &&
     non_bmp[0].end == 0x10FFFF {
     out.push(json_surrogate_pair_expr())
-    return out
+    return Ok(out)
   }
   let hex_digit = CharClass(
     [{ start: 48, end: 57, }, { start: 65, end: 70, }, { start: 97, end: 102, }],
@@ -1603,7 +1611,23 @@ fn encode_non_bmp_ranges_u_subs(non_bmp : Array[CharRange]) -> Array[Expr] {
     hex_digit,
     hex_digit,
   ])
+  let full_hi_ranges : Array[CharRange] = []
+  let partial_by_hi : Map[Int32, Array[CharRange]] = Map([])
+  let partial_hi_order : Array[Int32] = []
+  let add_partial = fn(h : Int32, lo_l : Int32, hi_l : Int32) {
+    match partial_by_hi.get(h) {
+      Some(arr) => arr.push({ start: lo_l, end: hi_l, })
+      None => {
+        partial_by_hi[h] = [{ start: lo_l, end: hi_l, }]
+        partial_hi_order.push(h)
+      }
+    }
+  }
   for r in non_bmp {
+    match check_regex_step(steps) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
     let lo = if r.start < 0x10000 { 0x10000 } else { r.start }
     let hi = if r.end > 0x10FFFF { 0x10FFFF } else { r.end }
     if lo > hi {
@@ -1616,66 +1640,81 @@ fn encode_non_bmp_ranges_u_subs(non_bmp : Array[CharRange]) -> Array[Expr] {
     let h2 = 0xD800 + (hi_off >> 10)
     let l2 = 0xDC00 + (hi_off & 0x3FF)
     if h1 == h2 {
-      match
-        (
-          build_bmp_hex_trie([{ start: h1, end: h1, }], 0, 0),
-          build_bmp_hex_trie([{ start: l1, end: l2, }], 0, 0),
-        ) {
-        (Some(ht), Some(lt)) =>
-          out.push(
-            simplify_expr(Seq([Literal([117]), ht, Literal([92, 117]), lt])),
-          )
-        _ => ()
+      if l1 == 0xDC00 && l2 == 0xDFFF {
+        full_hi_ranges.push({ start: h1, end: h1, })
+      } else {
+        add_partial(h1, l1, l2)
       }
     } else {
       let mut mid_h_lo = h1
       let mut mid_h_hi = h2
       if l1 > 0xDC00 {
-        match
-          (
-            build_bmp_hex_trie([{ start: h1, end: h1, }], 0, 0),
-            build_bmp_hex_trie([{ start: l1, end: 0xDFFF, }], 0, 0),
-          ) {
-          (Some(ht), Some(lt)) =>
-            out.push(
-              simplify_expr(Seq([Literal([117]), ht, Literal([92, 117]), lt])),
-            )
-          _ => ()
-        }
+        add_partial(h1, l1, 0xDFFF)
         mid_h_lo = h1 + 1
       }
       if l2 < 0xDFFF {
         mid_h_hi = h2 - 1
       }
       if mid_h_lo <= mid_h_hi {
-        match build_bmp_hex_trie([{ start: mid_h_lo, end: mid_h_hi, }], 0, 0) {
-          Some(ht) =>
-            out.push(simplify_expr(Seq([Literal([117]), ht, low_full])))
-          None => ()
-        }
+        full_hi_ranges.push({ start: mid_h_lo, end: mid_h_hi, })
       }
       if l2 < 0xDFFF {
-        match
-          (
-            build_bmp_hex_trie([{ start: h2, end: h2, }], 0, 0),
-            build_bmp_hex_trie([{ start: 0xDC00, end: l2, }], 0, 0),
-          ) {
-          (Some(ht), Some(lt)) =>
-            out.push(
-              simplify_expr(Seq([Literal([117]), ht, Literal([92, 117]), lt])),
-            )
-          _ => ()
-        }
+        add_partial(h2, 0xDC00, l2)
       }
     }
   }
-  out
+  partial_hi_order.sort()
+  for h in partial_hi_order {
+    match check_regex_step(steps) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    match partial_by_hi.get(h) {
+      Some(raw_lows) => {
+        let norm_lows = normalize_ranges(raw_lows)
+        if norm_lows.length() == 1 &&
+          norm_lows[0].start == 0xDC00 &&
+          norm_lows[0].end == 0xDFFF {
+          full_hi_ranges.push({ start: h, end: h, })
+        } else {
+          match
+            (
+              build_bmp_hex_trie([{ start: h, end: h, }], 0, 0),
+              build_bmp_hex_trie(norm_lows, 0, 0),
+            ) {
+            (Some(ht), Some(lt)) =>
+              out.push(
+                simplify_seq_shallow([
+                  Literal([117]),
+                  ht,
+                  Literal([92, 117]),
+                  lt,
+                ]),
+              )
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  if full_hi_ranges.length() > 0 {
+    let norm_his = normalize_ranges(full_hi_ranges)
+    match build_bmp_hex_trie(norm_his, 0, 0) {
+      Some(ht) => out.push(simplify_seq_shallow([Literal([117]), ht, low_full]))
+      None => ()
+    }
+  }
+  Ok(out)
 }
 
 ///|
-fn encode_charset_json(ranges : Array[CharRange]) -> Expr {
+fn encode_charset_json(
+  ranges : Array[CharRange],
+  steps : Ref[Int32],
+) -> Result[Expr, RegexError] {
   if is_all_unicode_ranges(ranges) {
-    return json_char_expr()
+    return Ok(json_char_expr())
   }
   let branches : Array[Expr] = []
   // 1. Unescaped JSON string chars
@@ -1722,27 +1761,34 @@ fn encode_charset_json(ranges : Array[CharRange]) -> Expr {
   ])
   if u_ranges.length() > 0 {
     match build_bmp_hex_trie(u_ranges, 0, 0) {
-      Some(trie) => esc_subs.push(simplify_expr(Seq([Literal([117]), trie])))
+      Some(trie) => esc_subs.push(simplify_seq_shallow([Literal([117]), trie]))
       None => ()
     }
   }
-  // 3. Non-BMP UTF-16 surrogate pair escapes (\uD800-\uDBFF\uDC00-\uDFFF) — exact for ANY range size
+  // 3. Non-BMP UTF-16 surrogate pair escapes (\uD800-\uDBFF\uDC00-\uDFFF) — high-surrogate grouped
   let non_bmp = ranges_intersect(ranges, [{ start: 0x10000, end: 0x10FFFF, }])
-  for sub in encode_non_bmp_ranges_u_subs(non_bmp) {
+  let non_bmp_subs = match encode_non_bmp_ranges_u_subs(non_bmp, steps) {
+    Ok(s) => s
+    Err(e) => return Err(e)
+  }
+  for sub in non_bmp_subs {
     esc_subs.push(sub)
   }
   if esc_subs.length() == 1 {
-    branches.push(simplify_expr(Seq([Literal([92]), esc_subs[0]])))
+    branches.push(simplify_seq_shallow([Literal([92]), esc_subs[0]]))
   } else if esc_subs.length() > 1 {
-    branches.push(simplify_expr(Seq([Literal([92]), Alt(esc_subs)])))
+    let esc_alt = match simplify_alt_shallow(esc_subs) {
+      Ok(e) => e
+      Err(e) => return Err(e)
+    }
+    branches.push(simplify_seq_shallow([Literal([92]), esc_alt]))
   }
   if branches.length() == 0 {
-    // Fallback should never trigger for non-empty ranges, keep safe single-char class
-    json_char_expr()
+    Ok(json_char_expr())
   } else if branches.length() == 1 {
-    branches[0]
+    Ok(branches[0])
   } else {
-    simplify_expr(Alt(branches))
+    simplify_alt_shallow(branches)
   }
 }
 
@@ -1772,6 +1818,10 @@ fn expr_key_bounded(root : Expr, max_nodes : Int32) -> String? {
         }
         match expr {
           Literal(codes) => {
+            nodes += codes.length()
+            if nodes > max_nodes {
+              return None
+            }
             buf.write_string("L[")
             for c in codes {
               buf.write_string("\{c},")
@@ -1779,6 +1829,10 @@ fn expr_key_bounded(root : Expr, max_nodes : Int32) -> String? {
             buf.write_char(']')
           }
           CharClass(ranges, neg) => {
+            nodes += ranges.length()
+            if nodes > max_nodes {
+              return None
+            }
             buf.write_string(if neg { "CN[" } else { "CP[" })
             for r in ranges {
               buf.write_string("\{r.start}-\{r.end},")
@@ -1942,34 +1996,6 @@ fn simplify_repeat_shallow(inner : Expr, min_v : Int32, max_v : Int32?) -> Expr 
 }
 
 ///|
-/// Simplify an `Expr` tree bottom-up using an explicit heap stack (O(1) call stack,
-/// O(N) literal coalescing and alternation deduplication).
-fn simplify_expr(root : Expr) -> Expr {
-  match root {
-    Seq(items) => {
-      let simplified : Array[Expr] = Array(capacity=items.length())
-      for item in items {
-        simplified.push(simplify_expr(item))
-      }
-      simplify_seq_shallow(simplified)
-    }
-    Alt(branches) => {
-      let simplified : Array[Expr] = Array(capacity=branches.length())
-      for b in branches {
-        simplified.push(simplify_expr(b))
-      }
-      match simplify_alt_shallow(simplified) {
-        Ok(e) => e
-        Err(_) => Alt(simplified)
-      }
-    }
-    Repeat(inner, min_v, max_v) =>
-      simplify_repeat_shallow(simplify_expr(inner), min_v, max_v)
-    _ => root
-  }
-}
-
-///|
 /// Iteratively encode an `RNode` (including arbitrarily deep generated `RSeq`, `RAlt`,
 /// and `RRepeat` trees) into a simplified GBNF `Expr` in O(1) call stack while enforcing
 /// `max_regex_compile_steps` and `max_regex_alt_branches`.
@@ -1998,9 +2024,20 @@ fn encode_rnode(
                 Literal([cp])
               },
             )
-          RClass(ranges) =>
+          RClass(ranges) => {
+            steps.val += ranges.length()
+            if steps.val > max_regex_compile_steps {
+              return Err(
+                UnsupportedFeature(
+                  "regex compilation complexity budget (\{max_regex_compile_steps}) exceeded",
+                ),
+              )
+            }
             if json_string {
-              out_stack.push(encode_charset_json(ranges))
+              match encode_charset_json(ranges, steps) {
+                Ok(e) => out_stack.push(e)
+                Err(e) => return Err(e)
+              }
             } else if is_all_unicode_ranges(ranges) {
               out_stack.push(AnyChar)
             } else {
@@ -2013,6 +2050,7 @@ fn encode_rnode(
                 out_stack.push(CharClass(ranges, false))
               }
             }
+          }
           RSeq(items) => {
             // Iteratively flatten nested RSeq trees without call-stack recursion.
             let flat_nodes : Array[RNode] = []
@@ -2108,15 +2146,12 @@ fn encode_rnode(
 }
 
 ///|
-/// Compile an ECMA-262 / JSON Schema regular expression `pattern` into a GBNF `Expr`.
-///
-/// Patterns are unanchored by default (matching anywhere in the string) unless
-/// `^` or `$` anchors are specified. When `json_string` is `true`, the returned
-/// `Expr` matches the **unquoted** RFC 8259 JSON-string-encoded body (without
-/// outer `"` quotes or trailing whitespace), suitable for wrapping in `"\"" (...) "\""`.
-pub fn regex_to_expr(
+/// Internal regex-to-GBNF compiler exposing the cumulative regex work-step counter
+/// for shared Layer 1 schema compilation budgeting.
+fn regex_to_expr_counted(
   pattern : String,
   json_string~ : Bool = false,
+  steps : Ref[Int32],
 ) -> Result[Expr, RegexError] {
   let parser = RegexParser::new(pattern)
   let ast = match parser.parse_alt() {
@@ -2128,7 +2163,6 @@ pub fn regex_to_expr(
     Some(_) => return Err(InvalidSyntax("Unexpected trailing input in regex"))
     None => ()
   }
-  let steps : Ref[Int32] = { val: 0, }
   let buckets = match resolve_anchors(ast, steps) {
     Ok(bs) => bs
     Err(e) => return Err(e)
@@ -2172,6 +2206,21 @@ pub fn regex_to_expr(
     branches.push(simplify_seq_shallow(parts))
   }
   simplify_alt_shallow(branches)
+}
+
+///|
+/// Compile an ECMA-262 / JSON Schema regular expression `pattern` into a GBNF `Expr`.
+///
+/// Patterns are unanchored by default (matching anywhere in the string) unless
+/// `^` or `$` anchors are specified. When `json_string` is `true`, the returned
+/// `Expr` matches the **unquoted** RFC 8259 JSON-string-encoded body (without
+/// outer `"` quotes or trailing whitespace), suitable for wrapping in `"\"" (...) "\""`.
+pub fn regex_to_expr(
+  pattern : String,
+  json_string~ : Bool = false,
+) -> Result[Expr, RegexError] {
+  let steps : Ref[Int32] = { val: 0, }
+  regex_to_expr_counted(pattern, json_string~, steps)
 }
 
 ///|

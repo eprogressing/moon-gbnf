@@ -33,6 +33,17 @@ let max_schema_compile_steps : Int32 = 10_000
 let max_key_trie_depth : Int32 = 128
 
 ///|
+priv struct CandidateMatchCache {
+  pattern_cache : Map[String, Result[CompiledGrammar, SchemaError]]
+  format_cache : Map[String, Result[CompiledGrammar, SchemaError]]
+}
+
+///|
+fn CandidateMatchCache::new() -> CandidateMatchCache {
+  { pattern_cache: Map([]), format_cache: Map([]), }
+}
+
+///|
 priv struct SchemaCompiler {
   root_doc : Json
   rules : Map[String, String]
@@ -45,6 +56,7 @@ priv struct SchemaCompiler {
   ref_rules : Map[String, String]
   ref_unsat : Map[String, String]
   active_allof_checks : Map[String, Bool]
+  match_cache : CandidateMatchCache
 }
 
 ///|
@@ -61,6 +73,7 @@ fn SchemaCompiler::new(root_doc : Json) -> SchemaCompiler {
     ref_rules: Map([]),
     ref_unsat: Map([]),
     active_allof_checks: Map([]),
+    match_cache: CandidateMatchCache::new(),
   }
 }
 
@@ -78,6 +91,7 @@ fn SchemaCompiler::new_child(parent : SchemaCompiler) -> SchemaCompiler {
     ref_rules: Map([]),
     ref_unsat: Map([]),
     active_allof_checks: Map([]),
+    match_cache: parent.match_cache,
   }
 }
 
@@ -1316,8 +1330,13 @@ fn trie_other_char_gbnf(children : Array[(JsonKeyAtom, KeyTrieNode)]) -> String 
   let allowed_non_bmp = ranges_intersect(complement_ranges(excl_non_bmp), [
     { start: 0x10000, end: 0x10FFFF, },
   ])
-  for sub in encode_non_bmp_ranges_u_subs(allowed_non_bmp) {
-    esc_subs.push(sub)
+  let non_bmp_steps : Ref[Int32] = { val: 0, }
+  match encode_non_bmp_ranges_u_subs(allowed_non_bmp, non_bmp_steps) {
+    Ok(subs) =>
+      for sub in subs {
+        esc_subs.push(sub)
+      }
+    Err(_) => ()
   }
   let esc_expr = if esc_subs.length() == 1 {
     Expr::Seq([Expr::Literal([92]), esc_subs[0]])
@@ -1899,6 +1918,7 @@ fn SchemaCompiler::flatten_allof_inner(
         Ok(_) => ()
         Err(e) => return Err(e)
       }
+      let mut unsat_err : SchemaError? = None
       match m.get("$ref") {
         Some(String(ref_str)) => {
           if visiting_refs.contains(ref_str) {
@@ -1913,7 +1933,14 @@ fn SchemaCompiler::flatten_allof_inner(
             Ok(_) => ()
             Err(e) => {
               visiting_refs.remove(ref_str)
-              return Err(e)
+              if self.last_err_unsatisfiable {
+                self.last_err_unsatisfiable = false
+                if unsat_err is None {
+                  unsat_err = Some(e)
+                }
+              } else {
+                return Err(e)
+              }
             }
           }
           visiting_refs.remove(ref_str)
@@ -1926,10 +1953,25 @@ fn SchemaCompiler::flatten_allof_inner(
           for sub in arr {
             match self.flatten_allof(sub, visiting_refs, out_branches, false) {
               Ok(_) => ()
-              Err(e) => return Err(e)
+              Err(e) =>
+                if self.last_err_unsatisfiable {
+                  self.last_err_unsatisfiable = false
+                  if unsat_err is None {
+                    unsat_err = Some(e)
+                  }
+                } else {
+                  return Err(e)
+                }
             }
           }
         Some(_) => return Err(UnsupportedSchema("'allOf' must be an array"))
+        None => ()
+      }
+      match unsat_err {
+        Some(e) => {
+          self.last_err_unsatisfiable = true
+          return Err(e)
+        }
         None => ()
       }
       let sibling : Map[String, Json] = Map([])
@@ -2184,6 +2226,7 @@ fn validate_json_against_schema(
   visiting : Map[String, Bool],
   depth : Int32,
   work_steps : Ref[Int32],
+  match_cache : CandidateMatchCache,
 ) -> Result[Bool, SchemaError] {
   work_steps.val += 1
   if work_steps.val > max_schema_compile_steps {
@@ -2228,6 +2271,7 @@ fn validate_json_against_schema(
           visiting,
           depth + 1,
           work_steps,
+          match_cache,
         ) {
         Ok(res) => {
           visiting.remove(ref_str)
@@ -2256,6 +2300,7 @@ fn validate_json_against_schema(
             visiting,
             depth + 1,
             work_steps,
+            match_cache,
           ) {
           Ok(true) => ()
           Ok(false) => return Ok(false)
@@ -2312,6 +2357,7 @@ fn validate_json_against_schema(
             visiting,
             depth + 1,
             work_steps,
+            match_cache,
           ) {
           Ok(true) => {
             any_ok = true
@@ -2343,6 +2389,7 @@ fn validate_json_against_schema(
             visiting,
             depth + 1,
             work_steps,
+            match_cache,
           ) {
           Ok(true) => hit += 1
           Ok(false) => ()
@@ -2399,16 +2446,32 @@ fn validate_json_against_schema(
         None => ()
         Some(String(fmt)) =>
           if is_enforced_format(fmt) {
-            let fmt_doc : Map[String, Json] = Map([
-              ("type", Json::string("string")),
-              ("format", Json::string(fmt)),
-            ])
-            let cg = match
-              compile_json_schema(Json::object(fmt_doc).stringify()) {
+            let cg_res = match match_cache.format_cache.get(fmt) {
+              Some(cached) => cached
+              None => {
+                let fmt_doc : Map[String, Json] = Map([
+                  ("type", Json::string("string")),
+                  ("format", Json::string(fmt)),
+                ])
+                let compiled = compile_json_schema(
+                  Json::object(fmt_doc).stringify(),
+                )
+                if match_cache.format_cache.length() < 64 {
+                  match_cache.format_cache[fmt] = compiled
+                }
+                compiled
+              }
+            }
+            let cg = match cg_res {
               Ok(c) => c
               Err(e) => return Err(e)
             }
-            if !cg.matches(val.stringify()) {
+            let val_s = val.stringify()
+            work_steps.val += 1 + val_s.length() / 16
+            if work_steps.val > max_schema_compile_steps {
+              return Err(schema_step_budget_err())
+            }
+            if !cg.matches(val_s) {
               return Ok(false)
             }
           }
@@ -2417,16 +2480,51 @@ fn validate_json_against_schema(
       match m.get("pattern") {
         None => ()
         Some(String(pat)) => {
-          let pat_doc : Map[String, Json] = Map([
-            ("type", Json::string("string")),
-            ("pattern", Json::string(pat)),
-          ])
-          let cg = match
-            compile_json_schema(Json::object(pat_doc).stringify()) {
+          let cg_res = match match_cache.pattern_cache.get(pat) {
+            Some(cached) => cached
+            None => {
+              let pat_steps : Ref[Int32] = { val: 0, }
+              let compiled : Result[CompiledGrammar, SchemaError] = match
+                regex_to_expr_counted(pat, json_string=true, pat_steps) {
+                Err(re) => Err(UnsupportedSchema("regex pattern error: \{re}"))
+                Ok(expr) => {
+                  work_steps.val += 1 + pat_steps.val
+                  if work_steps.val > max_schema_compile_steps {
+                    Err(schema_step_budget_err())
+                  } else {
+                    let gbnf = "root ::= ws \"\\\"\" (\{expr.to_gbnf()}) \"\\\"\" ws\nws ::= [ \\t\\n\\r]*"
+                    match compile(gbnf) {
+                      Ok(c) =>
+                        if GrammarState::new(c).stack_limit_exceeded() {
+                          Err(
+                            UnsupportedSchema(
+                              "compiled Layer 1 grammar exceeds initial active-stack limit (\{max_active_stacks})",
+                            ),
+                          )
+                        } else {
+                          Ok(c)
+                        }
+                      Err(e) => Err(CompileFailure(e))
+                    }
+                  }
+                }
+              }
+              if match_cache.pattern_cache.length() < 64 {
+                match_cache.pattern_cache[pat] = compiled
+              }
+              compiled
+            }
+          }
+          let cg = match cg_res {
             Ok(c) => c
             Err(e) => return Err(e)
           }
-          if !cg.matches(val.stringify()) {
+          let val_s = val.stringify()
+          work_steps.val += 1 + val_s.length() / 16
+          if work_steps.val > max_schema_compile_steps {
+            return Err(schema_step_budget_err())
+          }
+          if !cg.matches(val_s) {
             return Ok(false)
           }
         }
@@ -2524,6 +2622,7 @@ fn validate_json_against_schema(
                 Map([]),
                 depth + 1,
                 work_steps,
+                match_cache,
               ) {
               Ok(true) => ()
               Ok(false) => return Ok(false)
@@ -2578,6 +2677,7 @@ fn validate_json_against_schema(
                   Map([]),
                   depth + 1,
                   work_steps,
+                  match_cache,
                 ) {
                 Ok(true) => ()
                 Ok(false) => all_ok = false
@@ -2596,6 +2696,7 @@ fn validate_json_against_schema(
                       Map([]),
                       depth + 1,
                       work_steps,
+                      match_cache,
                     ) {
                     Ok(true) => ()
                     Ok(false) => all_ok = false
@@ -2687,6 +2788,7 @@ fn validate_candidate_against_merged(
   hi_bound : NumBound?,
   start_depth : Int32,
   work_steps : Ref[Int32],
+  match_cache : CandidateMatchCache,
 ) -> Result[Bool, SchemaError] {
   if !json_type_matches_mask(cand, type_mask) {
     return Ok(false)
@@ -2722,6 +2824,7 @@ fn validate_candidate_against_merged(
     Map([]),
     start_depth,
     work_steps,
+    match_cache,
   )
 }
 
@@ -3315,6 +3418,7 @@ fn SchemaCompiler::compile_allof(
           hi_bound,
           self.depth,
           self.work_steps,
+          self.match_cache,
         ) {
         Ok(true) => {
           if !check_doc_verified {
@@ -3342,7 +3446,7 @@ fn SchemaCompiler::compile_allof(
       )
     }
     if valid_cands.length() == 1 {
-      let lit = match json_value_to_gbnf(valid_cands[0], self, 0) {
+      let lit = match json_value_to_gbnf(valid_cands[0], self, self.depth) {
         Ok(s) => s
         Err(e) => return Err(e)
       }
@@ -3353,7 +3457,7 @@ fn SchemaCompiler::compile_allof(
       if i > 0 {
         buf.write_string(" | ")
       }
-      let lit = match json_value_to_gbnf(valid_cands[i], self, 0) {
+      let lit = match json_value_to_gbnf(valid_cands[i], self, self.depth) {
         Ok(s) => s
         Err(e) => return Err(e)
       }
@@ -3472,6 +3576,7 @@ fn SchemaCompiler::compile_object_or_type(
             visiting,
             self.depth,
             self.work_steps,
+            self.match_cache,
           ) {
           Ok(true) => ()
           Ok(false) =>
@@ -3481,7 +3586,7 @@ fn SchemaCompiler::compile_object_or_type(
           Err(e) => return Err(e)
         }
       }
-      let lit = match json_value_to_gbnf(val, self, 0) {
+      let lit = match json_value_to_gbnf(val, self, self.depth) {
         Ok(s) => s
         Err(e) => return Err(e)
       }
@@ -3513,6 +3618,7 @@ fn SchemaCompiler::compile_object_or_type(
               visiting,
               self.depth,
               self.work_steps,
+              self.match_cache,
             ) {
             Ok(ok) => ok
             Err(e) => return Err(e)
@@ -3541,7 +3647,7 @@ fn SchemaCompiler::compile_object_or_type(
         if i > 0 {
           buf.write_string(" | ")
         }
-        let lit = match json_value_to_gbnf(valid_vals[i], self, 0) {
+        let lit = match json_value_to_gbnf(valid_vals[i], self, self.depth) {
           Ok(s) => s
           Err(e) => return Err(e)
         }
@@ -3791,8 +3897,9 @@ fn SchemaCompiler::compile_node_inner(
 }
 
 ///|
-/// Compile a JSON Schema document string into canonical GBNF grammar text.
-pub fn json_schema_to_gbnf(schema_str : String) -> Result[String, SchemaError] {
+fn compile_json_schema_with_gbnf(
+  schema_str : String,
+) -> Result[(String, CompiledGrammar), SchemaError] {
   let doc = match parse_json_exact(schema_str) {
     Ok(d) => d
     Err(e) => return Err(InvalidJson(e))
@@ -3802,7 +3909,28 @@ pub fn json_schema_to_gbnf(schema_str : String) -> Result[String, SchemaError] {
     Ok(e) => e
     Err(err) => return Err(err)
   }
-  Ok(compiler.assemble_gbnf(root_expr))
+  let gbnf = compiler.assemble_gbnf(root_expr)
+  let cg = match compile(gbnf) {
+    Ok(c) => c
+    Err(e) => return Err(CompileFailure(e))
+  }
+  if GrammarState::new(cg).stack_limit_exceeded() {
+    return Err(
+      UnsupportedSchema(
+        "compiled Layer 1 grammar exceeds initial active-stack limit (\{max_active_stacks})",
+      ),
+    )
+  }
+  Ok((gbnf, cg))
+}
+
+///|
+/// Compile a JSON Schema document string into canonical GBNF grammar text.
+pub fn json_schema_to_gbnf(schema_str : String) -> Result[String, SchemaError] {
+  match compile_json_schema_with_gbnf(schema_str) {
+    Ok((gbnf, _)) => Ok(gbnf)
+    Err(err) => Err(err)
+  }
 }
 
 ///|
@@ -3810,12 +3938,8 @@ pub fn json_schema_to_gbnf(schema_str : String) -> Result[String, SchemaError] {
 pub fn compile_json_schema(
   schema_str : String,
 ) -> Result[CompiledGrammar, SchemaError] {
-  let gbnf = match json_schema_to_gbnf(schema_str) {
-    Ok(g) => g
-    Err(err) => return Err(err)
-  }
-  match compile(gbnf) {
-    Ok(cg) => Ok(cg)
-    Err(e) => Err(CompileFailure(e))
+  match compile_json_schema_with_gbnf(schema_str) {
+    Ok((_, cg)) => Ok(cg)
+    Err(err) => Err(err)
   }
 }

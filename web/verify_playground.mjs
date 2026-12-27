@@ -582,7 +582,7 @@ async function runSuiteA(bridge) {
   assert.equal(bigArrStep.is_complete, true);
   assert.ok(bigArrMs < 5000, `10k-element array took too long: ${bigArrMs.toFixed(1)}ms`);
 
-  // Regression R8: 12,000 optional end-anchored regex groups, 2,048-enum oneOf, 8k depReq, 16k string, 4k maxContains, depth-64 oneOf, maxItems:0 diagnostics
+  // Regression R8: 12,000 optional end-anchored regex groups, 2,048-enum oneOf, 4k depReq, 16k string, 4k maxContains, maxItems:0 diagnostics
   const r8OptRegex = JSON.stringify({
     type: "string",
     pattern: "^b" + "(?:a$)?".repeat(12000) + "$",
@@ -660,6 +660,83 @@ async function runSuiteA(bridge) {
     bridge.compile_schema_playground('{"type":"array","items":42,"maxItems":0}'),
   );
   assert.equal(r8BadMax0.ok, false);
+
+  // Regression R9: dynamicAnchor uniqueItems closure, 4096-enum stack fallback, 4097 non-BMP escapes, cached enum+pattern, 2048 contains+enum
+  const r9DynUniq = JSON.stringify({
+    $dynamicAnchor: "node",
+    type: "array",
+    maxItems: 1,
+    items: { type: "array", uniqueItems: true },
+  });
+  const r9DynStep = JSON.parse(
+    bridge.step_decode_playground(
+      r9DynUniq,
+      "schema_layer2",
+      "[[1,1",
+      JSON.stringify(["<eos>", "]", " ", ",", "0]]", "]]"]),
+    ),
+  );
+  assert.deepEqual(r9DynStep.allowed_token_ids, [4]);
+
+  const r9Enum4096 = JSON.stringify({
+    enum: Array.from({ length: 4096 }, (_, i) => i),
+  });
+  const r9EnumComp = JSON.parse(bridge.compile_schema_playground(r9Enum4096));
+  assert.equal(r9EnumComp.ok, false);
+  assert.equal(r9EnumComp.layer2_supported, true);
+  const r9EnumStep = JSON.parse(
+    bridge.step_decode_playground(r9Enum4096, "schema_canonical", "0", '["<eos>"]'),
+  );
+  assert.equal(r9EnumStep.ok, true);
+  assert.equal(r9EnumStep.accepted, true);
+  assert.equal(r9EnumStep.is_complete, true);
+
+  const r9Nbmp = JSON.stringify({
+    type: "string",
+    pattern:
+      "^[" +
+      Array.from({ length: 4097 }, (_, i) => String.fromCodePoint(0x10000 + 2 * i)).join("") +
+      "]$",
+  });
+  const r9NbmpRaw = JSON.parse(
+    bridge.step_decode_playground(
+      r9Nbmp,
+      "schema_canonical",
+      JSON.stringify(String.fromCodePoint(0x10000)),
+      '["<eos>"]',
+    ),
+  );
+  const r9NbmpEsc = JSON.parse(
+    bridge.step_decode_playground(r9Nbmp, "schema_canonical", '"\\uD800\\uDC00"', '["<eos>"]'),
+  );
+  assert.equal(r9NbmpRaw.is_complete, true);
+  assert.equal(r9NbmpEsc.is_complete, true);
+
+  const r9EnumPat = JSON.stringify({
+    type: "string",
+    enum: Array.from({ length: 512 }, (_, i) => `x${i}`),
+    pattern: "^x|^" + "a".repeat(512) + "$",
+  });
+  const tEp0 = performance.now();
+  const r9EpRes = JSON.parse(bridge.compile_schema_playground(r9EnumPat));
+  assert.equal(r9EpRes.ok, true);
+  assert.ok(performance.now() - tEp0 < 5000);
+
+  const r9ContEnum = JSON.stringify({
+    type: "array",
+    contains: { enum: Array.from({ length: 2048 }, (_, i) => i) },
+    minContains: 0,
+    maxContains: 2048,
+  });
+  const r9ContText = JSON.stringify(Array.from({ length: 2048 }, (_, i) => i + 2048));
+  const tCe0 = performance.now();
+  const r9CeStep = JSON.parse(
+    bridge.step_decode_playground(r9ContEnum, "schema_layer2", r9ContText, '["<eos>"]'),
+  );
+  assert.equal(r9CeStep.ok, true);
+  assert.equal(r9CeStep.accepted, true);
+  assert.equal(r9CeStep.is_complete, true);
+  assert.ok(performance.now() - tCe0 < 5000);
 
   // Regression R5: EvaluationLimit in Playground step_decode_playground populates eos_block_reason & layer2_error
   const selfRefStep = JSON.parse(

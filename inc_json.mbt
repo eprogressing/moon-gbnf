@@ -1702,27 +1702,45 @@ fn IncJsonState::arr_contains_count_update(
 
 ///|
 /// Internal O(1) reversible duplicate check/insertion for `uniqueItems: true` on an
-/// open `ArrFrame` at `arr_path`. Returns `Some(true)` if inserted (unique), `Some(false)`
-/// if already present (duplicate), or `None` if the array frame was already popped.
+/// open (or just-popped during the same closing `]` character) `ArrFrame` at `arr_path`.
+/// Returns `Some(true)` if unique, `Some(false)` if duplicate, or `None` if unavailable.
 fn IncJsonState::arr_unique_key_insert(
   self : IncJsonState,
   arr_path : Array[PathSeg],
   key : String,
 ) -> Bool? {
   let idx = arr_path.length()
-  if idx >= self.stack.length() {
-    return None
+  if idx < self.stack.length() {
+    return match self.stack[idx] {
+      ArrFrame(_, _, _, unique_keys) =>
+        if unique_keys.contains(key) {
+          Some(false)
+        } else {
+          self.record_undo(RemoveArrUniqueKey(idx, key))
+          unique_keys[key] = true
+          Some(true)
+        }
+      _ => None
+    }
   }
-  match self.stack[idx] {
-    ArrFrame(_, _, _, unique_keys) =>
-      if unique_keys.contains(key) {
-        Some(false)
-      } else {
-        self.record_undo(RemoveArrUniqueKey(idx, key))
-        unique_keys[key] = true
-        Some(true)
+  // If `]` closed a number AND popped this array frame in the same `accept_char(']')`,
+  // inspect the just-popped `ArrFrame` stored in `undo_ops` (without mutating it, so
+  // rollback restores it untouched and closing frames with `$dynamicAnchor` still prune).
+  match self.undo_ops {
+    Some(ops) => {
+      let mut i = ops.length() - 1
+      let min_i = if ops.length() > 8 { ops.length() - 8 } else { 0 }
+      while i >= min_i {
+        match ops[i] {
+          PushStack(ArrFrame(_, _, _, unique_keys)) =>
+            return Some(!unique_keys.contains(key))
+          _ => ()
+        }
+        i -= 1
       }
-    _ => None
+      None
+    }
+    None => None
   }
 }
 

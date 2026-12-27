@@ -69,6 +69,12 @@ struct Draft202012Validator {
   format_assertion : Bool
   eval_steps : Ref[Int32]
   regex_cache : Map[String, Result[EcmaRegex, String]]
+  enum_cache : Map[String, Map[String, Bool]]
+}
+
+///|
+fn Draft202012Validator::last_eval_steps(self : Draft202012Validator) -> Int32 {
+  self.eval_steps.val
 }
 
 ///|
@@ -457,6 +463,7 @@ pub fn Draft202012Validator::new(
     format_assertion,
     eval_steps: { val: 0, },
     regex_cache: Map([]),
+    enum_cache: Map([]),
   })
 }
 
@@ -524,6 +531,7 @@ fn Draft202012Validator::validate_subschema(
   subschema : Json,
   val : Json,
   base_uri : String,
+  schema_ptr~ : String = "",
 ) -> Result[Draft202012Result, Draft202012Error] {
   let norm_base = strip_empty_fragment(base_uri)
   let reg = self.registry()
@@ -574,7 +582,7 @@ fn Draft202012Validator::validate_subschema(
   self.eval_steps.val = 0
   match
     self.eval_schema(
-      subschema, val, "", "", res, vocab, dynamic_scope, is_res_root, 0,
+      subschema, val, "", schema_ptr, res, vocab, dynamic_scope, is_res_root, 0,
     ) {
     Ok(ev) => Ok({ valid: ev.valid, errors: ev.errors, })
     Err(e) => Err(e)
@@ -1566,25 +1574,69 @@ fn Draft202012Validator::eval_schema_object(
     match obj.get("enum") {
       Some(Array(allowed)) => {
         let mut found = false
-        for candidate in allowed {
+        if allowed.length() >= 16 && schema_ptr.length() > 0 {
+          let cache_key = "\{active_res.canonical_uri}\u0000\{schema_ptr}"
+          let enum_set = match self.enum_cache.get(cache_key) {
+            Some(cached) => cached
+            None => {
+              let built : Map[String, Bool] = Map([])
+              for candidate in allowed {
+                match
+                  json_canonical_key_budgeted(
+                    candidate,
+                    self.eval_steps,
+                    draft2020_max_eval_steps,
+                  ) {
+                  Ok(ck) => built[ck] = true
+                  Err(_) =>
+                    return Err(
+                      EvaluationLimit(
+                        "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+                      ),
+                    )
+                }
+              }
+              if self.enum_cache.length() < 128 {
+                self.enum_cache[cache_key] = built
+              }
+              built
+            }
+          }
           match
-            json_deep_equal_budgeted(
+            json_canonical_key_budgeted(
               val,
-              candidate,
               self.eval_steps,
               draft2020_max_eval_steps,
             ) {
-            Ok(true) => {
-              found = true
-              break
-            }
-            Ok(false) => ()
+            Ok(vk) => found = enum_set.contains(vk)
             Err(_) =>
               return Err(
                 EvaluationLimit(
                   "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
                 ),
               )
+          }
+        } else {
+          for candidate in allowed {
+            match
+              json_deep_equal_budgeted(
+                val,
+                candidate,
+                self.eval_steps,
+                draft2020_max_eval_steps,
+              ) {
+              Ok(true) => {
+                found = true
+                break
+              }
+              Ok(false) => ()
+              Err(_) =>
+                return Err(
+                  EvaluationLimit(
+                    "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+                  ),
+                )
+            }
           }
         }
         if !found {

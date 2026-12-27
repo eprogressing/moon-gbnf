@@ -24,6 +24,13 @@ pub impl Show for DecoderMode with fn output(self, logger) {
 }
 
 ///|
+/// Cumulative step budget for speculative Layer 2 mid-stream subschema pruning.
+/// Once reached on an accepted prefix, further mid-stream subschema checks safely
+/// defer to final `RootClosed` Draft 2020-12 validation (which always enforces
+/// `draft2020_max_eval_steps` and gates `<eos>`).
+let max_layer2_prune_steps : Int32 = 100_000
+
+///|
 /// Unified dual-layer JSON Schema constrained decoder supporting zero-FFI incremental
 /// token masking, beam-search cloning, transactional rollback, and full Draft 2020-12 semantics.
 struct SchemaDecoder {
@@ -37,6 +44,7 @@ struct SchemaDecoder {
   initial_dead : Bool
   mut dead : Bool
   mut last_err : String?
+  mut prune_eval_steps : Int32
   root_must_hold : Array[(Json, String)]
   must_hold_cache : Map[String, Array[(Json, String)]]
   mut last_mh_path : Array[PathSeg]?
@@ -391,6 +399,7 @@ pub fn SchemaDecoder::new(
           initial_dead: false,
           dead: false,
           last_err: None,
+          prune_eval_steps: 0,
           root_must_hold: [],
           must_hold_cache: Map([]),
           last_mh_path: None,
@@ -441,6 +450,7 @@ pub fn SchemaDecoder::new(
     initial_dead: is_false_root,
     dead: is_false_root,
     last_err: None,
+    prune_eval_steps: 0,
     root_must_hold,
     must_hold_cache: Map([]),
     last_mh_path: None,
@@ -505,9 +515,29 @@ fn effective_base_uri_for_schema(
 }
 
 ///|
+/// Return `true` iff `schema` imposes zero unconditional validation or applicator
+/// constraints (`true`, `{}`, or annotation-only objects without `$ref`/`allOf`).
+fn is_noop_must_hold_schema(schema : Json) -> Bool {
+  match schema {
+    True => true
+    Object(obj) => {
+      let mut has_effective = false
+      obj.each(fn(k, _) {
+        if !is_annotation_keyword(k) {
+          has_effective = true
+        }
+      })
+      !has_effective
+    }
+    _ => false
+  }
+}
+
+///|
 /// Expand all unconditionally applicable schemas from `seeds` by following `$ref`
 /// and `allOf` (never disjunctive/conditional combinators such as `anyOf`/`oneOf`/`not`/`if`),
-/// using `(eff_base, ref_str)` cycle tracking instead of serializing schemas.
+/// using `(eff_base, ref_str)` cycle tracking instead of serializing schemas and skipping
+/// pure no-op/empty schemas so they cannot crowd out downstream constraints.
 fn expand_unconditional_schemas(
   validator : Draft202012Validator,
   seeds : Array[(Json, String, Bool)],
@@ -521,9 +551,13 @@ fn expand_unconditional_schemas(
   }
   let mut idx = 0
   let max_nodes : Int32 = 128
-  while idx < work.length() && out.length() < max_nodes {
+  let max_work : Int32 = 1024
+  while idx < work.length() && out.length() < max_nodes && idx < max_work {
     let (schema, raw_base, is_res_root) = work[idx]
     idx += 1
+    if is_noop_must_hold_schema(schema) {
+      continue
+    }
     let eff_base = effective_base_uri_for_schema(
       reg, schema, raw_base, is_res_root,
     )
@@ -715,17 +749,38 @@ fn append_path_seg(parent : Array[PathSeg], seg : PathSeg) -> Array[PathSeg] {
 }
 
 ///|
-/// Validate `val` against every `(schema, base_uri)` pair in `schemas`.
+/// Validate `val` against every `(schema, base_uri)` pair in `schemas`, charging
+/// cumulative mid-stream pruning steps against `max_layer2_prune_steps` (and safely
+/// deferring to final `RootClosed` validation once the mid-stream budget is reached).
 fn SchemaDecoder::validate_must_hold(
   self : SchemaDecoder,
   schemas : Array[(Json, String)],
   val : Json,
+  prune_steps : Ref[Int32],
+  ptr_prefix : String,
 ) -> Result[Unit, String] {
-  for pair in schemas {
-    let (schema, base_uri) = pair
-    match self.validator.validate_subschema(schema, val, base_uri) {
-      Ok(res) => if !res.valid { return Err(format_validation_failure(res)) }
-      Err(e) => return Err("\{e}")
+  for i = 0; i < schemas.length(); i = i + 1 {
+    if prune_steps.val >= max_layer2_prune_steps {
+      return Ok(())
+    }
+    let (schema, base_uri) = schemas[i]
+    match
+      self.validator.validate_subschema(
+        schema,
+        val,
+        base_uri,
+        schema_ptr="\{ptr_prefix}#\{i}",
+      ) {
+      Ok(res) => {
+        prune_steps.val += self.validator.last_eval_steps()
+        if !res.valid {
+          return Err(format_validation_failure(res))
+        }
+      }
+      Err(e) => {
+        prune_steps.val += self.validator.last_eval_steps()
+        return Err("\{e}")
+      }
     }
   }
   Ok(())
@@ -739,6 +794,7 @@ fn SchemaDecoder::check_events(
   self : SchemaDecoder,
   inc : IncJsonState,
   events : Array[IncJsonEvent],
+  prune_steps : Ref[Int32],
 ) -> Result[Unit, String] {
   for ev in events {
     match ev {
@@ -827,7 +883,8 @@ fn SchemaDecoder::check_events(
                 }
               }
               if vocab.applicator {
-                if !self.has_dynamic_ref {
+                if !self.has_dynamic_ref &&
+                  prune_steps.val < max_layer2_prune_steps {
                   match obj.get("propertyNames") {
                     Some(prop_names_schema) =>
                       match
@@ -835,14 +892,20 @@ fn SchemaDecoder::check_events(
                           prop_names_schema,
                           Json::string(key),
                           base_uri,
+                          schema_ptr="__l2_propnames:\{path_cache_key(obj_path)}",
                         ) {
-                        Ok(res) =>
+                        Ok(res) => {
+                          prune_steps.val += self.validator.last_eval_steps()
                           if !res.valid {
                             return Err(
                               "[propertyNames] property name '\{key}' rejected: \{format_validation_failure(res)}",
                             )
                           }
-                        Err(e) => return Err("\{e}")
+                        }
+                        Err(e) => {
+                          prune_steps.val += self.validator.last_eval_steps()
+                          return Err("\{e}")
+                        }
                       }
                     None => ()
                   }
@@ -906,7 +969,13 @@ fn SchemaDecoder::check_events(
             _ => {
               let child_path = append_path_seg(obj_path, PathSeg::Key(key))
               let child_schemas = self.resolve_must_hold(child_path)
-              match self.validate_must_hold(child_schemas, val) {
+              match
+                self.validate_must_hold(
+                  child_schemas,
+                  val,
+                  prune_steps,
+                  "__l2_prop:\{path_cache_key(child_path)}",
+                ) {
                 Ok(_) => ()
                 Err(reason) => return Err(reason)
               }
@@ -953,16 +1022,30 @@ fn SchemaDecoder::check_events(
                   }
                   _ => ()
                 }
-                if !self.has_dynamic_ref && vocab.applicator {
+                if !self.has_dynamic_ref &&
+                  vocab.applicator &&
+                  prune_steps.val < max_layer2_prune_steps {
                   match (obj.get("contains"), obj.get("maxContains")) {
                     (Some(contains_schema), Some(max_c_json)) => {
                       let matched = match
                         self.validator.validate_subschema(
-                          contains_schema, val, base_uri,
+                          contains_schema,
+                          val,
+                          base_uri,
+                          schema_ptr="__l2_contains:\{path_cache_key(arr_path)}:\{slot}",
                         ) {
-                        Ok(res) => res.valid
-                        Err(EvaluationLimit(_) as e) => return Err("\{e}")
-                        Err(_) => false
+                        Ok(res) => {
+                          prune_steps.val += self.validator.last_eval_steps()
+                          res.valid
+                        }
+                        Err(EvaluationLimit(_) as e) => {
+                          prune_steps.val += self.validator.last_eval_steps()
+                          return Err("\{e}")
+                        }
+                        Err(_) => {
+                          prune_steps.val += self.validator.last_eval_steps()
+                          false
+                        }
                       }
                       match
                         inc.arr_contains_count_update(arr_path, slot, matched) {
@@ -992,7 +1075,13 @@ fn SchemaDecoder::check_events(
             _ => {
               let child_path = append_path_seg(arr_path, PathSeg::Index(idx))
               let child_schemas = self.resolve_must_hold(child_path)
-              match self.validate_must_hold(child_schemas, val) {
+              match
+                self.validate_must_hold(
+                  child_schemas,
+                  val,
+                  prune_steps,
+                  "__l2_item:\{path_cache_key(child_path)}",
+                ) {
                 Ok(_) => ()
                 Err(reason) => return Err(reason)
               }
@@ -1004,7 +1093,13 @@ fn SchemaDecoder::check_events(
         // Root object closure is immediately followed by `RootClosed` in the same batch.
         if !self.has_dynamic_ref && obj_path.length() > 0 {
           let schemas = self.resolve_must_hold(obj_path)
-          match self.validate_must_hold(schemas, obj_json) {
+          match
+            self.validate_must_hold(
+              schemas,
+              obj_json,
+              prune_steps,
+              "__l2_obj:\{path_cache_key(obj_path)}",
+            ) {
             Ok(_) => ()
             Err(reason) => return Err(reason)
           }
@@ -1013,7 +1108,13 @@ fn SchemaDecoder::check_events(
         // Root array closure is immediately followed by `RootClosed` in the same batch.
         if !self.has_dynamic_ref && arr_path.length() > 0 {
           let schemas = self.resolve_must_hold(arr_path)
-          match self.validate_must_hold(schemas, arr_json) {
+          match
+            self.validate_must_hold(
+              schemas,
+              arr_json,
+              prune_steps,
+              "__l2_arr:\{path_cache_key(arr_path)}",
+            ) {
             Ok(_) => ()
             Err(reason) => return Err(reason)
           }
@@ -1517,6 +1618,7 @@ fn SchemaDecoder::can_accept_str_inc_only(
     None => return false
   }
   let cp = inc.begin_tx()
+  let tx_steps : Ref[Int32] = { val: self.prune_eval_steps, }
   let mut ok = true
   for c in s {
     match self.check_pre_char_pruning(inc, c) {
@@ -1532,7 +1634,7 @@ fn SchemaDecoder::can_accept_str_inc_only(
         break
       }
       Ok(events) => {
-        match self.check_events(inc, events) {
+        match self.check_events(inc, events, tx_steps) {
           Ok(_) => ()
           Err(_) => {
             ok = false
@@ -1584,6 +1686,7 @@ pub fn SchemaDecoder::accept_char(self : SchemaDecoder, c : Char) -> Bool {
         None => return false
       }
       let cp = inc.begin_tx()
+      let tx_steps : Ref[Int32] = { val: self.prune_eval_steps, }
       match self.check_pre_char_pruning(inc, c) {
         Ok(_) => ()
         Err(reason) => {
@@ -1599,11 +1702,12 @@ pub fn SchemaDecoder::accept_char(self : SchemaDecoder, c : Char) -> Bool {
           false
         }
         Ok(events) =>
-          match self.check_events(inc, events) {
+          match self.check_events(inc, events, tx_steps) {
             Ok(_) =>
               match self.check_post_char_pruning(inc) {
                 Ok(_) => {
                   inc.commit_tx(cp)
+                  self.prune_eval_steps = tx_steps.val
                   self.gbnf_state = gbnf_next
                   self.last_err = None
                   true
@@ -1697,6 +1801,7 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
         None => return false
       }
       let cp = inc.begin_tx()
+      let tx_steps : Ref[Int32] = { val: self.prune_eval_steps, }
       for c in s {
         match self.check_pre_char_pruning(inc, c) {
           Ok(_) => ()
@@ -1713,7 +1818,7 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
             return false
           }
           Ok(events) => {
-            match self.check_events(inc, events) {
+            match self.check_events(inc, events, tx_steps) {
               Ok(_) => ()
               Err(reason) => {
                 inc.rollback_tx(cp)
@@ -1733,6 +1838,7 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
         }
       }
       inc.commit_tx(cp)
+      self.prune_eval_steps = tx_steps.val
       self.gbnf_state = gbnf_next
       self.last_err = None
       true
@@ -1764,13 +1870,14 @@ pub fn SchemaDecoder::can_accept_codepoint(
         None => return false
       }
       let tx = inc.begin_tx()
+      let tx_steps : Ref[Int32] = { val: self.prune_eval_steps, }
       let ok = match self.check_pre_char_pruning(inc, c) {
         Err(_) => false
         Ok(_) =>
           match inc.accept_char(c) {
             Err(_) => false
             Ok(events) =>
-              match self.check_events(inc, events) {
+              match self.check_events(inc, events, tx_steps) {
                 Ok(_) => self.check_post_char_pruning(inc) is Ok(_)
                 Err(_) => false
               }
@@ -1999,6 +2106,7 @@ pub fn SchemaDecoder::clone(self : SchemaDecoder) -> SchemaDecoder {
     initial_dead: self.initial_dead,
     dead: self.dead,
     last_err: self.last_err,
+    prune_eval_steps: self.prune_eval_steps,
     root_must_hold: self.root_must_hold,
     must_hold_cache: self.must_hold_cache,
     last_mh_path: self.last_mh_path,
@@ -2017,6 +2125,7 @@ pub fn SchemaDecoder::reset(self : SchemaDecoder) -> Unit {
   self.raw_buf.clear()
   self.dead = self.initial_dead
   self.last_err = None
+  self.prune_eval_steps = 0
 }
 
 ///|

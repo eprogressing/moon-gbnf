@@ -75,16 +75,25 @@ fn has_non_metadata_siblings(obj : Map[String, Json], primary : String) -> Bool 
 ///|
 /// Dereference pure top-level `$ref` chains (without non-metadata sibling constraints)
 /// so sibling keywords are never silently discarded during Draft 2020-12 analysis.
+/// Enforces the shared `max_schema_compile_depth` and `max_schema_compile_steps` limits
+/// and returns `(resolved_node, resulting_depth)`.
 fn resolve_schema_node(
   node : Json,
   root_doc : Json,
-  max_depth : Int32,
+  start_depth : Int32,
   work_steps : Ref[Int32],
-) -> Result[Json, SchemaError] {
+) -> Result[(Json, Int32), SchemaError] {
   let mut cur = node
   let visited : Map[String, Bool] = Map([])
-  let mut depth = 0
-  while depth < max_depth {
+  let mut depth = start_depth
+  while true {
+    if depth >= max_schema_compile_depth {
+      return Err(
+        UnsupportedSchema(
+          "maximum Layer 1 schema nesting depth (\{max_schema_compile_depth}) exceeded",
+        ),
+      )
+    }
     work_steps.val += 1
     if work_steps.val > max_schema_compile_steps {
       return Err(
@@ -98,10 +107,10 @@ fn resolve_schema_node(
         match m.get("$ref") {
           Some(String(ref_str)) => {
             if has_non_metadata_siblings(m, "$ref") {
-              return Ok(cur)
+              return Ok((cur, depth))
             }
             if visited.contains(ref_str) {
-              return Ok(cur)
+              return Ok((cur, depth))
             }
             visited[ref_str] = true
             match resolve_json_pointer(root_doc, ref_str) {
@@ -112,12 +121,12 @@ fn resolve_schema_node(
               Err(e) => return Err(e)
             }
           }
-          _ => return Ok(cur)
+          _ => return Ok((cur, depth))
         }
-      _ => return Ok(cur)
+      _ => return Ok((cur, depth))
     }
   }
-  Ok(cur)
+  Ok((cur, depth))
 }
 
 ///|
@@ -127,9 +136,10 @@ fn resolve_schema_node(
 fn extract_pure_int_interval(
   node : Json,
   root_doc : Json,
+  depth : Int32,
   work_steps : Ref[Int32],
 ) -> Result[(Int64?, Int64?)?, SchemaError] {
-  extract_pure_int_interval_inner(node, root_doc, Map([]), 0, work_steps)
+  extract_pure_int_interval_inner(node, root_doc, Map([]), depth, work_steps)
 }
 
 ///|
@@ -148,10 +158,15 @@ fn extract_pure_int_interval_inner(
       ),
     )
   }
-  if depth > 16 {
-    return Ok(None)
+  if depth >= max_schema_compile_depth {
+    return Err(
+      UnsupportedSchema(
+        "maximum Layer 1 schema nesting depth (\{max_schema_compile_depth}) exceeded",
+      ),
+    )
   }
-  let resolved = match resolve_schema_node(node, root_doc, 16, work_steps) {
+  let (resolved, next_depth) = match
+    resolve_schema_node(node, root_doc, depth, work_steps) {
     Ok(r) => r
     Err(e) => return Err(e)
   }
@@ -184,7 +199,7 @@ fn extract_pure_int_interval_inner(
         target,
         root_doc,
         visiting,
-        depth + 1,
+        next_depth + 1,
         work_steps,
       )
       visiting.remove(ref_str)
@@ -287,9 +302,11 @@ fn extract_finite_values(
   root_doc : Json,
   depth : Int32,
   work_steps : Ref[Int32],
+  match_cache : CandidateMatchCache,
   max_items~ : Int32 = 256,
 ) -> Result[Array[Json]?, SchemaError] {
-  let resolved = match resolve_schema_node(node, root_doc, 16, work_steps) {
+  let (resolved, eff_depth) = match
+    resolve_schema_node(node, root_doc, depth, work_steps) {
     Ok(r) => r
     Err(e) => return Err(e)
   }
@@ -303,7 +320,7 @@ fn extract_finite_values(
           let visiting : Map[String, Bool] = Map([])
           match
             validate_json_against_schema(
-              v, resolved, root_doc, visiting, depth, work_steps,
+              v, resolved, root_doc, visiting, eff_depth, work_steps, match_cache,
             ) {
             Ok(true) => return Ok(Some([v]))
             Ok(false) => return Ok(Some([]))
@@ -331,7 +348,7 @@ fn extract_finite_values(
               let visiting : Map[String, Bool] = Map([])
               match
                 validate_json_against_schema(
-                  v, sibling_schema, root_doc, visiting, depth, work_steps,
+                  v, sibling_schema, root_doc, visiting, eff_depth, work_steps, match_cache,
                 ) {
                 Ok(ok) => ok
                 Err(e) => return Err(e)
@@ -368,7 +385,8 @@ fn extract_finite_values(
         }
       }
       // Small bounded integer interval (<= 64 values); use BigInt difference to prevent Int64 overflow.
-      match extract_pure_int_interval(resolved, root_doc, work_steps) {
+      match
+        extract_pure_int_interval(resolved, root_doc, eff_depth, work_steps) {
         Ok(Some((Some(lo), Some(hi)))) =>
           if lo > hi {
             return Ok(Some([]))
@@ -414,6 +432,7 @@ fn SchemaCompiler::try_compile_oneof_finite(
         self.root_doc,
         self.depth,
         self.work_steps,
+        self.match_cache,
         max_items=256,
       ) {
       Err(e) => return Err(e)
@@ -447,6 +466,7 @@ fn SchemaCompiler::try_compile_oneof_finite(
           visiting,
           self.depth,
           self.work_steps,
+          self.match_cache,
         ) {
         Ok(true) => hits += 1
         Ok(false) => ()
@@ -465,7 +485,7 @@ fn SchemaCompiler::try_compile_oneof_finite(
     )
   }
   if survivors.length() == 1 {
-    let lit = match json_value_to_gbnf(survivors[0], self, 0) {
+    let lit = match json_value_to_gbnf(survivors[0], self, self.depth) {
       Ok(s) => s
       Err(e) => return Err(e)
     }
@@ -476,7 +496,7 @@ fn SchemaCompiler::try_compile_oneof_finite(
     if i > 0 {
       buf.write_string(" | ")
     }
-    let lit = match json_value_to_gbnf(survivors[i], self, 0) {
+    let lit = match json_value_to_gbnf(survivors[i], self, self.depth) {
       Ok(s) => s
       Err(e) => return Err(e)
     }
@@ -648,8 +668,8 @@ fn SchemaCompiler::try_compile_oneof_int_intervals(
       Ok(_) => ()
       Err(e) => return Err(e)
     }
-    let resolved = match
-      resolve_schema_node(v, self.root_doc, 16, self.work_steps) {
+    let (resolved, eff_depth) = match
+      resolve_schema_node(v, self.root_doc, self.depth, self.work_steps) {
       Ok(r) => r
       Err(e) => return Err(e)
     }
@@ -657,7 +677,13 @@ fn SchemaCompiler::try_compile_oneof_int_intervals(
       False => continue
       _ => ()
     }
-    match extract_pure_int_interval(resolved, self.root_doc, self.work_steps) {
+    match
+      extract_pure_int_interval(
+        resolved,
+        self.root_doc,
+        eff_depth,
+        self.work_steps,
+      ) {
       Err(e) => return Err(e)
       Ok(None) => return Ok(None)
       Ok(Some((lo, hi))) => {
@@ -771,7 +797,8 @@ fn infer_possible_type_mask(
   if work_steps.val > max_schema_compile_steps || depth > 12 {
     return type_bit_all
   }
-  let resolved = match resolve_schema_node(node, root_doc, 16, work_steps) {
+  let (resolved, _) = match
+    resolve_schema_node(node, root_doc, depth, work_steps) {
     Ok(r) => r
     Err(_) => return type_bit_all
   }
@@ -921,6 +948,7 @@ fn schemas_provably_disjoint(
   base_depth : Int32,
   disjoint_depth : Int32,
   work_steps : Ref[Int32],
+  match_cache : CandidateMatchCache,
 ) -> Result[Bool, SchemaError] {
   work_steps.val += 1
   if work_steps.val > max_schema_compile_steps {
@@ -937,22 +965,30 @@ fn schemas_provably_disjoint(
       ),
     )
   }
-  let ra = match resolve_schema_node(a, root_doc, 16, work_steps) {
+  let (ra, depth_a) = match
+    resolve_schema_node(a, root_doc, eff_depth, work_steps) {
     Ok(r) => r
     Err(e) =>
       return if work_steps.val > max_schema_compile_steps {
         Err(e)
       } else {
-        Ok(false)
+        match e {
+          UnsupportedSchema(msg) if msg.contains("nesting depth") => Err(e)
+          _ => Ok(false)
+        }
       }
   }
-  let rb = match resolve_schema_node(b, root_doc, 16, work_steps) {
+  let (rb, depth_b) = match
+    resolve_schema_node(b, root_doc, eff_depth, work_steps) {
     Ok(r) => r
     Err(e) =>
       return if work_steps.val > max_schema_compile_steps {
         Err(e)
       } else {
-        Ok(false)
+        match e {
+          UnsupportedSchema(msg) if msg.contains("nesting depth") => Err(e)
+          _ => Ok(false)
+        }
       }
   }
   match (ra, rb) {
@@ -975,14 +1011,21 @@ fn schemas_provably_disjoint(
   }
   // 2. Finite branch vs arbitrary branch: check every finite value against the other schema
   match
-    extract_finite_values(ra, root_doc, eff_depth, work_steps, max_items=256) {
+    extract_finite_values(
+      ra,
+      root_doc,
+      depth_a,
+      work_steps,
+      match_cache,
+      max_items=256,
+    ) {
     Ok(Some(vals_a)) => {
       let mut all_rejected = true
       for v in vals_a {
         let visiting : Map[String, Bool] = Map([])
         match
           validate_json_against_schema(
-            v, rb, root_doc, visiting, eff_depth, work_steps,
+            v, rb, root_doc, visiting, depth_b, work_steps, match_cache,
           ) {
           Ok(false) => ()
           Ok(true) => {
@@ -1000,14 +1043,21 @@ fn schemas_provably_disjoint(
     Err(e) => return Err(e)
   }
   match
-    extract_finite_values(rb, root_doc, eff_depth, work_steps, max_items=256) {
+    extract_finite_values(
+      rb,
+      root_doc,
+      depth_b,
+      work_steps,
+      match_cache,
+      max_items=256,
+    ) {
     Ok(Some(vals_b)) => {
       let mut all_rejected = true
       for v in vals_b {
         let visiting : Map[String, Bool] = Map([])
         match
           validate_json_against_schema(
-            v, ra, root_doc, visiting, eff_depth, work_steps,
+            v, ra, root_doc, visiting, depth_a, work_steps, match_cache,
           ) {
           Ok(false) => ()
           Ok(true) => {
@@ -1043,6 +1093,7 @@ fn schemas_provably_disjoint(
               base_depth,
               disjoint_depth + 1,
               work_steps,
+              match_cache,
             ) {
             Ok(true) => return Ok(true)
             Ok(false) => ()
@@ -1064,6 +1115,7 @@ fn schemas_provably_disjoint(
               base_depth,
               disjoint_depth + 1,
               work_steps,
+              match_cache,
             ) {
             Ok(true) => return Ok(true)
             Ok(false) => ()
@@ -1084,6 +1136,7 @@ fn schemas_provably_disjoint(
             base_depth,
             disjoint_depth + 1,
             work_steps,
+            match_cache,
           ) {
           Ok(true) => return Ok(true)
           Ok(false) => ()
@@ -1103,6 +1156,7 @@ fn schemas_provably_disjoint(
             base_depth,
             disjoint_depth + 1,
             work_steps,
+            match_cache,
           ) {
           Ok(true) => return Ok(true)
           Ok(false) => ()
@@ -1124,6 +1178,7 @@ fn schemas_provably_disjoint(
             base_depth,
             disjoint_depth + 1,
             work_steps,
+            match_cache,
           ) {
           Ok(true) => ()
           Ok(false) => {
@@ -1151,6 +1206,7 @@ fn schemas_provably_disjoint(
             base_depth,
             disjoint_depth + 1,
             work_steps,
+            match_cache,
           ) {
           Ok(true) => ()
           Ok(false) => {
@@ -1178,6 +1234,7 @@ fn schemas_provably_disjoint(
             base_depth,
             disjoint_depth + 1,
             work_steps,
+            match_cache,
           ) {
           Ok(true) => ()
           Ok(false) => {
@@ -1205,6 +1262,7 @@ fn schemas_provably_disjoint(
             base_depth,
             disjoint_depth + 1,
             work_steps,
+            match_cache,
           ) {
           Ok(true) => ()
           Ok(false) => {
@@ -1224,9 +1282,10 @@ fn schemas_provably_disjoint(
   if mask_a == type_bit_int && mask_b == type_bit_int {
     match
       (
-        extract_pure_int_interval(ra, root_doc, work_steps),
-        extract_pure_int_interval(rb, root_doc, work_steps),
+        extract_pure_int_interval(ra, root_doc, depth_a, work_steps),
+        extract_pure_int_interval(rb, root_doc, depth_b, work_steps),
       ) {
+      (Err(e), _) | (_, Err(e)) => return Err(e)
       (Ok(Some((alo, ahi))), Ok(Some((blo, bhi)))) => {
         match (ahi, blo) {
           (Some(ah), Some(bl)) if ah < bl => return Ok(true)
@@ -1297,6 +1356,7 @@ fn schemas_provably_disjoint(
                 base_depth,
                 disjoint_depth + 1,
                 work_steps,
+                match_cache,
               ) {
               Ok(true) => found_disjoint = true
               Ok(false) => ()
@@ -1360,8 +1420,8 @@ fn SchemaCompiler::compile_oneof(
   // Filter out trivially unsatisfiable `false` boolean branches.
   let active : Array[Json] = []
   for v in variants {
-    match resolve_schema_node(v, self.root_doc, 16, self.work_steps) {
-      Ok(False) => ()
+    match resolve_schema_node(v, self.root_doc, self.depth, self.work_steps) {
+      Ok((False, _)) => ()
       Ok(_) => active.push(v)
       Err(e) => return Err(e)
     }
@@ -1395,6 +1455,7 @@ fn SchemaCompiler::compile_oneof(
           self.depth,
           0,
           self.work_steps,
+          self.match_cache,
         ) {
         Ok(d) => d
         Err(e) => {
