@@ -1198,3 +1198,200 @@ test "adversarial R7: flat 12000-char regex, oneOf type-mask & sweep-line budget
     is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
   )
 }
+
+///|
+test "adversarial R8: iterative regex RAlt/budget, O(N) finite oneOf/enum, O(1) Layer 2 dependentRequired/string/maxContains/uniqueItems, oneOf depth & maxItems:0 diagnostics" {
+  // 1. R8-P0-01: 12,000 optional end-anchored groups compile cleanly without JS RangeError
+  let rep_opt = StringBuilder()
+  rep_opt.write_string("^b")
+  for _i = 0; _i < 12000; _i = _i + 1 {
+    rep_opt.write_string("(?:a$)?")
+  }
+  rep_opt.write_char('$')
+  let s_opt = "{\"type\":\"string\",\"pattern\":\"\{rep_opt.to_string()}\"}"
+  let cg_opt = @moon-gbnf.compile_json_schema(s_opt).unwrap()
+  assert_true(cg_opt.matches("\"b\""))
+  assert_true(cg_opt.matches("\"ba\""))
+  assert_false(cg_opt.matches("\"baa\""))
+  assert_false(cg_opt.matches("\"a\""))
+
+  // 1b. R8-P0-01 distinct & growing-prefix anchored alternations hit controlled regex budget (no stack overflow)
+  let rep_dag = StringBuilder()
+  rep_dag.write_string("^")
+  for _i = 0; _i < 12000; _i = _i + 1 {
+    rep_dag.write_string("(?:x|a$)")
+  }
+  rep_dag.write_char('$')
+  match
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"string\",\"pattern\":\"\{rep_dag.to_string()}\"}",
+    ) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("budget") || msg.contains("limit"))
+    _ => fail("expected controlled regex complexity budget error")
+  }
+
+  // 2. R8-P1-01: 2,048-value enum inside oneOf & with type sibling compiles in O(N)
+  let enum_buf = StringBuilder()
+  enum_buf.write_string("[")
+  for i = 0; i < 2048; i = i + 1 {
+    if i > 0 {
+      enum_buf.write_char(',')
+    }
+    enum_buf.write_string("\{i}")
+  }
+  enum_buf.write_string("]")
+  let s_oneof_enum = "{\"oneOf\":[{\"enum\":\{enum_buf.to_string()}},{\"type\":\"string\"}]}"
+  let cg_oe = @moon-gbnf.compile_json_schema(s_oneof_enum).unwrap()
+  assert_true(cg_oe.matches("0"))
+  assert_true(cg_oe.matches("2047"))
+  assert_true(cg_oe.matches("\"hi\""))
+  assert_false(cg_oe.matches("2048"))
+
+  let s_enum_typed = "{\"type\":\"integer\",\"enum\":\{enum_buf.to_string()}}"
+  let cg_et = @moon-gbnf.compile_json_schema(s_enum_typed).unwrap()
+  assert_true(cg_et.matches("1024"))
+  assert_false(cg_et.matches("2048"))
+
+  // 3. R8-P1-02A: Large object with dependentRequired + maxProperties runs linearly without schema.stringify or seen_set rebuild
+  let dep_schema = StringBuilder()
+  dep_schema.write_string(
+    "{\"type\":\"object\",\"maxProperties\":2000,\"dependentRequired\":{",
+  )
+  let dep_doc = StringBuilder()
+  dep_doc.write_char('{')
+  for i = 0; i < 2000; i = i + 1 {
+    if i > 0 {
+      dep_schema.write_char(',')
+      dep_doc.write_char(',')
+    }
+    dep_schema.write_string("\"k\{i}\":[\"k0\"]")
+    dep_doc.write_string("\"k\{i}\":0")
+  }
+  dep_schema.write_string("}}")
+  dep_doc.write_char('}')
+  let dec_dep = @moon-gbnf.SchemaDecoder::new(
+    dep_schema.to_string(),
+    force_layer2=true,
+  ).unwrap()
+  assert_true(dec_dep.accept_str(dep_doc.to_string()))
+  assert_true(dec_dep.is_complete())
+
+  // Verify dependentRequired + maxProperties pruning & rollback still enforce violation
+  let dec_dep_fail = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"object\",\"maxProperties\":2,\"dependentRequired\":{\"b\":[\"c\",\"d\"]}}",
+    force_layer2=true,
+  ).unwrap()
+  assert_true(dec_dep_fail.accept_str("{\"a\":1,"))
+  assert_false(dec_dep_fail.accept_str("\"b\""))
+  assert_true(dec_dep_fail.accept_str("\"x\":2}"))
+  assert_true(dec_dep_fail.is_complete())
+
+  // 4. R8-P1-02B: Open string codepoint length tracked in O(1) (incl. UTF-16 surrogate pairs)
+  let dec_str = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"string\",\"maxLength\":5000}",
+    force_layer2=true,
+  ).unwrap()
+  assert_true(dec_str.accept_char('"'))
+  for _i = 0; _i < 4999; _i = _i + 1 {
+    assert_true(dec_str.accept_char('a'))
+  }
+  // Surrogate pair \uD83D\uDE00 counts atomically as 1 codepoint (bringing total to 5000)
+  assert_true(dec_str.accept_str("\\uD83D\\uDE00"))
+  // One more character exceeds maxLength=5000 and rolls back cleanly
+  assert_false(dec_str.accept_char('b'))
+  assert_true(dec_str.accept_char('"'))
+  assert_true(dec_str.is_complete())
+
+  // 5. R8-P1-02C: Incremental maxContains count + rollback + nested single-char `]` closure
+  let dec_mc = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"array\",\"contains\":true,\"maxContains\":2000}",
+    force_layer2=true,
+  ).unwrap()
+  assert_true(dec_mc.accept_char('['))
+  for i = 0; i < 2000; i = i + 1 {
+    if i > 0 {
+      assert_true(dec_mc.accept_char(','))
+    }
+    assert_true(dec_mc.accept_char('0'))
+  }
+  assert_false(dec_mc.accept_str(",0,"))
+  assert_false(dec_mc.accept_str(",0]"))
+  assert_true(dec_mc.accept_char(']'))
+  assert_true(dec_mc.is_complete())
+
+  // Nested array `[[1,1]]` where `]` closes number + inner array simultaneously
+  let dec_mc_nested = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"array\",\"items\":{\"type\":\"array\",\"contains\":{\"const\":1},\"maxContains\":1}}",
+    force_layer2=true,
+  ).unwrap()
+  assert_true(dec_mc_nested.accept_str("[[1,"))
+  assert_false(dec_mc_nested.accept_str("1]"))
+  assert_true(dec_mc_nested.accept_str("2]]"))
+  assert_true(dec_mc_nested.is_complete())
+
+  // 6. Proactive O(N) uniqueItems + exact decimal equality & rollback
+  let dec_uniq = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"array\",\"uniqueItems\":true}",
+    force_layer2=true,
+  ).unwrap()
+  assert_true(dec_uniq.accept_char('['))
+  for i = 0; i < 2000; i = i + 1 {
+    if i > 0 {
+      assert_true(dec_uniq.accept_char(','))
+    }
+    assert_true(dec_uniq.accept_str("\{i}"))
+  }
+  assert_false(dec_uniq.accept_str(",1.0,"))
+  assert_false(dec_uniq.accept_str(",1.0]"))
+  assert_true(dec_uniq.accept_str(",2000]"))
+  assert_true(dec_uniq.is_complete())
+
+  // 7. R8-P2-01: Nested oneOf candidate validation propagates enclosing depth-64 limit
+  let a45_open = StringBuilder()
+  let a45_close = StringBuilder()
+  for _i = 0; _i < 45; _i = _i + 1 {
+    a45_open.write_string("{\"allOf\":[")
+    a45_close.write_string("]}")
+  }
+  let arr30_open = StringBuilder()
+  let arr30_close = StringBuilder()
+  for _i = 0; _i < 30; _i = _i + 1 {
+    arr30_open.write_string("{\"type\":\"array\",\"items\":")
+    arr30_close.write_char('}')
+  }
+  let s_oneof_depth = "\{arr30_open.to_string()}{\"oneOf\":[{\"const\":1,\"allOf\":[\{a45_open.to_string()}true\{a45_close.to_string()}]},{\"const\":2}]}\{arr30_close.to_string()}"
+  match @moon-gbnf.compile_json_schema(s_oneof_depth) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("nesting depth (64)"))
+    _ => fail("expected depth-64 error inside nested oneOf candidate")
+  }
+
+  // 8. R8-P2-02: maxItems:0 preserves malformed items / unresolved $ref diagnostics while emitting 0 unreachable rules
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"array\",\"items\":42,\"maxItems\":0}",
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/missing\"},\"maxItems\":0}",
+    )
+    is Err(@moon-gbnf.SchemaError::InvalidRef(_)),
+  )
+  let g_max0_false = @moon-gbnf.json_schema_to_gbnf(
+    "{\"type\":\"array\",\"items\":false,\"maxItems\":0}",
+  ).unwrap()
+  assert_eq(
+    @moon-gbnf.parse(g_max0_false).unwrap().validate().issues.length(),
+    0,
+  )
+  let g_max0_self = @moon-gbnf.json_schema_to_gbnf(
+    "{\"type\":\"array\",\"items\":{\"$ref\":\"#\"},\"maxItems\":0}",
+  ).unwrap()
+  assert_eq(
+    @moon-gbnf.parse(g_max0_self).unwrap().validate().issues.length(),
+    0,
+  )
+}

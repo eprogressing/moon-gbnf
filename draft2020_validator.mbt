@@ -1535,14 +1535,29 @@ fn Draft202012Validator::eval_schema_object(
     // `const`
     match obj.get("const") {
       Some(expected) =>
-        if !json_deep_equal(val, expected) {
-          all_valid = false
-          errors.push({
-            instance_path,
-            schema_path: schema_loc(schema_ptr, "const"),
-            keyword: "const",
-            message: "instance does not equal const value",
-          })
+        match
+          json_deep_equal_budgeted(
+            val,
+            expected,
+            self.eval_steps,
+            draft2020_max_eval_steps,
+          ) {
+          Ok(true) => ()
+          Ok(false) => {
+            all_valid = false
+            errors.push({
+              instance_path,
+              schema_path: schema_loc(schema_ptr, "const"),
+              keyword: "const",
+              message: "instance does not equal const value",
+            })
+          }
+          Err(_) =>
+            return Err(
+              EvaluationLimit(
+                "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+              ),
+            )
         }
       None => ()
     }
@@ -1552,9 +1567,24 @@ fn Draft202012Validator::eval_schema_object(
       Some(Array(allowed)) => {
         let mut found = false
         for candidate in allowed {
-          if json_deep_equal(val, candidate) {
-            found = true
-            break
+          match
+            json_deep_equal_budgeted(
+              val,
+              candidate,
+              self.eval_steps,
+              draft2020_max_eval_steps,
+            ) {
+            Ok(true) => {
+              found = true
+              break
+            }
+            Ok(false) => ()
+            Err(_) =>
+              return Err(
+                EvaluationLimit(
+                  "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+                ),
+              )
           }
         }
         if !found {
@@ -1781,12 +1811,26 @@ fn Draft202012Validator::eval_schema_object(
         match obj.get("uniqueItems") {
           Some(True) => {
             let mut has_dup = false
+            let seen_keys : Map[String, Bool] = Map([])
             for i = 0; i < len && !has_dup; i = i + 1 {
-              for j = i + 1; j < len; j = j + 1 {
-                if json_deep_equal(arr[i], arr[j]) {
-                  has_dup = true
-                  break
-                }
+              match
+                json_canonical_key_budgeted(
+                  arr[i],
+                  self.eval_steps,
+                  draft2020_max_eval_steps,
+                ) {
+                Ok(key) =>
+                  if seen_keys.contains(key) {
+                    has_dup = true
+                  } else {
+                    seen_keys[key] = true
+                  }
+                Err(_) =>
+                  return Err(
+                    EvaluationLimit(
+                      "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+                    ),
+                  )
               }
             }
             if has_dup {

@@ -469,3 +469,169 @@ fn json_deep_equal(a : Json, b : Json) -> Bool {
   }
   true
 }
+
+///|
+/// Budgeted variant of `json_deep_equal` charging every compared JSON node pair
+/// against `steps` (returning `Err(())` immediately if `steps.val > max_steps`).
+fn json_deep_equal_budgeted(
+  a : Json,
+  b : Json,
+  steps : Ref[Int32],
+  max_steps : Int32,
+) -> Result[Bool, Unit] {
+  let work : Array[(Json, Json)] = [(a, b)]
+  while work.length() > 0 {
+    steps.val += 1
+    if steps.val > max_steps {
+      return Err(())
+    }
+    let (lhs, rhs) = match work.pop() {
+      Some(pair) => pair
+      None => break
+    }
+    match (lhs, rhs) {
+      (Null, Null) | (True, True) | (False, False) => ()
+      (String(sa), String(sb)) => if sa != sb { return Ok(false) }
+      (Number(na, repr=ra), Number(nb, repr=rb)) => {
+        let eq = match
+          (dec_from_json_number(na, ra), dec_from_json_number(nb, rb)) {
+          (Some(da), Some(db)) => da.eq(db)
+          _ => na == nb
+        }
+        if !eq {
+          return Ok(false)
+        }
+      }
+      (Array(aa), Array(ab)) => {
+        if aa.length() != ab.length() {
+          return Ok(false)
+        }
+        for i = 0; i < aa.length(); i = i + 1 {
+          work.push((aa[i], ab[i]))
+        }
+      }
+      (Object(ma), Object(mb)) => {
+        if ma.length() != mb.length() {
+          return Ok(false)
+        }
+        for k, va in ma {
+          match mb.get(k) {
+            Some(vb) => work.push((va, vb))
+            None => return Ok(false)
+          }
+        }
+      }
+      _ => return Ok(false)
+    }
+  }
+  Ok(true)
+}
+
+///|
+priv enum CanonKeyOp {
+  VisitVal(Json)
+  WriteRaw(String)
+}
+
+///|
+/// Compute a bijective canonical string key for any `Json` value respecting exact
+/// Draft 2020-12 equality (`1 == 1.0 == 1e0`, `-0 == 0.0`, `true != 1`, object keys
+/// sorted lexicographically, array order preserved).
+/// Uses an explicit heap stack (O(1) call stack) and charges `steps` per JSON node
+/// when `max_steps > 0`.
+fn json_canonical_key_impl(
+  root : Json,
+  steps : Ref[Int32],
+  max_steps : Int32,
+) -> Result[String, Unit] {
+  let buf = StringBuilder()
+  let ops : Array[CanonKeyOp] = [VisitVal(root)]
+  while ops.length() > 0 {
+    match ops.pop() {
+      None => break
+      Some(WriteRaw(s)) => buf.write_string(s)
+      Some(VisitVal(val)) => {
+        if max_steps > 0 {
+          steps.val += 1
+          if steps.val > max_steps {
+            return Err(())
+          }
+        }
+        match val {
+          Null => buf.write_char('N')
+          True => buf.write_char('T')
+          False => buf.write_char('F')
+          String(s) => {
+            buf.write_string("S:")
+            buf.write_string(Json::string(s).stringify())
+          }
+          Number(n, repr~) =>
+            match dec_from_json_number(n, repr) {
+              Some(d) => {
+                buf.write_string("D:")
+                if d.neg {
+                  buf.write_char('-')
+                }
+                buf.write_string(d.coeff.to_string())
+                buf.write_char('e')
+                buf.write_string(d.exp10.to_string())
+              }
+              None => {
+                buf.write_string("F:")
+                buf.write_string(n.to_string())
+              }
+            }
+          Array(arr) => {
+            buf.write_string("A[")
+            ops.push(WriteRaw("]"))
+            for i = arr.length() - 1; i >= 0; i = i - 1 {
+              ops.push(VisitVal(arr[i]))
+              if i > 0 {
+                ops.push(WriteRaw(","))
+              }
+            }
+          }
+          Object(obj) => {
+            let keys : Array[String] = []
+            for k, _ in obj {
+              keys.push(k)
+            }
+            keys.sort()
+            buf.write_string("O{")
+            ops.push(WriteRaw("}"))
+            for i = keys.length() - 1; i >= 0; i = i - 1 {
+              let k = keys[i]
+              match obj.get(k) {
+                Some(v) => ops.push(VisitVal(v))
+                None => ()
+              }
+              ops.push(WriteRaw("\{Json::string(k).stringify()}:"))
+              if i > 0 {
+                ops.push(WriteRaw(","))
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  Ok(buf.to_string())
+}
+
+///|
+fn json_canonical_key_budgeted(
+  root : Json,
+  steps : Ref[Int32],
+  max_steps : Int32,
+) -> Result[String, Unit] {
+  json_canonical_key_impl(root, steps, max_steps)
+}
+
+///|
+fn json_canonical_key_unbounded(root : Json) -> String {
+  let dummy : Ref[Int32] = { val: 0, }
+  match json_canonical_key_impl(root, dummy, 0) {
+    Ok(s) => s
+    Err(_) => ""
+  }
+}

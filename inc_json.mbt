@@ -379,14 +379,14 @@ priv enum ContainerFrame {
     String?,
     ObjPhase,
   )
-  ArrFrame(Array[Json], ArrPhase)
+  ArrFrame(Array[Json], ArrPhase, Array[Int32], Map[String, Bool])
 }
 
 ///|
 priv enum StrState {
   StrNormal
   StrEscape
-  StrUnicode(Int32)
+  StrUnicode(Int32, Int32)
 }
 
 ///|
@@ -411,7 +411,8 @@ priv enum LiteralKind {
 ///|
 priv enum TokenMode {
   TokenNone
-  InString(Bool, StrState, Array[Char])
+  // (is_key, str_state, raw_buf, decoded_cp_len, surr_state: 0=ok, 1=pending_hi, 2=invalid)
+  InString(Bool, StrState, Array[Char], Int32, Int32)
   InNumber(NumState, Array[Char])
   InLiteral(LiteralKind, Int32)
 }
@@ -427,6 +428,8 @@ priv enum IncUndoOp {
   PopKeyOrder(Int32, String)
   RestoreProp(Int32, String, Json?)
   PopArrItem(Int32)
+  SetArrContainsCount(Int32, Int32, Int32, Int32)
+  RemoveArrUniqueKey(Int32, String)
   TruncateBuf(Array[Char], Int32)
 }
 
@@ -452,6 +455,7 @@ struct IncJsonState {
   mut root_value : Json?
   mut in_error : Bool
   snapshot_events : Bool
+  mut tx_depth : Int32
   mut undo_ops : Array[IncUndoOp]?
 }
 
@@ -465,6 +469,7 @@ pub fn IncJsonState::new() -> IncJsonState {
     root_value: None,
     in_error: false,
     snapshot_events: true,
+    tx_depth: 0,
     undo_ops: None,
   }
 }
@@ -480,6 +485,7 @@ fn IncJsonState::new_internal() -> IncJsonState {
     root_value: None,
     in_error: false,
     snapshot_events: false,
+    tx_depth: 0,
     undo_ops: None,
   }
 }
@@ -514,6 +520,7 @@ fn IncJsonState::begin_tx(self : IncJsonState) -> IncCheckpoint {
       0
     }
   }
+  self.tx_depth += 1
   {
     phase: self.phase,
     token_mode: self.token_mode,
@@ -524,8 +531,11 @@ fn IncJsonState::begin_tx(self : IncJsonState) -> IncCheckpoint {
 }
 
 ///|
-fn IncJsonState::commit_tx(self : IncJsonState, cp : IncCheckpoint) -> Unit {
-  if cp.ops_len == 0 {
+fn IncJsonState::commit_tx(self : IncJsonState, _cp : IncCheckpoint) -> Unit {
+  if self.tx_depth > 0 {
+    self.tx_depth -= 1
+  }
+  if self.tx_depth == 0 {
     self.undo_ops = None
   }
 }
@@ -533,7 +543,7 @@ fn IncJsonState::commit_tx(self : IncJsonState, cp : IncCheckpoint) -> Unit {
 ///|
 fn IncJsonState::rollback_tx(self : IncJsonState, cp : IncCheckpoint) -> Unit {
   match self.undo_ops {
-    Some(ops) => {
+    Some(ops) =>
       while ops.length() > cp.ops_len {
         match ops.pop() {
           None => break
@@ -561,9 +571,26 @@ fn IncJsonState::rollback_tx(self : IncJsonState, cp : IncCheckpoint) -> Unit {
             }
           Some(PopArrItem(idx)) =>
             match self.stack[idx] {
-              ArrFrame(items, _) => {
+              ArrFrame(items, _, _, _) => {
                 let _ = items.pop()
               }
+              _ => ()
+            }
+          Some(SetArrContainsCount(idx, slot, old_val, old_len)) =>
+            match self.stack[idx] {
+              ArrFrame(_, _, counts, _) => {
+                if slot < old_len {
+                  counts[slot] = old_val
+                }
+                while counts.length() > old_len {
+                  let _ = counts.pop()
+                }
+              }
+              _ => ()
+            }
+          Some(RemoveArrUniqueKey(idx, key)) =>
+            match self.stack[idx] {
+              ArrFrame(_, _, _, unique_keys) => unique_keys.remove(key)
               _ => ()
             }
           Some(TruncateBuf(buf, old_len)) =>
@@ -572,11 +599,13 @@ fn IncJsonState::rollback_tx(self : IncJsonState, cp : IncCheckpoint) -> Unit {
             }
         }
       }
-      if cp.ops_len == 0 {
-        self.undo_ops = None
-      }
-    }
     None => ()
+  }
+  if self.tx_depth > 0 {
+    self.tx_depth -= 1
+  }
+  if self.tx_depth == 0 {
+    self.undo_ops = None
   }
   self.phase = cp.phase
   self.token_mode = cp.token_mode
@@ -592,6 +621,7 @@ pub fn IncJsonState::reset(self : IncJsonState) -> Unit {
   self.token_mode = TokenNone
   self.root_value = None
   self.in_error = false
+  self.tx_depth = 0
   self.undo_ops = None
 }
 
@@ -726,7 +756,13 @@ fn clone_frame(frame : ContainerFrame) -> ContainerFrame {
         cur_key,
         obj_phase,
       )
-    ArrFrame(items, arr_phase) => ArrFrame(clone_json_array(items), arr_phase)
+    ArrFrame(items, arr_phase, contains_counts, unique_keys) =>
+      ArrFrame(
+        clone_json_array(items),
+        arr_phase,
+        contains_counts.copy(),
+        clone_bool_map(unique_keys),
+      )
   }
 }
 
@@ -734,8 +770,8 @@ fn clone_frame(frame : ContainerFrame) -> ContainerFrame {
 fn clone_token_mode(mode : TokenMode) -> TokenMode {
   match mode {
     TokenNone => TokenNone
-    InString(is_key, str_state, buf) =>
-      InString(is_key, str_state, clone_chars(buf))
+    InString(is_key, str_state, buf, cp_len, surr_state) =>
+      InString(is_key, str_state, clone_chars(buf), cp_len, surr_state)
     InNumber(num_state, buf) => InNumber(num_state, clone_chars(buf))
     InLiteral(kind, matched) => InLiteral(kind, matched)
   }
@@ -759,6 +795,7 @@ pub fn IncJsonState::clone(self : IncJsonState) -> IncJsonState {
     root_value: root_copy,
     in_error: self.in_error,
     snapshot_events: self.snapshot_events,
+    tx_depth: 0,
     undo_ops: None,
   }
 }
@@ -772,11 +809,6 @@ pub fn IncJsonState::is_in_error(self : IncJsonState) -> Bool {
 ///|
 fn is_json_ws(c : Char) -> Bool {
   c == ' ' || c == '\t' || c == '\n' || c == '\r'
-}
-
-///|
-fn is_ascii_hex(c : Char) -> Bool {
-  (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }
 
 ///|
@@ -836,7 +868,7 @@ fn container_path_at(
     match stack[i] {
       ObjFrame(_, _, _, Some(k), _) => path.push(PathSeg::Key(k))
       ObjFrame(_, _, _, None, _) => ()
-      ArrFrame(items, _) => path.push(PathSeg::Index(items.length()))
+      ArrFrame(items, _, _, _) => path.push(PathSeg::Index(items.length()))
     }
   }
   path
@@ -905,12 +937,18 @@ fn IncJsonState::deliver_value(
       )
       Ok(())
     }
-    ArrFrame(items, ArrExpectValueOrClose) | ArrFrame(items, ArrExpectValue) => {
+    ArrFrame(items, ArrExpectValueOrClose, counts, ukeys)
+    | ArrFrame(items, ArrExpectValue, counts, ukeys) => {
       let item_idx = items.length()
       self.record_undo(PopArrItem(top_idx))
       self.record_undo(SetFrame(top_idx, self.stack[top_idx]))
       items.push(val)
-      self.stack[top_idx] = ArrFrame(items, ArrExpectCommaOrClose)
+      self.stack[top_idx] = ArrFrame(
+        items,
+        ArrExpectCommaOrClose,
+        counts,
+        ukeys,
+      )
       events.push(
         IncJsonEvent::ArrayItemClosed(
           parent_path,
@@ -947,11 +985,11 @@ fn IncJsonState::start_value(
     }
     '[' => {
       self.record_undo(PopStack)
-      self.stack.push(ArrFrame([], ArrExpectValueOrClose))
+      self.stack.push(ArrFrame([], ArrExpectValueOrClose, [], Map([])))
       Ok(())
     }
     '"' => {
-      self.token_mode = InString(false, StrNormal, [])
+      self.token_mode = InString(false, StrNormal, [], 0, 0)
       Ok(())
     }
     '-' => {
@@ -1033,14 +1071,14 @@ fn IncJsonState::step_structural(
                 )
                 self.deliver_value(obj_json, events)
               } else if c == '"' {
-                self.token_mode = InString(true, StrNormal, [])
+                self.token_mode = InString(true, StrNormal, [], 0, 0)
                 Ok(())
               } else {
                 Err("expected object key or '}' but got '\{c}'")
               }
             ObjExpectKey =>
               if c == '"' {
-                self.token_mode = InString(true, StrNormal, [])
+                self.token_mode = InString(true, StrNormal, [], 0, 0)
                 Ok(())
               } else {
                 Err("expected object key string after ',' but got '\{c}'")
@@ -1091,7 +1129,7 @@ fn IncJsonState::step_structural(
                 Err("expected ',' or '}' in object but got '\{c}'")
               }
           }
-        ArrFrame(items, arr_phase) =>
+        ArrFrame(items, arr_phase, counts, ukeys) =>
           match arr_phase {
             ArrExpectValueOrClose =>
               if c == ']' {
@@ -1117,7 +1155,12 @@ fn IncJsonState::step_structural(
             ArrExpectCommaOrClose =>
               if c == ',' {
                 self.record_undo(SetFrame(top_idx, self.stack[top_idx]))
-                self.stack[top_idx] = ArrFrame(items, ArrExpectValue)
+                self.stack[top_idx] = ArrFrame(
+                  items,
+                  ArrExpectValue,
+                  counts,
+                  ukeys,
+                )
                 Ok(())
               } else if c == ']' {
                 let arr_path = container_path_at(self.stack, top_idx)
@@ -1163,7 +1206,7 @@ pub fn IncJsonState::accept_char(
         Ok(_) => Ok(events)
         Err(e) => self.fail_err(e)
       }
-    InString(is_key, str_state, buf) =>
+    InString(is_key, str_state, buf, cp_len, surr_state) =>
       match str_state {
         StrNormal => {
           let cp = c.to_int()
@@ -1221,10 +1264,21 @@ pub fn IncJsonState::accept_char(
             }
           } else if c == '\\' {
             self.push_buf_char(buf, c)
-            self.token_mode = InString(is_key, StrEscape, buf)
+            self.token_mode = InString(
+              is_key,
+              StrEscape,
+              buf,
+              cp_len,
+              surr_state,
+            )
             Ok(events)
           } else {
             self.push_buf_char(buf, c)
+            if surr_state == 0 {
+              self.token_mode = InString(is_key, StrNormal, buf, cp_len + 1, 0)
+            } else {
+              self.token_mode = InString(is_key, StrNormal, buf, cp_len, 2)
+            }
             Ok(events)
           }
         }
@@ -1232,24 +1286,82 @@ pub fn IncJsonState::accept_char(
           match c {
             '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {
               self.push_buf_char(buf, c)
-              self.token_mode = InString(is_key, StrNormal, buf)
+              if surr_state == 0 {
+                self.token_mode = InString(
+                  is_key,
+                  StrNormal,
+                  buf,
+                  cp_len + 1,
+                  0,
+                )
+              } else {
+                self.token_mode = InString(is_key, StrNormal, buf, cp_len, 2)
+              }
               Ok(events)
             }
             'u' => {
               self.push_buf_char(buf, c)
-              self.token_mode = InString(is_key, StrUnicode(0), buf)
+              self.token_mode = InString(
+                is_key,
+                StrUnicode(0, 0),
+                buf,
+                cp_len,
+                surr_state,
+              )
               Ok(events)
             }
             _ =>
               self.fail_err("invalid escape sequence '\\\{c}' in JSON string")
           }
-        StrUnicode(count) =>
-          if is_ascii_hex(c) {
+        StrUnicode(count, acc) => {
+          let digit = if c >= '0' && c <= '9' {
+            c.to_int() - 48
+          } else if c >= 'a' && c <= 'f' {
+            c.to_int() - 87
+          } else if c >= 'A' && c <= 'F' {
+            c.to_int() - 55
+          } else {
+            -1
+          }
+          if digit >= 0 {
             self.push_buf_char(buf, c)
+            let next_acc = (acc << 4) | digit
             if count + 1 < 4 {
-              self.token_mode = InString(is_key, StrUnicode(count + 1), buf)
+              self.token_mode = InString(
+                is_key,
+                StrUnicode(count + 1, next_acc),
+                buf,
+                cp_len,
+                surr_state,
+              )
+            } else if surr_state == 0 {
+              if next_acc >= 0xD800 && next_acc <= 0xDBFF {
+                self.token_mode = InString(is_key, StrNormal, buf, cp_len, 1)
+              } else if next_acc >= 0xDC00 && next_acc <= 0xDFFF {
+                self.token_mode = InString(is_key, StrNormal, buf, cp_len, 2)
+              } else {
+                self.token_mode = InString(
+                  is_key,
+                  StrNormal,
+                  buf,
+                  cp_len + 1,
+                  0,
+                )
+              }
+            } else if surr_state == 1 {
+              if next_acc >= 0xDC00 && next_acc <= 0xDFFF {
+                self.token_mode = InString(
+                  is_key,
+                  StrNormal,
+                  buf,
+                  cp_len + 1,
+                  0,
+                )
+              } else {
+                self.token_mode = InString(is_key, StrNormal, buf, cp_len, 2)
+              }
             } else {
-              self.token_mode = InString(is_key, StrNormal, buf)
+              self.token_mode = InString(is_key, StrNormal, buf, cp_len, 2)
             }
             Ok(events)
           } else {
@@ -1257,6 +1369,7 @@ pub fn IncJsonState::accept_char(
               "invalid hex digit '\{c}' in \\uXXXX JSON string escape",
             )
           }
+        }
       }
     InNumber(num_state, buf) =>
       match num_state {
@@ -1538,8 +1651,85 @@ pub fn IncJsonState::current_root_json(self : IncJsonState) -> Json? {
 }
 
 ///|
+/// Internal O(1) lookup for the `seen_keys` map of an open `ObjFrame` at `obj_path`.
+fn IncJsonState::seen_keys_at_path(
+  self : IncJsonState,
+  obj_path : Array[PathSeg],
+) -> Map[String, Bool]? {
+  let idx = obj_path.length()
+  if idx >= self.stack.length() {
+    return None
+  }
+  match self.stack[idx] {
+    ObjFrame(_, _, seen_keys, _, _) => Some(seen_keys)
+    _ => None
+  }
+}
+
+///|
+/// Internal O(1) reversible increment of the incremental `contains` match counter
+/// for `slot` on an open `ArrFrame` at `arr_path`. Returns `None` if that array frame
+/// was already closed and popped in the same character transition (in which case
+/// `ArrayClosed` / `RootClosed` immediately performs full validation).
+fn IncJsonState::arr_contains_count_update(
+  self : IncJsonState,
+  arr_path : Array[PathSeg],
+  slot : Int32,
+  matched : Bool,
+) -> Int32? {
+  let idx = arr_path.length()
+  if idx >= self.stack.length() {
+    return None
+  }
+  match self.stack[idx] {
+    ArrFrame(_, _, counts, _) => {
+      let old_len = counts.length()
+      let old_val = if slot < old_len { counts[slot] } else { 0 }
+      if !matched {
+        return Some(old_val)
+      }
+      self.record_undo(SetArrContainsCount(idx, slot, old_val, old_len))
+      while counts.length() <= slot {
+        counts.push(0)
+      }
+      let next_val = old_val + 1
+      counts[slot] = next_val
+      Some(next_val)
+    }
+    _ => None
+  }
+}
+
+///|
+/// Internal O(1) reversible duplicate check/insertion for `uniqueItems: true` on an
+/// open `ArrFrame` at `arr_path`. Returns `Some(true)` if inserted (unique), `Some(false)`
+/// if already present (duplicate), or `None` if the array frame was already popped.
+fn IncJsonState::arr_unique_key_insert(
+  self : IncJsonState,
+  arr_path : Array[PathSeg],
+  key : String,
+) -> Bool? {
+  let idx = arr_path.length()
+  if idx >= self.stack.length() {
+    return None
+  }
+  match self.stack[idx] {
+    ArrFrame(_, _, _, unique_keys) =>
+      if unique_keys.contains(key) {
+        Some(false)
+      } else {
+        self.record_undo(RemoveArrUniqueKey(idx, key))
+        unique_keys[key] = true
+        Some(true)
+      }
+    _ => None
+  }
+}
+
+///|
 /// Internal fast-path inspection: if the parser is currently inside a normal string body
-/// (`InString(is_key, StrNormal, buf)`), return `(is_key, current_value_path, current_cp_len)`.
+/// (`InString(is_key, StrNormal, _, cp_len, 0)`), return `(is_key, current_value_path, cp_len)`
+/// in O(1) without re-decoding the open string prefix.
 fn IncJsonState::active_normal_string_info(
   self : IncJsonState,
 ) -> (Bool, Array[PathSeg], Int32)? {
@@ -1547,14 +1737,8 @@ fn IncJsonState::active_normal_string_info(
     return None
   }
   match self.token_mode {
-    InString(is_key, StrNormal, buf) => {
-      let path = current_value_path(self.stack)
-      match decode_json_string_body(buf) {
-        Ok(s) => Some((is_key, path, unicode_codepoint_len(s)))
-        // Incomplete escape / pending UTF-16 low surrogate: defer length check
-        Err(_) => None
-      }
-    }
+    InString(is_key, StrNormal, _, cp_len, 0) =>
+      Some((is_key, current_value_path(self.stack), cp_len))
     _ => None
   }
 }
@@ -1576,7 +1760,7 @@ fn IncJsonState::active_expecting_next_item_info(
       }
       let top_idx = depth - 1
       match self.stack[top_idx] {
-        ArrFrame(items, ArrExpectValue) =>
+        ArrFrame(items, ArrExpectValue, _, _) =>
           Some((false, container_path_at(self.stack, top_idx), items.length()))
         ObjFrame(_, key_order, _, _, ObjExpectKey) =>
           Some(
@@ -1606,7 +1790,7 @@ fn IncJsonState::active_array_comma_info(
       }
       let top_idx = depth - 1
       match self.stack[top_idx] {
-        ArrFrame(items, ArrExpectCommaOrClose) =>
+        ArrFrame(items, ArrExpectCommaOrClose, _, _) =>
           Some((container_path_at(self.stack, top_idx), items.length()))
         _ => None
       }
@@ -1665,9 +1849,9 @@ fn IncJsonState::active_expecting_value_info(
           match self.stack[top_idx] {
             ObjFrame(_, _, _, Some(_), ObjExpectValue) =>
               Some((current_value_path(self.stack), false))
-            ArrFrame(_, ArrExpectValue) =>
+            ArrFrame(_, ArrExpectValue, _, _) =>
               Some((current_value_path(self.stack), false))
-            ArrFrame(_, ArrExpectValueOrClose) =>
+            ArrFrame(_, ArrExpectValueOrClose, _, _) =>
               Some((current_value_path(self.stack), true))
             _ => None
           }
@@ -1685,7 +1869,7 @@ fn current_value_path(stack : Array[ContainerFrame]) -> Array[PathSeg] {
     match frame {
       ObjFrame(_, _, _, Some(k), _) => out.push(PathSeg::Key(k))
       ObjFrame(_, _, _, None, _) => ()
-      ArrFrame(items, _) => out.push(PathSeg::Index(items.length()))
+      ArrFrame(items, _, _, _) => out.push(PathSeg::Index(items.length()))
     }
   }
   out

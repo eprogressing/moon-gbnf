@@ -279,11 +279,15 @@ fn extract_pure_int_interval_inner(
 }
 
 ///|
-/// Extract an exact finite set of JSON values accepted by `node`, if provably finite and small.
+/// Extract an exact finite set of JSON values accepted by `node`, if provably finite
+/// and within `max_items`. Enforces the enclosing `depth` and shared `work_steps`
+/// budget during extraction and applies the `max_items` cutoff incrementally.
 fn extract_finite_values(
   node : Json,
   root_doc : Json,
+  depth : Int32,
   work_steps : Ref[Int32],
+  max_items~ : Int32 = 256,
 ) -> Result[Array[Json]?, SchemaError] {
   let resolved = match resolve_schema_node(node, root_doc, 16, work_steps) {
     Ok(r) => r
@@ -299,7 +303,7 @@ fn extract_finite_values(
           let visiting : Map[String, Bool] = Map([])
           match
             validate_json_against_schema(
-              v, resolved, root_doc, visiting, 0, work_steps,
+              v, resolved, root_doc, visiting, depth, work_steps,
             ) {
             Ok(true) => return Ok(Some([v]))
             Ok(false) => return Ok(Some([]))
@@ -311,16 +315,42 @@ fn extract_finite_values(
       // Check `enum`
       match obj.get("enum") {
         Some(Array(vals)) => {
+          if vals.length() == 0 {
+            return Err(UnsupportedSchema("enum cannot be empty"))
+          }
+          let check_siblings = has_non_metadata_siblings(obj, "enum")
+          let sibling_schema = if check_siblings {
+            Json::object(clone_map_without_key(obj, "enum"))
+          } else {
+            Json::boolean(true)
+          }
           let out : Array[Json] = []
+          let seen : Map[String, Bool] = Map([])
           for v in vals {
-            let visiting : Map[String, Bool] = Map([])
-            match
-              validate_json_against_schema(
-                v, resolved, root_doc, visiting, 0, work_steps,
-              ) {
-              Ok(true) => if !json_array_contains_struct(out, v) { out.push(v) }
-              Ok(false) => ()
-              Err(e) => return Err(e)
+            let ok_v = if check_siblings {
+              let visiting : Map[String, Bool] = Map([])
+              match
+                validate_json_against_schema(
+                  v, sibling_schema, root_doc, visiting, depth, work_steps,
+                ) {
+                Ok(ok) => ok
+                Err(e) => return Err(e)
+              }
+            } else {
+              true
+            }
+            if ok_v {
+              let vk = match json_canon_key_schema(v, work_steps) {
+                Ok(k) => k
+                Err(e) => return Err(e)
+              }
+              if !seen.contains(vk) {
+                seen[vk] = true
+                out.push(v)
+                if out.length() > max_items {
+                  return Ok(None)
+                }
+              }
             }
           }
           return Ok(Some(out))
@@ -376,13 +406,26 @@ fn SchemaCompiler::try_compile_oneof_finite(
   name_hint : String,
 ) -> Result[String?, SchemaError] {
   let all_cands : Array[Json] = []
+  let seen_cands : Map[String, Bool] = Map([])
   for v in variants {
-    match extract_finite_values(v, self.root_doc, self.work_steps) {
+    match
+      extract_finite_values(
+        v,
+        self.root_doc,
+        self.depth,
+        self.work_steps,
+        max_items=256,
+      ) {
       Err(e) => return Err(e)
       Ok(None) => return Ok(None)
       Ok(Some(vals)) =>
         for item in vals {
-          if !json_array_contains_struct(all_cands, item) {
+          let ik = match json_canon_key_schema(item, self.work_steps) {
+            Ok(k) => k
+            Err(e) => return Err(e)
+          }
+          if !seen_cands.contains(ik) {
+            seen_cands[ik] = true
             all_cands.push(item)
             if all_cands.length() > 256 {
               return Ok(None)
@@ -402,7 +445,7 @@ fn SchemaCompiler::try_compile_oneof_finite(
           branch,
           self.root_doc,
           visiting,
-          0,
+          self.depth,
           self.work_steps,
         ) {
         Ok(true) => hits += 1
@@ -768,6 +811,10 @@ fn infer_possible_type_mask(
         Some(Array(vals)) => {
           let mut em : Int32 = 0
           for v in vals {
+            work_steps.val += 1
+            if work_steps.val > max_schema_compile_steps {
+              return type_bit_all
+            }
             em = em | json_value_type_bit(v)
           }
           mask = mask & em
@@ -865,88 +912,122 @@ fn extract_required_set(obj : Map[String, Json]) -> Map[String, Bool] {
 
 ///|
 /// Sound static check proving two JSON Schema branches cannot both match any JSON value.
-/// Returning `false` means "unknown / possibly overlapping" (conservative, fail-closed).
+/// Returning `Ok(false)` means "unknown / possibly overlapping" (conservative, fail-closed);
+/// resource-limit errors (depth / work budget) propagate via `Err`.
 fn schemas_provably_disjoint(
   a : Json,
   b : Json,
   root_doc : Json,
-  depth : Int32,
+  base_depth : Int32,
+  disjoint_depth : Int32,
   work_steps : Ref[Int32],
-) -> Bool {
+) -> Result[Bool, SchemaError] {
   work_steps.val += 1
   if work_steps.val > max_schema_compile_steps {
-    return false
+    return Err(schema_step_budget_err())
   }
-  if depth > 12 {
-    return false
+  if disjoint_depth > 12 {
+    return Ok(false)
+  }
+  let eff_depth = base_depth + disjoint_depth
+  if eff_depth >= max_schema_compile_depth {
+    return Err(
+      UnsupportedSchema(
+        "maximum Layer 1 schema nesting depth (\{max_schema_compile_depth}) exceeded",
+      ),
+    )
   }
   let ra = match resolve_schema_node(a, root_doc, 16, work_steps) {
     Ok(r) => r
-    Err(_) => return false
+    Err(e) =>
+      return if work_steps.val > max_schema_compile_steps {
+        Err(e)
+      } else {
+        Ok(false)
+      }
   }
   let rb = match resolve_schema_node(b, root_doc, 16, work_steps) {
     Ok(r) => r
-    Err(_) => return false
+    Err(e) =>
+      return if work_steps.val > max_schema_compile_steps {
+        Err(e)
+      } else {
+        Ok(false)
+      }
   }
   match (ra, rb) {
-    (False, _) | (_, False) => return true
-    (True, _) | (_, True) => return false
+    (False, _) | (_, False) => return Ok(true)
+    (True, _) | (_, True) => return Ok(false)
     _ => ()
   }
   // 1. Disjoint possible JSON type masks (handles integer vs number overlap soundly!)
-  let mask_a = infer_possible_type_mask(ra, root_doc, depth, work_steps)
-  let mask_b = infer_possible_type_mask(rb, root_doc, depth, work_steps)
+  let mask_a = infer_possible_type_mask(
+    ra, root_doc, disjoint_depth, work_steps,
+  )
+  let mask_b = infer_possible_type_mask(
+    rb, root_doc, disjoint_depth, work_steps,
+  )
   if work_steps.val > max_schema_compile_steps {
-    return false
+    return Err(schema_step_budget_err())
   }
   if (mask_a & mask_b) == 0 {
-    return true
+    return Ok(true)
   }
   // 2. Finite branch vs arbitrary branch: check every finite value against the other schema
-  match extract_finite_values(ra, root_doc, work_steps) {
+  match
+    extract_finite_values(ra, root_doc, eff_depth, work_steps, max_items=256) {
     Ok(Some(vals_a)) => {
       let mut all_rejected = true
       for v in vals_a {
         let visiting : Map[String, Bool] = Map([])
         match
-          validate_json_against_schema(v, rb, root_doc, visiting, 0, work_steps) {
+          validate_json_against_schema(
+            v, rb, root_doc, visiting, eff_depth, work_steps,
+          ) {
           Ok(false) => ()
-          _ => {
+          Ok(true) => {
             all_rejected = false
             break
           }
+          Err(e) => return Err(e)
         }
       }
       if all_rejected {
-        return true
+        return Ok(true)
       }
     }
-    _ => ()
+    Ok(None) => ()
+    Err(e) => return Err(e)
   }
-  match extract_finite_values(rb, root_doc, work_steps) {
+  match
+    extract_finite_values(rb, root_doc, eff_depth, work_steps, max_items=256) {
     Ok(Some(vals_b)) => {
       let mut all_rejected = true
       for v in vals_b {
         let visiting : Map[String, Bool] = Map([])
         match
-          validate_json_against_schema(v, ra, root_doc, visiting, 0, work_steps) {
+          validate_json_against_schema(
+            v, ra, root_doc, visiting, eff_depth, work_steps,
+          ) {
           Ok(false) => ()
-          _ => {
+          Ok(true) => {
             all_rejected = false
             break
           }
+          Err(e) => return Err(e)
         }
       }
       if all_rejected {
-        return true
+        return Ok(true)
       }
     }
-    _ => ()
+    Ok(None) => ()
+    Err(e) => return Err(e)
   }
   // 3. Structural object / combinator / bound checks
   let (oa, ob) = match (ra, rb) {
     (Object(ma), Object(mb)) => (ma, mb)
-    _ => return false
+    _ => return Ok(false)
   }
   // 3a. `$ref` with siblings & `allOf` decomposition:
   // If A = ref(T) ∧ S, A is disjoint from B whenever T is disjoint from B.
@@ -954,14 +1035,18 @@ fn schemas_provably_disjoint(
     Some(String(ref_str)) =>
       match resolve_json_pointer(root_doc, ref_str) {
         Ok(target) =>
-          if schemas_provably_disjoint(
+          match
+            schemas_provably_disjoint(
               target,
               rb,
               root_doc,
-              depth + 1,
+              base_depth,
+              disjoint_depth + 1,
               work_steps,
             ) {
-            return true
+            Ok(true) => return Ok(true)
+            Ok(false) => ()
+            Err(e) => return Err(e)
           }
         Err(_) => ()
       }
@@ -971,14 +1056,18 @@ fn schemas_provably_disjoint(
     Some(String(ref_str)) =>
       match resolve_json_pointer(root_doc, ref_str) {
         Ok(target) =>
-          if schemas_provably_disjoint(
+          match
+            schemas_provably_disjoint(
               ra,
               target,
               root_doc,
-              depth + 1,
+              base_depth,
+              disjoint_depth + 1,
               work_steps,
             ) {
-            return true
+            Ok(true) => return Ok(true)
+            Ok(false) => ()
+            Err(e) => return Err(e)
           }
         Err(_) => ()
       }
@@ -987,8 +1076,18 @@ fn schemas_provably_disjoint(
   match oa.get("allOf") {
     Some(Array(subs)) =>
       for sub in subs {
-        if schemas_provably_disjoint(sub, rb, root_doc, depth + 1, work_steps) {
-          return true
+        match
+          schemas_provably_disjoint(
+            sub,
+            rb,
+            root_doc,
+            base_depth,
+            disjoint_depth + 1,
+            work_steps,
+          ) {
+          Ok(true) => return Ok(true)
+          Ok(false) => ()
+          Err(e) => return Err(e)
         }
       }
     _ => ()
@@ -996,8 +1095,18 @@ fn schemas_provably_disjoint(
   match ob.get("allOf") {
     Some(Array(subs)) =>
       for sub in subs {
-        if schemas_provably_disjoint(ra, sub, root_doc, depth + 1, work_steps) {
-          return true
+        match
+          schemas_provably_disjoint(
+            ra,
+            sub,
+            root_doc,
+            base_depth,
+            disjoint_depth + 1,
+            work_steps,
+          ) {
+          Ok(true) => return Ok(true)
+          Ok(false) => ()
+          Err(e) => return Err(e)
         }
       }
     _ => ()
@@ -1007,13 +1116,25 @@ fn schemas_provably_disjoint(
     Some(Array(subs)) if subs.length() > 0 => {
       let mut all_disjoint = true
       for sub in subs {
-        if !schemas_provably_disjoint(ra, sub, root_doc, depth + 1, work_steps) {
-          all_disjoint = false
-          break
+        match
+          schemas_provably_disjoint(
+            ra,
+            sub,
+            root_doc,
+            base_depth,
+            disjoint_depth + 1,
+            work_steps,
+          ) {
+          Ok(true) => ()
+          Ok(false) => {
+            all_disjoint = false
+            break
+          }
+          Err(e) => return Err(e)
         }
       }
       if all_disjoint {
-        return true
+        return Ok(true)
       }
     }
     _ => ()
@@ -1022,13 +1143,25 @@ fn schemas_provably_disjoint(
     Some(Array(subs)) if subs.length() > 0 => {
       let mut all_disjoint = true
       for sub in subs {
-        if !schemas_provably_disjoint(ra, sub, root_doc, depth + 1, work_steps) {
-          all_disjoint = false
-          break
+        match
+          schemas_provably_disjoint(
+            ra,
+            sub,
+            root_doc,
+            base_depth,
+            disjoint_depth + 1,
+            work_steps,
+          ) {
+          Ok(true) => ()
+          Ok(false) => {
+            all_disjoint = false
+            break
+          }
+          Err(e) => return Err(e)
         }
       }
       if all_disjoint {
-        return true
+        return Ok(true)
       }
     }
     _ => ()
@@ -1037,13 +1170,25 @@ fn schemas_provably_disjoint(
     Some(Array(subs)) if subs.length() > 0 => {
       let mut all_disjoint = true
       for sub in subs {
-        if !schemas_provably_disjoint(sub, rb, root_doc, depth + 1, work_steps) {
-          all_disjoint = false
-          break
+        match
+          schemas_provably_disjoint(
+            sub,
+            rb,
+            root_doc,
+            base_depth,
+            disjoint_depth + 1,
+            work_steps,
+          ) {
+          Ok(true) => ()
+          Ok(false) => {
+            all_disjoint = false
+            break
+          }
+          Err(e) => return Err(e)
         }
       }
       if all_disjoint {
-        return true
+        return Ok(true)
       }
     }
     _ => ()
@@ -1052,13 +1197,25 @@ fn schemas_provably_disjoint(
     Some(Array(subs)) if subs.length() > 0 => {
       let mut all_disjoint = true
       for sub in subs {
-        if !schemas_provably_disjoint(sub, rb, root_doc, depth + 1, work_steps) {
-          all_disjoint = false
-          break
+        match
+          schemas_provably_disjoint(
+            sub,
+            rb,
+            root_doc,
+            base_depth,
+            disjoint_depth + 1,
+            work_steps,
+          ) {
+          Ok(true) => ()
+          Ok(false) => {
+            all_disjoint = false
+            break
+          }
+          Err(e) => return Err(e)
         }
       }
       if all_disjoint {
-        return true
+        return Ok(true)
       }
     }
     _ => ()
@@ -1072,11 +1229,11 @@ fn schemas_provably_disjoint(
       ) {
       (Ok(Some((alo, ahi))), Ok(Some((blo, bhi)))) => {
         match (ahi, blo) {
-          (Some(ah), Some(bl)) if ah < bl => return true
+          (Some(ah), Some(bl)) if ah < bl => return Ok(true)
           _ => ()
         }
         match (bhi, alo) {
-          (Some(bh), Some(al)) if bh < al => return true
+          (Some(bh), Some(al)) if bh < al => return Ok(true)
           _ => ()
         }
       }
@@ -1090,11 +1247,11 @@ fn schemas_provably_disjoint(
     let b_min = oneof_json_int_opt(ob, "minLength").unwrap_or(0)
     let b_max = oneof_json_int_opt(ob, "maxLength")
     match a_max {
-      Some(am) if am < b_min => return true
+      Some(am) if am < b_min => return Ok(true)
       _ => ()
     }
     match b_max {
-      Some(bm) if bm < a_min => return true
+      Some(bm) if bm < a_min => return Ok(true)
       _ => ()
     }
   }
@@ -1105,11 +1262,11 @@ fn schemas_provably_disjoint(
     let b_min = oneof_json_int_opt(ob, "minItems").unwrap_or(0)
     let b_max = oneof_json_int_opt(ob, "maxItems")
     match a_max {
-      Some(am) if am < b_min => return true
+      Some(am) if am < b_min => return Ok(true)
       _ => ()
     }
     match b_max {
-      Some(bm) if bm < a_min => return true
+      Some(bm) if bm < a_min => return Ok(true)
       _ => ()
     }
   }
@@ -1127,25 +1284,34 @@ fn schemas_provably_disjoint(
     }
     // Check shared required discriminator property
     let mut found_disjoint = false
+    let mut prop_err : SchemaError? = None
     req_a.each(fn(k, _) {
-      if !found_disjoint && req_b.contains(k) {
+      if !found_disjoint && prop_err is None && req_b.contains(k) {
         match (props_a.get(k), props_b.get(k)) {
           (Some(pa), Some(pb)) =>
-            if schemas_provably_disjoint(
+            match
+              schemas_provably_disjoint(
                 pa,
                 pb,
                 root_doc,
-                depth + 1,
+                base_depth,
+                disjoint_depth + 1,
                 work_steps,
               ) {
-              found_disjoint = true
+              Ok(true) => found_disjoint = true
+              Ok(false) => ()
+              Err(e) => prop_err = Some(e)
             }
           _ => ()
         }
       }
     })
+    match prop_err {
+      Some(e) => return Err(e)
+      None => ()
+    }
     if found_disjoint {
-      return true
+      return Ok(true)
     }
     // Check required key in A forbidden by B (`additionalProperties: false` & key not in B.properties)
     match ob.get("additionalProperties") {
@@ -1153,7 +1319,7 @@ fn schemas_provably_disjoint(
         let mut forbidden = false
         req_a.each(fn(k, _) { if !props_b.contains(k) { forbidden = true } })
         if forbidden {
-          return true
+          return Ok(true)
         }
       }
       _ => ()
@@ -1164,13 +1330,13 @@ fn schemas_provably_disjoint(
         let mut forbidden = false
         req_b.each(fn(k, _) { if !props_a.contains(k) { forbidden = true } })
         if forbidden {
-          return true
+          return Ok(true)
         }
       }
       _ => ()
     }
   }
-  false
+  Ok(false)
 }
 
 ///|
@@ -1221,13 +1387,21 @@ fn SchemaCompiler::compile_oneof(
   // Strategy 3: Provable pairwise disjointness of all active branches
   for i = 0; i < active.length(); i = i + 1 {
     for j = i + 1; j < active.length(); j = j + 1 {
-      let disjoint = schemas_provably_disjoint(
-        active[i],
-        active[j],
-        self.root_doc,
-        0,
-        self.work_steps,
-      )
+      let disjoint = match
+        schemas_provably_disjoint(
+          active[i],
+          active[j],
+          self.root_doc,
+          self.depth,
+          0,
+          self.work_steps,
+        ) {
+        Ok(d) => d
+        Err(e) => {
+          self.last_err_unsatisfiable = false
+          return Err(e)
+        }
+      }
       if self.work_steps.val > max_schema_compile_steps {
         self.last_err_unsatisfiable = false
         return Err(

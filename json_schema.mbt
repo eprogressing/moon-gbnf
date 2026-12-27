@@ -1671,8 +1671,27 @@ fn SchemaCompiler::compile_array(
     Some(hi) if hi < min_items =>
       return self.contradiction("maxItems cannot be smaller than minItems")
     Some(0) => {
-      // An array with `maxItems: 0` (and `minItems: 0`) accepts only `[]`; avoid
-      // compiling unused item/value productions that would become unreachable rules.
+      // An array with `maxItems: 0` (and `minItems: 0`) accepts only `[]`.
+      // Still validate any declared `items` schema and roll back its speculative
+      // rules so malformed `items` (e.g. `42`) or unresolved `$ref`s still report
+      // errors without emitting unreachable item/value productions.
+      match obj.get("items") {
+        Some(item_schema) => {
+          let saved_len = self.rule_order.length()
+          match self.compile_node(item_schema, "\{name_hint}-item") {
+            Ok(_) => self.rollback_rules_to(saved_len)
+            Err(_) if self.last_err_unsatisfiable => {
+              self.rollback_rules_to(saved_len)
+              self.last_err_unsatisfiable = false
+            }
+            Err(err) => {
+              self.rollback_rules_to(saved_len)
+              return Err(err)
+            }
+          }
+        }
+        None => ()
+      }
       let rule_name = self.fresh_name(name_hint)
       let _ = self.add_rule(rule_name, "\"[\" ws \"]\" ws")
       return Ok(rule_name)
@@ -2118,18 +2137,43 @@ fn json_type_matches_mask(val : Json, mask : Int32) -> Bool {
 }
 
 ///|
-fn json_struct_eq(a : Json, b : Json) -> Bool {
-  json_deep_equal(a, b)
+fn schema_step_budget_err() -> SchemaError {
+  UnsupportedSchema(
+    "maximum Layer 1 schema compilation step budget (\{max_schema_compile_steps}) exceeded",
+  )
 }
 
 ///|
-fn json_array_contains_struct(arr : Array[Json], target : Json) -> Bool {
-  for item in arr {
-    if json_struct_eq(item, target) {
-      return true
-    }
+fn json_struct_eq_budgeted(
+  a : Json,
+  b : Json,
+  work_steps : Ref[Int32],
+) -> Result[Bool, SchemaError] {
+  match json_deep_equal_budgeted(a, b, work_steps, max_schema_compile_steps) {
+    Ok(eq) => Ok(eq)
+    Err(_) => Err(schema_step_budget_err())
   }
-  false
+}
+
+///|
+fn json_canon_key_schema(
+  val : Json,
+  work_steps : Ref[Int32],
+) -> Result[String, SchemaError] {
+  match json_canonical_key_budgeted(val, work_steps, max_schema_compile_steps) {
+    Ok(k) => Ok(k)
+    Err(_) => Err(schema_step_budget_err())
+  }
+}
+
+///|
+fn clone_map_without_key(
+  obj : Map[String, Json],
+  omit_key : String,
+) -> Map[String, Json] {
+  let out : Map[String, Json] = Map([])
+  obj.each(fn(k, v) { if k != omit_key { out[k] = v } })
+  out
 }
 
 ///|
@@ -2222,7 +2266,12 @@ fn validate_json_against_schema(
     None => ()
   }
   match m.get("const") {
-    Some(c) => if !json_struct_eq(val, c) { return Ok(false) }
+    Some(c) =>
+      match json_struct_eq_budgeted(val, c, work_steps) {
+        Ok(true) => ()
+        Ok(false) => return Ok(false)
+        Err(e) => return Err(e)
+      }
     None => ()
   }
   match m.get("enum") {
@@ -2230,7 +2279,18 @@ fn validate_json_against_schema(
       if vals.length() == 0 {
         return Err(UnsupportedSchema("enum cannot be empty"))
       }
-      if !json_array_contains_struct(vals, val) {
+      let mut matched = false
+      for item in vals {
+        match json_struct_eq_budgeted(item, val, work_steps) {
+          Ok(true) => {
+            matched = true
+            break
+          }
+          Ok(false) => ()
+          Err(e) => return Err(e)
+        }
+      }
+      if !matched {
         return Ok(false)
       }
     }
@@ -3214,10 +3274,23 @@ fn SchemaCompiler::compile_allof(
     let mut cands = const_enum_sets[0]
     for i = 1; i < const_enum_sets.length(); i = i + 1 {
       let next_set = const_enum_sets[i]
+      let next_keys : Map[String, Bool] = Map([])
+      for nv in next_set {
+        let nk = match json_canon_key_schema(nv, self.work_steps) {
+          Ok(k) => k
+          Err(e) => return Err(e)
+        }
+        next_keys[nk] = true
+      }
       let filtered : Array[Json] = []
+      let seen_filtered : Map[String, Bool] = Map([])
       for c in cands {
-        if json_array_contains_struct(next_set, c) &&
-          !json_array_contains_struct(filtered, c) {
+        let ck = match json_canon_key_schema(c, self.work_steps) {
+          Ok(k) => k
+          Err(e) => return Err(e)
+        }
+        if next_keys.contains(ck) && !seen_filtered.contains(ck) {
+          seen_filtered[ck] = true
           filtered.push(c)
         }
       }
@@ -3230,6 +3303,7 @@ fn SchemaCompiler::compile_allof(
     let node_key = node.stringify()
     let mut check_doc_verified = false
     let valid_cands : Array[Json] = []
+    let seen_valid : Map[String, Bool] = Map([])
     for c in cands {
       match
         validate_candidate_against_merged(
@@ -3249,7 +3323,12 @@ fn SchemaCompiler::compile_allof(
               Err(e) => return Err(e)
             }
           }
-          if !json_array_contains_struct(valid_cands, c) {
+          let ck = match json_canon_key_schema(c, self.work_steps) {
+            Ok(k) => k
+            Err(e) => return Err(e)
+          }
+          if !seen_valid.contains(ck) {
+            seen_valid[ck] = true
             valid_cands.push(c)
           }
         }
@@ -3416,28 +3495,40 @@ fn SchemaCompiler::compile_object_or_type(
         return Err(UnsupportedSchema("enum cannot be empty"))
       }
       let check_siblings = has_non_metadata_siblings(obj, "enum")
+      let sibling_schema = if check_siblings {
+        Json::object(clone_map_without_key(obj, "enum"))
+      } else {
+        Json::boolean(true)
+      }
       let valid_vals : Array[Json] = []
+      let seen_vals : Map[String, Bool] = Map([])
       for v in vals {
-        if check_siblings {
+        let ok_v = if check_siblings {
           let visiting : Map[String, Bool] = Map([])
           match
             validate_json_against_schema(
               v,
-              Json::object(obj),
+              sibling_schema,
               self.root_doc,
               visiting,
               self.depth,
               self.work_steps,
             ) {
-            Ok(true) =>
-              if !json_array_contains_struct(valid_vals, v) {
-                valid_vals.push(v)
-              }
-            Ok(false) => ()
+            Ok(ok) => ok
             Err(e) => return Err(e)
           }
-        } else if !json_array_contains_struct(valid_vals, v) {
-          valid_vals.push(v)
+        } else {
+          true
+        }
+        if ok_v {
+          let vk = match json_canon_key_schema(v, self.work_steps) {
+            Ok(k) => k
+            Err(e) => return Err(e)
+          }
+          if !seen_vals.contains(vk) {
+            seen_vals[vk] = true
+            valid_vals.push(v)
+          }
         }
       }
       if valid_vals.length() == 0 {

@@ -567,6 +567,7 @@ async function runSuiteA(bridge) {
   assert.ok(fanOneOfRes.errors[0].message.includes("step budget"));
 
   const bigArrText = "[" + "0,".repeat(9999) + "0]";
+  const tBigArr0 = performance.now();
   const bigArrStep = JSON.parse(
     bridge.step_decode_playground(
       '{"type":"array","items":true}',
@@ -575,9 +576,90 @@ async function runSuiteA(bridge) {
       '["<eos>"]',
     ),
   );
+  const bigArrMs = performance.now() - tBigArr0;
   assert.equal(bigArrStep.ok, true);
   assert.equal(bigArrStep.accepted, true);
   assert.equal(bigArrStep.is_complete, true);
+  assert.ok(bigArrMs < 5000, `10k-element array took too long: ${bigArrMs.toFixed(1)}ms`);
+
+  // Regression R8: 12,000 optional end-anchored regex groups, 2,048-enum oneOf, 8k depReq, 16k string, 4k maxContains, depth-64 oneOf, maxItems:0 diagnostics
+  const r8OptRegex = JSON.stringify({
+    type: "string",
+    pattern: "^b" + "(?:a$)?".repeat(12000) + "$",
+  });
+  const r8OptComp = JSON.parse(bridge.compile_schema_playground(r8OptRegex));
+  assert.equal(r8OptComp.ok, true);
+  const r8OptBa = JSON.parse(
+    bridge.step_decode_playground(r8OptRegex, "schema_canonical", '"ba"', '["<eos>"]'),
+  );
+  assert.equal(r8OptBa.ok, true);
+  assert.equal(r8OptBa.accepted, true);
+  assert.equal(r8OptBa.is_complete, true);
+  const r8OptBaa = JSON.parse(
+    bridge.step_decode_playground(r8OptRegex, "schema_canonical", '"baa"', '["<eos>"]'),
+  );
+  assert.equal(r8OptBaa.accepted, false);
+
+  const r8OneOfEnum = JSON.stringify({
+    oneOf: [{ enum: Array.from({ length: 2048 }, (_, i) => i) }, { type: "string" }],
+  });
+  const tOneOf0 = performance.now();
+  const r8OneOfRes = JSON.parse(bridge.compile_schema_playground(r8OneOfEnum));
+  const oneOfMs = performance.now() - tOneOf0;
+  assert.equal(r8OneOfRes.ok, true);
+  assert.ok(oneOfMs < 5000, `2048-enum oneOf took too long: ${oneOfMs.toFixed(1)}ms`);
+
+  const depKeys = Array.from({ length: 4000 }, (_, i) => `k${i}`);
+  const r8DepSchema = JSON.stringify({
+    type: "object",
+    maxProperties: 4000,
+    dependentRequired: Object.fromEntries(depKeys.map((k) => [k, ["k0"]])),
+  });
+  const r8DepText = JSON.stringify(Object.fromEntries(depKeys.map((k) => [k, 0])));
+  const tDep0 = performance.now();
+  const r8DepStep = JSON.parse(
+    bridge.step_decode_playground(r8DepSchema, "schema_layer2", r8DepText, '["<eos>"]'),
+  );
+  const depMs = performance.now() - tDep0;
+  assert.equal(r8DepStep.ok, true);
+  assert.equal(r8DepStep.accepted, true);
+  assert.equal(r8DepStep.is_complete, true);
+  assert.ok(depMs < 5000, `4k dependentRequired object took too long: ${depMs.toFixed(1)}ms`);
+
+  const tStr0 = performance.now();
+  const r8StrStep = JSON.parse(
+    bridge.step_decode_playground(
+      '{"type":"string","maxLength":20000}',
+      "schema_layer2",
+      JSON.stringify("a".repeat(16000)),
+      '["<eos>"]',
+    ),
+  );
+  const strMs = performance.now() - tStr0;
+  assert.equal(r8StrStep.ok, true);
+  assert.equal(r8StrStep.accepted, true);
+  assert.equal(r8StrStep.is_complete, true);
+  assert.ok(strMs < 5000, `16k string maxLength took too long: ${strMs.toFixed(1)}ms`);
+
+  const tMc0 = performance.now();
+  const r8McStep = JSON.parse(
+    bridge.step_decode_playground(
+      '{"type":"array","contains":true,"maxContains":4000}',
+      "schema_layer2",
+      "[" + "0,".repeat(3999) + "0]",
+      '["<eos>"]',
+    ),
+  );
+  const mcMs = performance.now() - tMc0;
+  assert.equal(r8McStep.ok, true);
+  assert.equal(r8McStep.accepted, true);
+  assert.equal(r8McStep.is_complete, true);
+  assert.ok(mcMs < 5000, `4k maxContains array took too long: ${mcMs.toFixed(1)}ms`);
+
+  const r8BadMax0 = JSON.parse(
+    bridge.compile_schema_playground('{"type":"array","items":42,"maxItems":0}'),
+  );
+  assert.equal(r8BadMax0.ok, false);
 
   // Regression R5: EvaluationLimit in Playground step_decode_playground populates eos_block_reason & layer2_error
   const selfRefStep = JSON.parse(

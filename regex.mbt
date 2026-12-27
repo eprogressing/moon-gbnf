@@ -7,6 +7,15 @@ let max_quantifier : Int32 = 1000
 let max_regex_depth : Int32 = 128
 
 ///|
+/// Maximum cumulative compilation steps across Layer 1 regex anchor resolution,
+/// AST encoding, and expression simplification (guards against O(N^2)/exponential blowup).
+let max_regex_compile_steps : Int32 = 100_000
+
+///|
+/// Maximum distinct alternation branches emitted for a single Layer 1 regex `Alt` node.
+let max_regex_alt_branches : Int32 = 4096
+
+///|
 /// Errors raised when parsing or compiling a regular expression pattern to GBNF.
 #derive(Debug, Eq)
 pub(all) enum RegexError {
@@ -793,37 +802,49 @@ fn RegexParser::parse_alt(self : RegexParser) -> Result[RNode, RegexError] {
 }
 
 ///|
-fn rnode_is_nullable(node : RNode) -> Bool {
-  // Flatten RSeq chains iteratively so long flat regexes never overflow the call stack.
-  let stack : Array[RNode] = [node]
-  while stack.length() > 0 {
-    match stack.pop() {
+/// Bounded structural equality check for small `RNode` trees (iterative, O(1) call stack).
+/// Returns `true` only when `a` and `b` are provably identical within `max_nodes` checks.
+fn rnode_bounded_eq(a : RNode, b : RNode, max_nodes : Int32) -> Bool {
+  let work : Array[(RNode, RNode)] = [(a, b)]
+  let mut checked = 0
+  while work.length() > 0 {
+    checked += 1
+    if checked > max_nodes {
+      return false
+    }
+    let (lhs, rhs) = match work.pop() {
+      Some(p) => p
       None => break
-      Some(cur) =>
-        match cur {
-          REmpty => ()
-          RLit(_) | RClass(_) | RStartAnchor | REndAnchor => return false
-          RSeq(items) =>
-            for i = items.length() - 1; i >= 0; i = i - 1 {
-              stack.push(items[i])
-            }
-          RAlt(branches) => {
-            let mut any_null = false
-            for b in branches {
-              if rnode_is_nullable(b) {
-                any_null = true
-                break
-              }
-            }
-            if !any_null {
-              return false
-            }
-          }
-          RRepeat(inner, min_v, _) =>
-            if min_v > 0 && !rnode_is_nullable(inner) {
-              return false
-            }
+    }
+    match (lhs, rhs) {
+      (REmpty, REmpty)
+      | (RStartAnchor, RStartAnchor)
+      | (REndAnchor, REndAnchor) => ()
+      (RLit(ca), RLit(cb)) => if ca != cb { return false }
+      (RClass(ra), RClass(rb)) => if ra != rb { return false }
+      (RSeq(sa), RSeq(sb)) => {
+        if sa.length() != sb.length() {
+          return false
         }
+        for i = 0; i < sa.length(); i = i + 1 {
+          work.push((sa[i], sb[i]))
+        }
+      }
+      (RAlt(aa), RAlt(ab)) => {
+        if aa.length() != ab.length() {
+          return false
+        }
+        for i = 0; i < aa.length(); i = i + 1 {
+          work.push((aa[i], ab[i]))
+        }
+      }
+      (RRepeat(ia, mina, maxa), RRepeat(ib, minb, maxb)) => {
+        if mina != minb || maxa != maxb {
+          return false
+        }
+        work.push((ia, ib))
+      }
+      _ => return false
     }
   }
   true
@@ -842,6 +863,7 @@ priv struct AnchoredBucket {
   start : Bool
   end : Bool
   node : RNode
+  nullable : Bool
 }
 
 ///|
@@ -850,31 +872,37 @@ fn add_bucket(
   start : Bool,
   end : Bool,
   node : RNode,
+  nullable : Bool,
 ) -> Unit {
   for i = 0; i < buckets.length(); i = i + 1 {
     if buckets[i].start == start && buckets[i].end == end {
       let existing = buckets[i].node
+      let merged_nullable = buckets[i].nullable || nullable
       let merged = match (existing, node) {
         (REmpty, REmpty) => REmpty
-        (RAlt(bs), _) => {
-          let next = bs.copy()
-          next.push(node)
-          RAlt(next)
-        }
-        _ => RAlt([existing, node])
+        _ =>
+          if rnode_bounded_eq(existing, node, 16) {
+            existing
+          } else {
+            match existing {
+              RAlt(bs) if bs.length() > 0 &&
+                rnode_bounded_eq(bs[bs.length() - 1], node, 16) => existing
+              _ => RAlt([existing, node])
+            }
+          }
       }
-      buckets[i] = { start, end, node: merged, }
+      buckets[i] = { start, end, node: merged, nullable: merged_nullable, }
       return
     }
   }
-  buckets.push({ start, end, node, })
+  buckets.push({ start, end, node, nullable, })
 }
 
 ///|
 fn merge_buckets(list : Array[AnchoredBucket]) -> Array[AnchoredBucket] {
   let out : Array[AnchoredBucket] = []
   for b in list {
-    add_bucket(out, b.start, b.end, b.node)
+    add_bucket(out, b.start, b.end, b.node, b.nullable)
   }
   out
 }
@@ -884,10 +912,10 @@ fn find_bucket(
   buckets : Array[AnchoredBucket],
   start : Bool,
   end : Bool,
-) -> RNode? {
+) -> AnchoredBucket? {
   for b in buckets {
     if b.start == start && b.end == end {
-      return Some(b.node)
+      return Some(b)
     }
   }
   None
@@ -902,19 +930,25 @@ fn concat_buckets(
   for a in left {
     for b in right {
       if a.end && b.start {
-        if rnode_is_nullable(a.node) && rnode_is_nullable(b.node) {
-          add_bucket(out, true, true, REmpty)
+        if a.nullable && b.nullable {
+          add_bucket(out, true, true, REmpty, true)
         }
       } else if a.end {
-        if rnode_is_nullable(b.node) {
-          add_bucket(out, a.start, true, a.node)
+        if b.nullable {
+          add_bucket(out, a.start, true, a.node, a.nullable)
         }
       } else if b.start {
-        if rnode_is_nullable(a.node) {
-          add_bucket(out, true, b.end, b.node)
+        if a.nullable {
+          add_bucket(out, true, b.end, b.node, b.nullable)
         }
       } else {
-        add_bucket(out, a.start, b.end, rseq2(a.node, b.node))
+        add_bucket(
+          out,
+          a.start,
+          b.end,
+          rseq2(a.node, b.node),
+          a.nullable && b.nullable,
+        )
       }
     }
   }
@@ -937,7 +971,7 @@ fn repeat_buckets(
 ) -> Array[AnchoredBucket] {
   let out : Array[AnchoredBucket] = []
   if min_v == 0 && max_v == Some(0) {
-    add_bucket(out, false, false, REmpty)
+    add_bucket(out, false, false, REmpty, true)
     return out
   }
   let free = find_bucket(inner, false, false)
@@ -945,51 +979,65 @@ fn repeat_buckets(
   let e_only = find_bucket(inner, false, true)
   let both = find_bucket(inner, true, true)
   if min_v == 0 {
-    add_bucket(out, false, false, REmpty)
+    add_bucket(out, false, false, REmpty, true)
   }
   match free {
-    Some(f) => {
+    Some(fb) => {
       let lo = if min_v == 0 { 1 } else { min_v }
       match max_v {
         Some(mx) if mx < lo => ()
-        _ => add_bucket(out, false, false, RRepeat(f, lo, max_v))
+        _ =>
+          add_bucket(
+            out,
+            false,
+            false,
+            RRepeat(fb.node, lo, max_v),
+            lo == 0 || fb.nullable,
+          )
       }
     }
     None => ()
   }
   let s_nullable = match s_only {
-    Some(s) => rnode_is_nullable(s)
+    Some(sb) => sb.nullable
     None => false
   }
   let e_nullable = match e_only {
-    Some(e) => rnode_is_nullable(e)
+    Some(eb) => eb.nullable
     None => false
   }
   let f_nullable = match free {
-    Some(f) => rnode_is_nullable(f)
+    Some(fb) => fb.nullable
     None => false
   }
   match s_only {
-    Some(s) =>
+    Some(sb) =>
       match free {
-        Some(f) => {
+        Some(fb) => {
           let rem_min = if min_v > 1 && !(s_nullable || f_nullable) {
             min_v - 1
           } else {
             0
           }
           let rem_max = dec_opt_bound(max_v, 1)
-          let tail = match rem_max {
-            Some(0) => REmpty
-            Some(mx) if mx < rem_min => REmpty
-            _ => RRepeat(f, rem_min, rem_max)
+          let (tail, tail_null) = match rem_max {
+            Some(0) => (REmpty, true)
+            Some(mx) if mx < rem_min => (REmpty, true)
+            _ =>
+              (RRepeat(fb.node, rem_min, rem_max), rem_min == 0 || f_nullable)
           }
           let ok_max = match rem_max {
             None => true
             Some(mx) => mx >= 0 && mx >= rem_min
           }
           if ok_max {
-            add_bucket(out, true, false, rseq2(s, tail))
+            add_bucket(
+              out,
+              true,
+              false,
+              rseq2(sb.node, tail),
+              s_nullable && tail_null,
+            )
           }
         }
         None => {
@@ -999,33 +1047,40 @@ fn repeat_buckets(
             Some(mx) => mx >= 1 && mx >= min_v
           }
           if ok_min && ok_max {
-            add_bucket(out, true, false, s)
+            add_bucket(out, true, false, sb.node, s_nullable)
           }
         }
       }
     None => ()
   }
   match e_only {
-    Some(e) =>
+    Some(eb) =>
       match free {
-        Some(f) => {
+        Some(fb) => {
           let rem_min = if min_v > 1 && !(e_nullable || f_nullable) {
             min_v - 1
           } else {
             0
           }
           let rem_max = dec_opt_bound(max_v, 1)
-          let head = match rem_max {
-            Some(0) => REmpty
-            Some(mx) if mx < rem_min => REmpty
-            _ => RRepeat(f, rem_min, rem_max)
+          let (head, head_null) = match rem_max {
+            Some(0) => (REmpty, true)
+            Some(mx) if mx < rem_min => (REmpty, true)
+            _ =>
+              (RRepeat(fb.node, rem_min, rem_max), rem_min == 0 || f_nullable)
           }
           let ok_max = match rem_max {
             None => true
             Some(mx) => mx >= 0 && mx >= rem_min
           }
           if ok_max {
-            add_bucket(out, false, true, rseq2(head, e))
+            add_bucket(
+              out,
+              false,
+              true,
+              rseq2(head, eb.node),
+              head_null && e_nullable,
+            )
           }
         }
         None => {
@@ -1035,16 +1090,16 @@ fn repeat_buckets(
             Some(mx) => mx >= 1 && mx >= min_v
           }
           if ok_min && ok_max {
-            add_bucket(out, false, true, e)
+            add_bucket(out, false, true, eb.node, e_nullable)
           }
         }
       }
     None => ()
   }
   match (s_only, e_only) {
-    (Some(s), Some(e)) =>
+    (Some(sb), Some(eb)) =>
       match free {
-        Some(f) => {
+        Some(fb) => {
           let ok_max = match max_v {
             None => true
             Some(mx) => mx >= 2 && mx >= min_v
@@ -1057,11 +1112,18 @@ fn repeat_buckets(
               0
             }
             let rem_max = dec_opt_bound(max_v, 2)
-            let mid = match rem_max {
-              Some(0) => REmpty
-              _ => RRepeat(f, rem_min, rem_max)
+            let (mid, mid_null) = match rem_max {
+              Some(0) => (REmpty, true)
+              _ =>
+                (RRepeat(fb.node, rem_min, rem_max), rem_min == 0 || f_nullable)
             }
-            add_bucket(out, true, true, rseq2(s, rseq2(mid, e)))
+            add_bucket(
+              out,
+              true,
+              true,
+              rseq2(sb.node, rseq2(mid, eb.node)),
+              s_nullable && mid_null && e_nullable,
+            )
           }
         }
         None => {
@@ -1071,23 +1133,29 @@ fn repeat_buckets(
             Some(mx) => mx >= 2 && mx >= min_v
           }
           if ok_min && ok_max {
-            add_bucket(out, true, true, rseq2(s, e))
+            add_bucket(
+              out,
+              true,
+              true,
+              rseq2(sb.node, eb.node),
+              s_nullable && e_nullable,
+            )
           }
         }
       }
     _ => ()
   }
   match both {
-    Some(b) => {
+    Some(bb) => {
       let ok_max = match max_v {
         None => true
         Some(mx) => mx >= 1 && mx >= min_v
       }
       if ok_max {
         if min_v <= 1 || f_nullable || s_nullable || e_nullable {
-          add_bucket(out, true, true, b)
-        } else if rnode_is_nullable(b) {
-          add_bucket(out, true, true, REmpty)
+          add_bucket(out, true, true, bb.node, bb.nullable)
+        } else if bb.nullable {
+          add_bucket(out, true, true, REmpty, true)
         }
       }
     }
@@ -1097,36 +1165,112 @@ fn repeat_buckets(
 }
 
 ///|
-fn resolve_anchors(node : RNode) -> Array[AnchoredBucket] {
-  match node {
-    REmpty => [{ start: false, end: false, node: REmpty, }]
-    RLit(_) | RClass(_) => [{ start: false, end: false, node, }]
-    RStartAnchor => [{ start: true, end: false, node: REmpty, }]
-    REndAnchor => [{ start: false, end: true, node: REmpty, }]
-    RAlt(branches) => {
-      let all : Array[AnchoredBucket] = []
-      for b in branches {
-        for item in resolve_anchors(b) {
-          all.push(item)
-        }
-      }
-      merge_buckets(all)
-    }
-    RSeq(items) => {
-      let mut acc : Array[AnchoredBucket] = [
-        { start: false, end: false, node: REmpty, },
-      ]
-      for item in items {
-        acc = concat_buckets(acc, resolve_anchors(item))
-        if acc.length() == 0 {
-          return acc
-        }
-      }
-      acc
-    }
-    RRepeat(inner, min_v, max_v) =>
-      repeat_buckets(resolve_anchors(inner), min_v, max_v)
+fn check_regex_step(steps : Ref[Int32]) -> Result[Unit, RegexError] {
+  steps.val += 1
+  if steps.val > max_regex_compile_steps {
+    return Err(
+      UnsupportedFeature(
+        "regex compilation complexity budget (\{max_regex_compile_steps}) exceeded",
+      ),
+    )
   }
+  Ok(())
+}
+
+///|
+priv enum AnchorTask {
+  VisitAnchor(RNode)
+  CombineAlt(Int32)
+  CombineSeq(Int32)
+  CombineRepeat(Int32, Int32?)
+}
+
+///|
+/// Iteratively resolve `^` / `$` anchors into anchored buckets (O(1) call stack,
+/// O(1) cached nullability, and bounded by `max_regex_compile_steps`).
+fn resolve_anchors(
+  root : RNode,
+  steps : Ref[Int32],
+) -> Result[Array[AnchoredBucket], RegexError] {
+  let tasks : Array[AnchorTask] = [VisitAnchor(root)]
+  let results : Array[Array[AnchoredBucket]] = []
+  while tasks.length() > 0 {
+    match tasks.pop() {
+      None => break
+      Some(VisitAnchor(node)) => {
+        match check_regex_step(steps) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match node {
+          REmpty =>
+            results.push([
+              { start: false, end: false, node: REmpty, nullable: true, },
+            ])
+          RLit(_) | RClass(_) =>
+            results.push([{ start: false, end: false, node, nullable: false, }])
+          RStartAnchor =>
+            results.push([
+              { start: true, end: false, node: REmpty, nullable: true, },
+            ])
+          REndAnchor =>
+            results.push([
+              { start: false, end: true, node: REmpty, nullable: true, },
+            ])
+          RAlt(branches) => {
+            tasks.push(CombineAlt(branches.length()))
+            for i = branches.length() - 1; i >= 0; i = i - 1 {
+              tasks.push(VisitAnchor(branches[i]))
+            }
+          }
+          RSeq(items) => {
+            tasks.push(CombineSeq(items.length()))
+            for i = items.length() - 1; i >= 0; i = i - 1 {
+              tasks.push(VisitAnchor(items[i]))
+            }
+          }
+          RRepeat(inner, min_v, max_v) => {
+            tasks.push(CombineRepeat(min_v, max_v))
+            tasks.push(VisitAnchor(inner))
+          }
+        }
+      }
+      Some(CombineAlt(count)) => {
+        let base = results.length() - count
+        let all : Array[AnchoredBucket] = []
+        for i = base; i < results.length(); i = i + 1 {
+          for item in results[i] {
+            all.push(item)
+          }
+        }
+        for _i = 0; _i < count; _i = _i + 1 {
+          let _ = results.pop()
+        }
+        results.push(merge_buckets(all))
+      }
+      Some(CombineSeq(count)) => {
+        let base = results.length() - count
+        let mut acc : Array[AnchoredBucket] = [
+          { start: false, end: false, node: REmpty, nullable: true, },
+        ]
+        for i = base; i < results.length(); i = i + 1 {
+          acc = concat_buckets(acc, results[i])
+          if acc.length() == 0 {
+            break
+          }
+        }
+        for _i = 0; _i < count; _i = _i + 1 {
+          let _ = results.pop()
+        }
+        results.push(acc)
+      }
+      Some(CombineRepeat(min_v, max_v)) => {
+        let inner = results.pop().unwrap_or([])
+        results.push(repeat_buckets(inner, min_v, max_v))
+      }
+    }
+  }
+  Ok(results.pop().unwrap_or([]))
 }
 
 ///|
@@ -1603,143 +1747,364 @@ fn encode_charset_json(ranges : Array[CharRange]) -> Expr {
 }
 
 ///|
-fn encode_rnode(node : RNode, json_string : Bool) -> Expr {
-  match node {
-    REmpty => Literal([])
-    RLit(cp) => if json_string { encode_lit_json(cp) } else { Literal([cp]) }
-    RClass(ranges) =>
-      if json_string {
-        encode_charset_json(ranges)
-      } else if is_all_unicode_ranges(ranges) {
-        AnyChar
-      } else {
-        let comp = complement_ranges(ranges)
-        if comp.length() > 0 && comp.length() < ranges.length() {
-          CharClass(comp, true)
-        } else if ranges.length() == 1 && ranges[0].start == ranges[0].end {
-          Literal([ranges[0].start])
-        } else {
-          CharClass(ranges, false)
+priv enum EncodeTask {
+  EncNode(RNode)
+  BuildSeq(Int32)
+  BuildAlt(Int32)
+  BuildRepeat(Int32, Int32?)
+}
+
+///|
+/// Bounded structural key for `Expr` deduplication (iterative, O(1) call stack).
+/// Returns `Some(key)` when `expr` has at most `max_nodes` AST nodes, or `None` if larger.
+fn expr_key_bounded(root : Expr, max_nodes : Int32) -> String? {
+  let buf = StringBuilder()
+  let ops : Array[WriteExprOp] = [WriteNode(root, 0)]
+  let mut nodes = 0
+  while ops.length() > 0 {
+    match ops.pop() {
+      None => break
+      Some(WriteText(s)) => buf.write_string(s)
+      Some(WriteNode(expr, _)) => {
+        nodes += 1
+        if nodes > max_nodes {
+          return None
         }
-      }
-    RStartAnchor | REndAnchor => Literal([])
-    RSeq(items) => {
-      // Iteratively flatten nested binary RSeq trees produced by `resolve_anchors`
-      // so long flat regex patterns (e.g. 12,000 literals) encode in O(1) call stack.
-      let flat_nodes : Array[RNode] = []
-      let work : Array[RNode] = []
-      for i = items.length() - 1; i >= 0; i = i - 1 {
-        work.push(items[i])
-      }
-      while work.length() > 0 {
-        match work.pop() {
-          None => break
-          Some(RSeq(sub)) =>
-            for i = sub.length() - 1; i >= 0; i = i - 1 {
-              work.push(sub[i])
+        match expr {
+          Literal(codes) => {
+            buf.write_string("L[")
+            for c in codes {
+              buf.write_string("\{c},")
             }
-          Some(other) => flat_nodes.push(other)
+            buf.write_char(']')
+          }
+          CharClass(ranges, neg) => {
+            buf.write_string(if neg { "CN[" } else { "CP[" })
+            for r in ranges {
+              buf.write_string("\{r.start}-\{r.end},")
+            }
+            buf.write_char(']')
+          }
+          RuleRef(name) => buf.write_string("R(\{name})")
+          AnyChar => buf.write_char('.')
+          Seq(items) => {
+            buf.write_string("S(")
+            ops.push(WriteText(")"))
+            for i = items.length() - 1; i >= 0; i = i - 1 {
+              ops.push(WriteNode(items[i], 0))
+              if i > 0 {
+                ops.push(WriteText(","))
+              }
+            }
+          }
+          Alt(branches) => {
+            buf.write_string("A(")
+            ops.push(WriteText(")"))
+            for i = branches.length() - 1; i >= 0; i = i - 1 {
+              ops.push(WriteNode(branches[i], 0))
+              if i > 0 {
+                ops.push(WriteText("|"))
+              }
+            }
+          }
+          Repeat(inner, min_v, max_v) => {
+            let max_s = match max_v {
+              Some(m) => "\{m}"
+              None => "*"
+            }
+            buf.write_string("Q(\{min_v},\{max_s},")
+            ops.push(WriteText(")"))
+            ops.push(WriteNode(inner, 0))
+          }
         }
       }
-      let exprs : Array[Expr] = []
-      for item in flat_nodes {
-        exprs.push(encode_rnode(item, json_string))
-      }
-      simplify_expr(Seq(exprs))
     }
-    RAlt(branches) => {
-      let exprs : Array[Expr] = []
-      for b in branches {
-        exprs.push(encode_rnode(b, json_string))
+  }
+  Some(buf.to_string())
+}
+
+///|
+/// Single-level O(N) sequence simplifier (children already simplified): flattens direct
+/// `Seq` children, drops empty literals, and coalesces adjacent `Literal` nodes in O(N)
+/// without quadratic array copying.
+fn simplify_seq_shallow(items : Array[Expr]) -> Expr {
+  let coalesced : Array[Expr] = []
+  let mut cur_lit : Array[Int32]? = None
+  let flush_lit = fn() {
+    match cur_lit {
+      Some(buf) => {
+        if buf.length() > 0 {
+          coalesced.push(Literal(buf))
+        }
+        cur_lit = None
       }
-      simplify_expr(Alt(exprs))
+      None => ()
     }
-    RRepeat(inner, min_v, max_v) =>
-      simplify_expr(Repeat(encode_rnode(inner, json_string), min_v, max_v))
+  }
+  let push_flat_item = fn(item : Expr) {
+    match item {
+      Literal(codes) =>
+        if codes.length() > 0 {
+          match cur_lit {
+            Some(buf) =>
+              for c in codes {
+                buf.push(c)
+              }
+            None => cur_lit = Some(codes.copy())
+          }
+        }
+      _ => {
+        flush_lit()
+        coalesced.push(item)
+      }
+    }
+  }
+  for item in items {
+    match item {
+      Seq(inner) =>
+        for sub in inner {
+          push_flat_item(sub)
+        }
+      _ => push_flat_item(item)
+    }
+  }
+  flush_lit()
+  if coalesced.length() == 0 {
+    Literal([])
+  } else if coalesced.length() == 1 {
+    coalesced[0]
+  } else {
+    Seq(coalesced)
   }
 }
 
 ///|
-fn simplify_expr(expr : Expr) -> Expr {
-  match expr {
-    Seq(items) => {
-      let flat : Array[Expr] = []
-      for item in items {
-        let s = simplify_expr(item)
-        match s {
-          Seq(inner) =>
-            for sub in inner {
-              flat.push(sub)
-            }
-          Literal(codes) if codes.length() == 0 => ()
-          _ => flat.push(s)
+/// Single-level O(N) alternation simplifier (children already simplified): flattens direct
+/// `Alt` children, deduplicates small branches via O(1) map lookup, and enforces
+/// `max_regex_alt_branches`.
+fn simplify_alt_shallow(branches : Array[Expr]) -> Result[Expr, RegexError] {
+  let flat : Array[Expr] = []
+  let seen : Map[String, Bool] = Map([])
+  let push_branch = fn(b : Expr) -> Result[Unit, RegexError] {
+    match expr_key_bounded(b, 64) {
+      Some(k) => if seen.contains(k) { return Ok(()) } else { seen[k] = true }
+      None => ()
+    }
+    flat.push(b)
+    if flat.length() > max_regex_alt_branches {
+      return Err(
+        UnsupportedFeature(
+          "regex alternation exceeds maximum distinct branch limit (\{max_regex_alt_branches})",
+        ),
+      )
+    }
+    Ok(())
+  }
+  for b in branches {
+    match b {
+      Alt(inner) =>
+        for sub in inner {
+          match push_branch(sub) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
         }
-      }
-      // Coalesce adjacent Literal nodes
-      let coalesced : Array[Expr] = []
-      for item in flat {
-        match item {
-          Literal(codes) if coalesced.length() > 0 =>
-            match coalesced[coalesced.length() - 1] {
-              Literal(prev) => {
-                let combined = prev.copy()
-                for c in codes {
-                  combined.push(c)
-                }
-                coalesced[coalesced.length() - 1] = Literal(combined)
-              }
-              _ => coalesced.push(item)
-            }
-          _ => coalesced.push(item)
+      _ =>
+        match push_branch(b) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
         }
-      }
-      if coalesced.length() == 0 {
-        Literal([])
-      } else if coalesced.length() == 1 {
-        coalesced[0]
+    }
+  }
+  if flat.length() == 0 {
+    Ok(Literal([]))
+  } else if flat.length() == 1 {
+    Ok(flat[0])
+  } else {
+    Ok(Alt(flat))
+  }
+}
+
+///|
+fn simplify_repeat_shallow(inner : Expr, min_v : Int32, max_v : Int32?) -> Expr {
+  if min_v == 0 && max_v == Some(0) {
+    return Literal([])
+  }
+  match inner {
+    Literal(codes) if codes.length() == 0 => Literal([])
+    _ =>
+      if min_v == 1 && max_v == Some(1) {
+        inner
       } else {
-        Seq(coalesced)
+        Repeat(inner, min_v, max_v)
       }
+  }
+}
+
+///|
+/// Simplify an `Expr` tree bottom-up using an explicit heap stack (O(1) call stack,
+/// O(N) literal coalescing and alternation deduplication).
+fn simplify_expr(root : Expr) -> Expr {
+  match root {
+    Seq(items) => {
+      let simplified : Array[Expr] = Array(capacity=items.length())
+      for item in items {
+        simplified.push(simplify_expr(item))
+      }
+      simplify_seq_shallow(simplified)
     }
     Alt(branches) => {
-      let flat : Array[Expr] = []
+      let simplified : Array[Expr] = Array(capacity=branches.length())
       for b in branches {
-        let s = simplify_expr(b)
-        match s {
-          Alt(inner) =>
-            for sub in inner {
-              if !flat.contains(sub) {
-                flat.push(sub)
+        simplified.push(simplify_expr(b))
+      }
+      match simplify_alt_shallow(simplified) {
+        Ok(e) => e
+        Err(_) => Alt(simplified)
+      }
+    }
+    Repeat(inner, min_v, max_v) =>
+      simplify_repeat_shallow(simplify_expr(inner), min_v, max_v)
+    _ => root
+  }
+}
+
+///|
+/// Iteratively encode an `RNode` (including arbitrarily deep generated `RSeq`, `RAlt`,
+/// and `RRepeat` trees) into a simplified GBNF `Expr` in O(1) call stack while enforcing
+/// `max_regex_compile_steps` and `max_regex_alt_branches`.
+fn encode_rnode(
+  root : RNode,
+  json_string : Bool,
+  steps : Ref[Int32],
+) -> Result[Expr, RegexError] {
+  let tasks : Array[EncodeTask] = [EncNode(root)]
+  let out_stack : Array[Expr] = []
+  while tasks.length() > 0 {
+    match tasks.pop() {
+      None => break
+      Some(EncNode(node)) => {
+        match check_regex_step(steps) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+        match node {
+          REmpty | RStartAnchor | REndAnchor => out_stack.push(Literal([]))
+          RLit(cp) =>
+            out_stack.push(
+              if json_string {
+                encode_lit_json(cp)
+              } else {
+                Literal([cp])
+              },
+            )
+          RClass(ranges) =>
+            if json_string {
+              out_stack.push(encode_charset_json(ranges))
+            } else if is_all_unicode_ranges(ranges) {
+              out_stack.push(AnyChar)
+            } else {
+              let comp = complement_ranges(ranges)
+              if comp.length() > 0 && comp.length() < ranges.length() {
+                out_stack.push(CharClass(comp, true))
+              } else if ranges.length() == 1 && ranges[0].start == ranges[0].end {
+                out_stack.push(Literal([ranges[0].start]))
+              } else {
+                out_stack.push(CharClass(ranges, false))
               }
             }
-          _ => if !flat.contains(s) { flat.push(s) }
+          RSeq(items) => {
+            // Iteratively flatten nested RSeq trees without call-stack recursion.
+            let flat_nodes : Array[RNode] = []
+            let work : Array[RNode] = []
+            for i = items.length() - 1; i >= 0; i = i - 1 {
+              work.push(items[i])
+            }
+            while work.length() > 0 {
+              match work.pop() {
+                None => break
+                Some(RSeq(sub)) => {
+                  match check_regex_step(steps) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+                  for i = sub.length() - 1; i >= 0; i = i - 1 {
+                    work.push(sub[i])
+                  }
+                }
+                Some(other) => flat_nodes.push(other)
+              }
+            }
+            tasks.push(BuildSeq(flat_nodes.length()))
+            for i = flat_nodes.length() - 1; i >= 0; i = i - 1 {
+              tasks.push(EncNode(flat_nodes[i]))
+            }
+          }
+          RAlt(branches) => {
+            // Iteratively flatten nested RAlt trees without call-stack recursion.
+            let flat_nodes : Array[RNode] = []
+            let work : Array[RNode] = []
+            for i = branches.length() - 1; i >= 0; i = i - 1 {
+              work.push(branches[i])
+            }
+            while work.length() > 0 {
+              match work.pop() {
+                None => break
+                Some(RAlt(sub)) => {
+                  match check_regex_step(steps) {
+                    Ok(_) => ()
+                    Err(e) => return Err(e)
+                  }
+                  for i = sub.length() - 1; i >= 0; i = i - 1 {
+                    work.push(sub[i])
+                  }
+                }
+                Some(other) => flat_nodes.push(other)
+              }
+            }
+            tasks.push(BuildAlt(flat_nodes.length()))
+            for i = flat_nodes.length() - 1; i >= 0; i = i - 1 {
+              tasks.push(EncNode(flat_nodes[i]))
+            }
+          }
+          RRepeat(inner, min_v, max_v) => {
+            tasks.push(BuildRepeat(min_v, max_v))
+            tasks.push(EncNode(inner))
+          }
         }
       }
-      if flat.length() == 0 {
-        Literal([])
-      } else if flat.length() == 1 {
-        flat[0]
-      } else {
-        Alt(flat)
+      Some(BuildSeq(count)) => {
+        let base = out_stack.length() - count
+        let items : Array[Expr] = Array(capacity=count)
+        for i = base; i < out_stack.length(); i = i + 1 {
+          items.push(out_stack[i])
+        }
+        for _i = 0; _i < count; _i = _i + 1 {
+          let _ = out_stack.pop()
+        }
+        out_stack.push(simplify_seq_shallow(items))
+      }
+      Some(BuildAlt(count)) => {
+        let base = out_stack.length() - count
+        let branches : Array[Expr] = Array(capacity=count)
+        for i = base; i < out_stack.length(); i = i + 1 {
+          branches.push(out_stack[i])
+        }
+        for _i = 0; _i < count; _i = _i + 1 {
+          let _ = out_stack.pop()
+        }
+        match simplify_alt_shallow(branches) {
+          Ok(e) => out_stack.push(e)
+          Err(e) => return Err(e)
+        }
+      }
+      Some(BuildRepeat(min_v, max_v)) => {
+        let inner = out_stack.pop().unwrap_or(Literal([]))
+        out_stack.push(simplify_repeat_shallow(inner, min_v, max_v))
       }
     }
-    Repeat(inner, min_v, max_v) => {
-      if min_v == 0 && max_v == Some(0) {
-        return Literal([])
-      }
-      let s = simplify_expr(inner)
-      match s {
-        Literal(codes) if codes.length() == 0 => Literal([])
-        _ =>
-          if min_v == 1 && max_v == Some(1) {
-            s
-          } else {
-            Repeat(s, min_v, max_v)
-          }
-      }
-    }
-    _ => expr
   }
+  Ok(out_stack.pop().unwrap_or(Literal([])))
 }
 
 ///|
@@ -1763,7 +2128,11 @@ pub fn regex_to_expr(
     Some(_) => return Err(InvalidSyntax("Unexpected trailing input in regex"))
     None => ()
   }
-  let buckets = resolve_anchors(ast)
+  let steps : Ref[Int32] = { val: 0, }
+  let buckets = match resolve_anchors(ast, steps) {
+    Ok(bs) => bs
+    Err(e) => return Err(e)
+  }
   if buckets.length() == 0 {
     return Err(UnsupportedFeature("Impossible or mid-pattern anchor in regex"))
   }
@@ -1771,7 +2140,10 @@ pub fn regex_to_expr(
   let any_star = Repeat(any_atom, 0, None)
   let branches : Array[Expr] = []
   for b in buckets {
-    let body = encode_rnode(b.node, json_string)
+    let body = match encode_rnode(b.node, json_string, steps) {
+      Ok(e) => e
+      Err(e) => return Err(e)
+    }
     let parts : Array[Expr] = []
     if !b.start {
       parts.push(any_star)
@@ -1797,9 +2169,9 @@ pub fn regex_to_expr(
       ) {
       parts.push(any_star)
     }
-    branches.push(simplify_expr(Seq(parts)))
+    branches.push(simplify_seq_shallow(parts))
   }
-  Ok(simplify_expr(Alt(branches)))
+  simplify_alt_shallow(branches)
 }
 
 ///|

@@ -88,64 +88,83 @@ fn expr_prec(expr : Expr) -> Int32 {
 }
 
 ///|
-fn write_expr(buf : StringBuilder, expr : Expr, parent_prec : Int32) -> Unit {
-  let prec = expr_prec(expr)
-  let needs_parens = prec < parent_prec
-  if needs_parens {
-    buf.write_char('(')
-  }
-  match expr {
-    Literal(codes) => {
-      buf.write_char('"')
-      for cp in codes {
-        write_escaped_string_cp(buf, cp)
-      }
-      buf.write_char('"')
-    }
-    CharClass(ranges, negated) => {
-      buf.write_char('[')
-      if negated {
-        buf.write_char('^')
-      }
-      for r in ranges {
-        write_escaped_class_cp(buf, r.start)
-        if r.end != r.start {
-          buf.write_char('-')
-          write_escaped_class_cp(buf, r.end)
+priv enum WriteExprOp {
+  WriteNode(Expr, Int32)
+  WriteText(String)
+}
+
+///|
+/// Iteratively format an `Expr` into `buf` with minimal parenthesization (O(1) call stack).
+fn write_expr(
+  buf : StringBuilder,
+  root : Expr,
+  root_parent_prec : Int32,
+) -> Unit {
+  let ops : Array[WriteExprOp] = [WriteNode(root, root_parent_prec)]
+  while ops.length() > 0 {
+    match ops.pop() {
+      None => break
+      Some(WriteText(s)) => buf.write_string(s)
+      Some(WriteNode(expr, parent_prec)) => {
+        let prec = expr_prec(expr)
+        let needs_parens = prec < parent_prec
+        if needs_parens {
+          buf.write_char('(')
+          ops.push(WriteText(")"))
+        }
+        match expr {
+          Literal(codes) => {
+            buf.write_char('"')
+            for cp in codes {
+              write_escaped_string_cp(buf, cp)
+            }
+            buf.write_char('"')
+          }
+          CharClass(ranges, negated) => {
+            buf.write_char('[')
+            if negated {
+              buf.write_char('^')
+            }
+            for r in ranges {
+              write_escaped_class_cp(buf, r.start)
+              if r.end != r.start {
+                buf.write_char('-')
+                write_escaped_class_cp(buf, r.end)
+              }
+            }
+            buf.write_char(']')
+          }
+          RuleRef(name) => buf.write_string(name)
+          AnyChar => buf.write_char('.')
+          Seq(items) =>
+            for i = items.length() - 1; i >= 0; i = i - 1 {
+              ops.push(WriteNode(items[i], 1))
+              if i > 0 {
+                ops.push(WriteText(" "))
+              }
+            }
+          Alt(branches) =>
+            for i = branches.length() - 1; i >= 0; i = i - 1 {
+              ops.push(WriteNode(branches[i], 0))
+              if i > 0 {
+                ops.push(WriteText(" | "))
+              }
+            }
+          Repeat(inner, min_v, max_v) => {
+            let suffix = match (min_v, max_v) {
+              (0, None) => "*"
+              (1, None) => "+"
+              (0, Some(1)) => "?"
+              (m, Some(n)) if m == n => "{\{m}}"
+              (m, Some(n)) => "{\{m},\{n}}"
+              (m, None) => "{\{m},}"
+            }
+            ops.push(WriteText(suffix))
+            ops.push(WriteNode(inner, 3))
+          }
         }
       }
-      buf.write_char(']')
     }
-    RuleRef(name) => buf.write_string(name)
-    AnyChar => buf.write_char('.')
-    Seq(items) =>
-      for i = 0; i < items.length(); i = i + 1 {
-        if i > 0 {
-          buf.write_char(' ')
-        }
-        write_expr(buf, items[i], 1)
-      }
-    Alt(branches) =>
-      for i = 0; i < branches.length(); i = i + 1 {
-        if i > 0 {
-          buf.write_string(" | ")
-        }
-        write_expr(buf, branches[i], 0)
-      }
-    Repeat(inner, min_v, max_v) => {
-      write_expr(buf, inner, 3)
-      match (min_v, max_v) {
-        (0, None) => buf.write_char('*')
-        (1, None) => buf.write_char('+')
-        (0, Some(1)) => buf.write_char('?')
-        (m, Some(n)) if m == n => buf.write_string("{\{m}}")
-        (m, Some(n)) => buf.write_string("{\{m},\{n}}")
-        (m, None) => buf.write_string("{\{m},}")
-      }
-    }
-  }
-  if needs_parens {
-    buf.write_char(')')
   }
 }
 
