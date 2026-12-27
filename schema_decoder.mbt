@@ -423,7 +423,7 @@ pub fn SchemaDecoder::new(
     mode: DecoderMode::StatefulLayer2,
     validator,
     gbnf_state: GrammarState::new(domain_cg),
-    inc_json: Some(IncJsonState::new()),
+    inc_json: Some(IncJsonState::new_internal()),
     raw_buf: [],
     domain_gbnf_text: Some(domain_gbnf),
     has_dynamic_ref: has_dyn,

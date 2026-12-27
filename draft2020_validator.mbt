@@ -68,6 +68,29 @@ struct Draft202012Validator {
   registry : SchemaRegistry
   format_assertion : Bool
   eval_steps : Ref[Int32]
+  regex_cache : Map[String, Result[EcmaRegex, String]]
+}
+
+///|
+fn Draft202012Validator::eval_regex(
+  self : Draft202012Validator,
+  pattern : String,
+  text : String,
+) -> EcmaEvalOutcome {
+  let compiled_res = match self.regex_cache.get(pattern) {
+    Some(r) => r
+    None => {
+      let r = ecma_compile_regex(pattern)
+      if self.regex_cache.length() < 512 {
+        self.regex_cache[pattern] = r
+      }
+      r
+    }
+  }
+  match compiled_res {
+    Ok(compiled) => ecma_regex_eval_compiled(compiled, pattern, text)
+    Err(e) => EcmaSyntaxError(e)
+  }
 }
 
 ///|
@@ -428,7 +451,13 @@ pub fn Draft202012Validator::new(
     Err(e) => return Err(e)
     Ok(_) => ()
   }
-  Ok({ root_schema, registry, format_assertion, eval_steps: { val: 0, }, })
+  Ok({
+    root_schema,
+    registry,
+    format_assertion,
+    eval_steps: { val: 0, },
+    regex_cache: Map([]),
+  })
 }
 
 ///|
@@ -1165,7 +1194,7 @@ fn Draft202012Validator::eval_schema_object(
             for pat_str, pat_schema in pat_map {
               let pat_ptr = append_pointer_segment(base_ptr, pat_str)
               for inst_key, inst_val in inst_map {
-                let matched = match ecma_regex_eval(pat_str, inst_key) {
+                let matched = match self.eval_regex(pat_str, inst_key) {
                   EcmaMatched => true
                   EcmaNoMatch => false
                   EcmaSyntaxError(msg) =>
@@ -1689,7 +1718,7 @@ fn Draft202012Validator::eval_schema_object(
 
         match obj.get("pattern") {
           Some(String(pat)) =>
-            match ecma_regex_eval(pat, s) {
+            match self.eval_regex(pat, s) {
               EcmaMatched => ()
               EcmaNoMatch => {
                 all_valid = false

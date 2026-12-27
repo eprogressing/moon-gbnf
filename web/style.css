@@ -100,7 +100,8 @@ body {
 .status-badge[data-ok="false"],
 .status-badge[data-status="rejected"],
 .status-badge[data-status="invalid-grammar"],
-.status-badge[data-status="vocab-invalid"] {
+.status-badge[data-status="vocab-invalid"],
+.status-badge[data-status="runtime-error"] {
   color: var(--err);
   border-color: rgba(248, 81, 73, 0.45);
   background: var(--err-soft);

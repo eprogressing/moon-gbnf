@@ -428,6 +428,7 @@ struct IncJsonState {
   mut token_mode : TokenMode
   mut root_value : Json?
   mut in_error : Bool
+  snapshot_events : Bool
 }
 
 ///|
@@ -439,6 +440,21 @@ pub fn IncJsonState::new() -> IncJsonState {
     token_mode: TokenNone,
     root_value: None,
     in_error: false,
+    snapshot_events: true,
+  }
+}
+
+///|
+/// Internal constructor used by `SchemaDecoder` (which never mutates event payloads),
+/// avoiding O(N^2) prefix container cloning on large JSON arrays and objects.
+fn IncJsonState::new_internal() -> IncJsonState {
+  {
+    phase: BeforeRoot,
+    stack: [],
+    token_mode: TokenNone,
+    root_value: None,
+    in_error: false,
+    snapshot_events: false,
   }
 }
 
@@ -615,6 +631,7 @@ pub fn IncJsonState::clone(self : IncJsonState) -> IncJsonState {
     token_mode: clone_token_mode(self.token_mode),
     root_value: root_copy,
     in_error: self.in_error,
+    snapshot_events: self.snapshot_events,
   }
 }
 
@@ -717,7 +734,15 @@ fn IncJsonState::deliver_value(
   if depth == 0 {
     self.root_value = Some(val)
     self.phase = RootDone
-    events.push(IncJsonEvent::RootClosed(clone_json_deep(val)))
+    events.push(
+      IncJsonEvent::RootClosed(
+        if self.snapshot_events {
+          clone_json_deep(val)
+        } else {
+          val
+        },
+      ),
+    )
     return Ok(())
   }
   let top_idx = depth - 1
@@ -736,8 +761,16 @@ fn IncJsonState::deliver_value(
         IncJsonEvent::PropertyValueClosed(
           parent_path,
           k,
-          clone_json_deep(val),
-          clone_json_map(props),
+          if self.snapshot_events {
+            clone_json_deep(val)
+          } else {
+            val
+          },
+          if self.snapshot_events {
+            clone_json_map(props)
+          } else {
+            props
+          },
         ),
       )
       Ok(())
@@ -750,8 +783,16 @@ fn IncJsonState::deliver_value(
         IncJsonEvent::ArrayItemClosed(
           parent_path,
           item_idx,
-          clone_json_deep(val),
-          clone_json_array(items),
+          if self.snapshot_events {
+            clone_json_deep(val)
+          } else {
+            val
+          },
+          if self.snapshot_events {
+            clone_json_array(items)
+          } else {
+            items
+          },
         ),
       )
       Ok(())
@@ -848,7 +889,11 @@ fn IncJsonState::step_structural(
                 events.push(
                   IncJsonEvent::ObjectClosed(
                     obj_path,
-                    clone_json_deep(obj_json),
+                    if self.snapshot_events {
+                      clone_json_deep(obj_json)
+                    } else {
+                      obj_json
+                    },
                   ),
                 )
                 self.deliver_value(obj_json, events)
@@ -896,7 +941,11 @@ fn IncJsonState::step_structural(
                 events.push(
                   IncJsonEvent::ObjectClosed(
                     obj_path,
-                    clone_json_deep(obj_json),
+                    if self.snapshot_events {
+                      clone_json_deep(obj_json)
+                    } else {
+                      obj_json
+                    },
                   ),
                 )
                 self.deliver_value(obj_json, events)
@@ -912,7 +961,14 @@ fn IncJsonState::step_structural(
                 let _ = self.stack.pop()
                 let arr_json = Json::array(items)
                 events.push(
-                  IncJsonEvent::ArrayClosed(arr_path, clone_json_deep(arr_json)),
+                  IncJsonEvent::ArrayClosed(
+                    arr_path,
+                    if self.snapshot_events {
+                      clone_json_deep(arr_json)
+                    } else {
+                      arr_json
+                    },
+                  ),
                 )
                 self.deliver_value(arr_json, events)
               } else {
@@ -928,7 +984,14 @@ fn IncJsonState::step_structural(
                 let _ = self.stack.pop()
                 let arr_json = Json::array(items)
                 events.push(
-                  IncJsonEvent::ArrayClosed(arr_path, clone_json_deep(arr_json)),
+                  IncJsonEvent::ArrayClosed(
+                    arr_path,
+                    if self.snapshot_events {
+                      clone_json_deep(arr_json)
+                    } else {
+                      arr_json
+                    },
+                  ),
                 )
                 self.deliver_value(arr_json, events)
               } else {

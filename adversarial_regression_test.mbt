@@ -984,3 +984,93 @@ test "adversarial R5: transactional $ref rollback, allOf/const/key depth+work bo
   assert_true(inc_deep.accept_str(deep_arr_json) is Ok(_))
   assert_true(inc_deep.clone().current_root_json() is Some(_))
 }
+
+///|
+test "adversarial R6: reserved builtin rule collision, nested verify_merged_compiles, untyped Draft 2020-12 union, regex sort+EAlt, candidate DAG budget" {
+  // 1. R6-P0-01: `$defs` named after built-in rule (`char`) never collides with `need_char()`
+  let s_char_def =
+    #|{"$defs":{"char":{"type":"object","additionalProperties":false}},"anyOf":[{"$ref":"#/$defs/char"},{"type":"string"}]}
+  let cg_char_def = @moon-gbnf.compile_json_schema(s_char_def).unwrap()
+  assert_true(cg_char_def.matches("{}"))
+  assert_true(cg_char_def.matches("\"a\""))
+  assert_false(cg_char_def.matches("1"))
+  assert_false(cg_char_def.matches("x"))
+
+  // Pruned branch with primitive (`string`/`char`) rolls back cleanly with zero UnreachableRule warnings
+  let s_pruned_prim =
+    #|{"anyOf":[{"type":"object","properties":{"s":{"type":"string"},"x":false},"required":["x"]},{"type":"integer"}]}
+  let gbnf_pruned_prim = @moon-gbnf.json_schema_to_gbnf(s_pruned_prim).unwrap()
+  assert_eq(
+    @moon-gbnf.parse(gbnf_pruned_prim).unwrap().validate().issues.length(),
+    0,
+  )
+
+  // 2. R6-P0-02: Nested verify_merged_compiles shares depth & step budgets (no JS RangeError)
+  let vm_open = StringBuilder()
+  let vm_close = StringBuilder()
+  for i = 0; i < 300; i = i + 1 {
+    vm_open.write_string(
+      "{\"allOf\":[{\"type\":\"array\",\"const\":[],\"items\":",
+    )
+    vm_close.write_string("}]}")
+  }
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      "\{vm_open.to_string()}true\{vm_close.to_string()}",
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 3. R6-P1-01: Satisfiable untyped constraints preserve all other 5 JSON primitive types (§7.6.1)
+  let s_untyped_str =
+    #|{"allOf":[{"anyOf":[{"minLength":1,"maxLength":1},{"type":"null"}]}]}
+  let cg_untyped_str = @moon-gbnf.compile_json_schema(s_untyped_str).unwrap()
+  assert_true(cg_untyped_str.matches("1"))
+  assert_true(cg_untyped_str.matches("\"a\""))
+  assert_true(cg_untyped_str.matches("null"))
+  assert_false(cg_untyped_str.matches("\"ab\""))
+
+  let s_untyped_arr = "{\"minItems\":1}"
+  let cg_untyped_arr = @moon-gbnf.compile_json_schema(s_untyped_arr).unwrap()
+  assert_true(cg_untyped_arr.matches("1"))
+  assert_true(cg_untyped_arr.matches("[1]"))
+  assert_false(cg_untyped_arr.matches("[]"))
+
+  // 4. R6-P1-02 / P1-R6-02: O(N log N) descending char class & O(1) EAlt single-atom check
+  let desc_cls = StringBuilder()
+  desc_cls.write_string("^[^")
+  for i = 0; i < 4000; i = i + 1 {
+    desc_cls.write_char(Int32::unsafe_to_char(0x1000 + 4000 - i))
+  }
+  desc_cls.write_string("]+$")
+  assert_eq(@moon-gbnf.ecma_regex_matches(desc_cls.to_string(), "a"), Ok(true))
+
+  let alt_sa = StringBuilder()
+  alt_sa.write_string("^(?:a")
+  for i = 0; i < 2048; i = i + 1 {
+    alt_sa.write_string("|b")
+  }
+  alt_sa.write_string(")+$")
+  let a2000 = StringBuilder()
+  for i = 0; i < 2000; i = i + 1 {
+    a2000.write_char('a')
+  }
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches(alt_sa.to_string(), a2000.to_string()),
+    Ok(true),
+  )
+
+  // 5. R6-P1-03 / P1-R6-01: Candidate validation shares Layer 1 compilation step budget on const+anyOf DAG
+  let defs_buf = StringBuilder()
+  defs_buf.write_string("{\"$defs\":{\"d0\":{\"type\":\"integer\"}")
+  for i = 1; i <= 17; i = i + 1 {
+    defs_buf.write_string(
+      ",\"d\{i}\":{\"allOf\":[{\"$ref\":\"#/$defs/d\{i - 1}\"},{\"$ref\":\"#/$defs/d\{i - 1}\"}]}",
+    )
+  }
+  defs_buf.write_string("},\"const\":1,\"anyOf\":[{\"$ref\":\"#/$defs/d17\"}]}")
+  assert_true(
+    @moon-gbnf.compile_json_schema(defs_buf.to_string())
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+}

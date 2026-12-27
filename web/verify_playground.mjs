@@ -492,6 +492,11 @@ async function runSuiteA(bridge) {
   assert.equal(deepConstRes.ok, false);
   assert.equal(deepConstRes.layer2_supported, true);
 
+  const deepEnum = '{"enum":[' + "[".repeat(6000) + "true" + "]".repeat(6000) + "]}";
+  const deepEnumRes = JSON.parse(bridge.compile_schema_playground(deepEnum));
+  assert.equal(deepEnumRes.ok, false);
+  assert.equal(deepEnumRes.layer2_supported, true);
+
   const longKeySchema = JSON.stringify({
     type: "object",
     properties: { ["a".repeat(6000)]: false },
@@ -499,6 +504,45 @@ async function runSuiteA(bridge) {
   const longKeyRes = JSON.parse(bridge.compile_schema_playground(longKeySchema));
   assert.equal(longKeyRes.ok, false);
   assert.equal(longKeyRes.layer2_supported, true);
+
+  // Regression R6: exponential $ref DAG (both flatten_allof & const+anyOf), nested verify_merged_compiles, and $defs.char collision
+  const dagDefs = { d0: { type: "integer" } };
+  for (let i = 1; i <= 17; i += 1) {
+    dagDefs[`d${i}`] = { allOf: [{ $ref: `#/$defs/d${i - 1}` }, { $ref: `#/$defs/d${i - 1}` }] };
+  }
+  const dagFlattenRes = JSON.parse(
+    bridge.compile_schema_playground(JSON.stringify({ $defs: dagDefs, $ref: "#/$defs/d17" })),
+  );
+  assert.equal(dagFlattenRes.ok, false);
+  assert.equal(dagFlattenRes.layer2_supported, true);
+
+  const dagConstRes = JSON.parse(
+    bridge.compile_schema_playground(
+      JSON.stringify({ $defs: dagDefs, const: 1, anyOf: [{ $ref: "#/$defs/d17" }] }),
+    ),
+  );
+  assert.equal(dagConstRes.ok, false);
+  assert.equal(dagConstRes.layer2_supported, true);
+
+  const deepVerifyMerged =
+    '{"allOf":[{"type":"array","const":[],"items":'.repeat(300) + "true" + "}]}".repeat(300);
+  const deepVerifyRes = JSON.parse(bridge.compile_schema_playground(deepVerifyMerged));
+  assert.equal(deepVerifyRes.ok, false);
+  assert.equal(deepVerifyRes.layer2_supported, true);
+
+  const charCollisionSchema = JSON.stringify({
+    $defs: { char: { type: "object", additionalProperties: false } },
+    anyOf: [{ $ref: "#/$defs/char" }, { type: "string" }],
+  });
+  const charOk = JSON.parse(
+    bridge.step_decode_playground(charCollisionSchema, "schema_canonical", "{}", '["<eos>"]'),
+  );
+  assert.equal(charOk.ok, true);
+  assert.equal(charOk.is_complete, true);
+  const charBad = JSON.parse(
+    bridge.step_decode_playground(charCollisionSchema, "schema_canonical", "x", '["<eos>"]'),
+  );
+  assert.equal(charBad.accepted, false);
 
   // Regression R5: EvaluationLimit in Playground step_decode_playground populates eos_block_reason & layer2_error
   const selfRefStep = JSON.parse(
@@ -1204,6 +1248,78 @@ async function runSuiteB3(bridge) {
       .getAttribute("data-allowed"),
     "false",
   );
+
+  // Regression R6: Defensive runtime-error handling across compile, decode, and Step candidate-probe
+  const ids = [
+    "engine-status",
+    "mode-schema",
+    "mode-gbnf",
+    "preset-select",
+    "source-gutter",
+    "source-input",
+    "decoder-tier-badge",
+    "compile-status",
+    "diagnostics-list",
+    "rules-list",
+    "compiled-gbnf-preview",
+    "decode-status-badge",
+    "active-stacks-count",
+    "btn-step-char",
+    "btn-load-sample",
+    "btn-reset-decode",
+    "decode-step-error",
+    "decode-input",
+    "decode-prefix-view",
+    "next-chars-summary",
+    "next-ranges-chips",
+    "vocab-preset-select",
+    "mask-summary",
+    "vocab-input",
+    "mask-results-list",
+  ];
+  const errDom1 = createMockDom(ids);
+  const throwingCompileBridge = {
+    ...bridge,
+    compile_schema_playground() {
+      throw new Error("injected compile failure");
+    },
+  };
+  appMod.initPlayground({ document: errDom1.document, bridge: throwingCompileBridge });
+  assert.equal(
+    errDom1.byId.get("compile-status").getAttribute("data-status"),
+    "runtime-error",
+  );
+  assert.equal(errDom1.byId.get("compile-status").textContent, "Runtime Error");
+  assert.equal(
+    errDom1.byId.get("decode-status-badge").getAttribute("data-status"),
+    "runtime-error",
+  );
+  assert.equal(errDom1.byId.get("decode-status-badge").textContent, "Runtime Error");
+
+  const errDom2 = createMockDom(ids);
+  let throwStep = false;
+  const throwingStepBridge = {
+    ...bridge,
+    step_decode_playground(...args) {
+      if (throwStep) {
+        throw new Error("injected step probe failure");
+      }
+      return bridge.step_decode_playground(...args);
+    },
+  };
+  appMod.initPlayground({ document: errDom2.document, bridge: throwingStepBridge });
+  errDom2.byId.get("source-input").value = '{"type":"integer"}';
+  errDom2.byId.get("source-input").dispatch("input");
+  errDom2.byId.get("decode-input").value = "1";
+  errDom2.byId.get("decode-input").dispatch("input");
+  throwStep = true;
+  errDom2.byId.get("btn-step-char").dispatch("click");
+  assert.equal(errDom2.byId.get("decode-input").value, "1");
+  assert.equal(
+    errDom2.byId.get("decode-status-badge").getAttribute("data-status"),
+    "runtime-error",
+  );
+  assert.equal(errDom2.byId.get("decode-status-badge").textContent, "Runtime Error");
 
   console.log("[Suite B3] PASS");
 }

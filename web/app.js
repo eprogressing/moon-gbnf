@@ -909,7 +909,23 @@ export function initPlayground({ document, bridge }) {
     const text = els.decodeInput.value;
     const vocabJson = parseVocabInput(els.vocabInput ? els.vocabInput.value : "");
     if (!state.compileOk) {
-      renderDecodeResult(null, text);
+      if (state.lastCompile && state.lastCompile.runtime_error) {
+        const msg =
+          Array.isArray(state.lastCompile.errors) && state.lastCompile.errors[0]
+            ? state.lastCompile.errors[0].message
+            : "Compiler runtime error";
+        renderDecodeResult(
+          {
+            ok: false,
+            accepted: false,
+            runtime_error: true,
+            error: `Compiler runtime error: ${msg}`,
+          },
+          text,
+        );
+      } else {
+        renderDecodeResult(null, text);
+      }
       return;
     }
     const stepMode = resolveStepMode();
@@ -958,6 +974,7 @@ export function initPlayground({ document, bridge }) {
     } catch (err) {
       result = {
         ok: false,
+        runtime_error: true,
         layer2_supported: false,
         decoder_mode: "invalid",
         errors: [
@@ -1003,15 +1020,21 @@ export function initPlayground({ document, bridge }) {
     if (els.compileStatus) {
       els.compileStatus.setAttribute("data-ok", String(state.compileOk));
       els.compileStatus.setAttribute("data-layer", layer2Active ? "layer2" : "layer1");
-      if (layer2Active) {
+      if (result.runtime_error) {
+        els.compileStatus.setAttribute("data-status", "runtime-error");
+        els.compileStatus.textContent = "Runtime Error";
+      } else if (layer2Active) {
+        els.compileStatus.setAttribute("data-status", "");
         els.compileStatus.textContent = "Layer 2 Active · Draft 2020-12";
       } else if (state.compileOk) {
+        els.compileStatus.setAttribute("data-status", "");
         const ruleCount = Array.isArray(result.rules) ? result.rules.length : 0;
         els.compileStatus.textContent =
           warnCount > 0
             ? `Compiled OK · ${ruleCount} rules (${warnCount} warning)`
             : `Compiled OK · ${ruleCount} rules`;
       } else {
+        els.compileStatus.setAttribute("data-status", "");
         els.compileStatus.textContent = `Compile Failed · ${errCount} error(s)`;
       }
     }

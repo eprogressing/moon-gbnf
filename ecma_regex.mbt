@@ -119,7 +119,7 @@ priv enum EcmaNode {
   EEndAnchor
   EWordBoundary(Bool)
   ESeq(Array[EcmaNode])
-  EAlt(Array[EcmaNode])
+  EAlt(Array[EcmaNode], Bool)
   EGroup(Int32, EcmaNode)
   ERepeat(EcmaNode, Int32, Int32?, Bool, Int32, Int32, Bool)
   ELookahead(Bool, EcmaNode)
@@ -1157,7 +1157,7 @@ fn EcmaParser::parse_alt(self : EcmaParser) -> Result[EcmaNode, String] {
   if branches.length() == 1 {
     Ok(branches[0])
   } else {
-    Ok(EAlt(branches))
+    Ok(EAlt(branches, false))
   }
 }
 
@@ -1190,15 +1190,21 @@ fn ecma_resolve_refs(
       }
       Ok(ESeq(out))
     }
-    EAlt(branches) => {
+    EAlt(branches, _) => {
       let out : Array[EcmaNode] = []
+      let mut all_single = branches.length() > 0
       for br in branches {
         match ecma_resolve_refs(br, num_groups, named_groups) {
-          Ok(n) => out.push(n)
+          Ok(n) => {
+            if all_single && !ecma_is_single_atom(n) {
+              all_single = false
+            }
+            out.push(n)
+          }
           Err(e) => return Err(e)
         }
       }
-      Ok(EAlt(out))
+      Ok(EAlt(out, all_single))
     }
     EGroup(gid, inner) =>
       match ecma_resolve_refs(inner, num_groups, named_groups) {
@@ -1241,7 +1247,7 @@ fn ecma_node_anchored_start(node : EcmaNode) -> Bool {
     EStartAnchor => true
     ESeq(items) => items.length() > 0 && ecma_node_anchored_start(items[0])
     EGroup(_, inner) => ecma_node_anchored_start(inner)
-    EAlt(branches) => {
+    EAlt(branches, _) => {
       for br in branches {
         if !ecma_node_anchored_start(br) {
           return false
@@ -1475,11 +1481,9 @@ fn ecma_match_single_atom(
       }
     EGroup(0, inner) =>
       ecma_match_single_atom(inner, text, pos, dir, steps, budget_exceeded)
-    EAlt(branches) => {
-      for br in branches {
-        if !ecma_is_single_atom(br) {
-          return None
-        }
+    EAlt(branches, all_single) => {
+      if !all_single {
+        return None
       }
       for br in branches {
         steps.val += 1
@@ -1500,22 +1504,12 @@ fn ecma_match_single_atom(
 }
 
 ///|
-/// Check whether `node` is a single-codepoint non-capturing atom (eligible for flat scanning).
+/// Check whether `node` is a single-codepoint non-capturing atom (O(1) via precomputed `EAlt` flag).
 fn ecma_is_single_atom(node : EcmaNode) -> Bool {
   match node {
     ELit(_) | EDot | ECharClass(_, _, _) | EUnicodeProp(_, _) => true
     EGroup(0, inner) => ecma_is_single_atom(inner)
-    EAlt(branches) => {
-      if branches.length() == 0 {
-        return false
-      }
-      for br in branches {
-        if !ecma_is_single_atom(br) {
-          return false
-        }
-      }
-      true
-    }
+    EAlt(_, all_single) => all_single
     _ => false
   }
 }
@@ -1537,7 +1531,7 @@ fn ecma_single_atom_matches_cp(node : EcmaNode, cp : Int32) -> Bool {
       }
     }
     EGroup(0, inner) => ecma_single_atom_matches_cp(inner, cp)
-    EAlt(branches) => {
+    EAlt(branches, _) => {
       for br in branches {
         if ecma_single_atom_matches_cp(br, cp) {
           return true
@@ -1662,7 +1656,7 @@ fn ecma_body_is_unique_match(node : EcmaNode) -> Bool {
       }
       true
     }
-    EAlt(branches) => {
+    EAlt(branches, _) => {
       // Bound compile-time pairwise disjointness checks (`<= 16` branches -> `<= 120` checks).
       if branches.length() == 0 || branches.length() > 16 {
         return false
@@ -2445,7 +2439,7 @@ fn ecma_match_node(
         cont,
       )
     }
-    EAlt(branches) => {
+    EAlt(branches, _) => {
       let saved = ecma_clone_caps(caps)
       let mut matched_br = false
       for br in branches {
@@ -2649,11 +2643,11 @@ priv enum EcmaEvalOutcome {
 }
 
 ///|
-fn ecma_regex_eval(pattern : String, text : String) -> EcmaEvalOutcome {
-  let compiled = match ecma_compile_regex(pattern) {
-    Ok(r) => r
-    Err(e) => return EcmaSyntaxError(e)
-  }
+fn ecma_regex_eval_compiled(
+  compiled : EcmaRegex,
+  pattern : String,
+  text : String,
+) -> EcmaEvalOutcome {
   let chars = text.to_array()
   let max_start = if compiled.anchored_start { 0 } else { chars.length() }
   let steps : Ref[Int32] = { val: 0, }
@@ -2681,6 +2675,15 @@ fn ecma_regex_eval(pattern : String, text : String) -> EcmaEvalOutcome {
     }
   }
   EcmaNoMatch
+}
+
+///|
+fn ecma_regex_eval(pattern : String, text : String) -> EcmaEvalOutcome {
+  let compiled = match ecma_compile_regex(pattern) {
+    Ok(r) => r
+    Err(e) => return EcmaSyntaxError(e)
+  }
+  ecma_regex_eval_compiled(compiled, pattern, text)
 }
 
 ///|

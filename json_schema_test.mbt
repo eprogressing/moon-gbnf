@@ -262,18 +262,23 @@ test "compile json schema type array union and typeless inference" {
   assert_eq(union_cg.matches("null"), true)
   assert_eq(union_cg.matches("\"str\""), false)
 
-  // Typeless object, array, string inference
+  // Draft 2020-12 §7.6.1: untyped schemas constrain only the applicable primitive type
+  // while preserving all other 5 JSON primitive types.
   let typeless_obj = @moon-gbnf.compile_json_schema(
     "{\"properties\": {\"x\": {\"type\": \"integer\"}}, \"required\": [\"x\"]}",
   ).unwrap()
   assert_eq(typeless_obj.matches("{\"x\": 5}"), true)
-  assert_eq(typeless_obj.matches("5"), false)
+  assert_eq(typeless_obj.matches("{}"), false)
+  assert_eq(typeless_obj.matches("{\"x\": \"bad\"}"), false)
+  assert_eq(typeless_obj.matches("5"), true)
 
   let typeless_arr = @moon-gbnf.compile_json_schema(
     "{\"items\": {\"type\": \"boolean\"}, \"minItems\": 1}",
   ).unwrap()
   assert_eq(typeless_arr.matches("[true, false]"), true)
   assert_eq(typeless_arr.matches("[]"), false)
+  assert_eq(typeless_arr.matches("[1]"), false)
+  assert_eq(typeless_arr.matches("5"), true)
 }
 
 ///|

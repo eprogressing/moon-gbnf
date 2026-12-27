@@ -39,7 +39,7 @@ priv struct SchemaCompiler {
   rule_order : Array[String]
   mut counter : Int32
   mut depth : Int32
-  mut work_steps : Int32
+  work_steps : Ref[Int32]
   mut last_err_unsatisfiable : Bool
   used_primitives : Map[String, Bool]
   ref_rules : Map[String, String]
@@ -55,7 +55,24 @@ fn SchemaCompiler::new(root_doc : Json) -> SchemaCompiler {
     rule_order: [],
     counter: 0,
     depth: 0,
-    work_steps: 0,
+    work_steps: { val: 0, },
+    last_err_unsatisfiable: false,
+    used_primitives: Map([]),
+    ref_rules: Map([]),
+    ref_unsat: Map([]),
+    active_allof_checks: Map([]),
+  }
+}
+
+///|
+fn SchemaCompiler::new_child(parent : SchemaCompiler) -> SchemaCompiler {
+  {
+    root_doc: parent.root_doc,
+    rules: Map([]),
+    rule_order: [],
+    counter: 0,
+    depth: parent.depth + 1,
+    work_steps: parent.work_steps,
     last_err_unsatisfiable: false,
     used_primitives: Map([]),
     ref_rules: Map([]),
@@ -68,8 +85,8 @@ fn SchemaCompiler::new(root_doc : Json) -> SchemaCompiler {
 fn SchemaCompiler::check_work_step(
   self : SchemaCompiler,
 ) -> Result[Unit, SchemaError] {
-  self.work_steps += 1
-  if self.work_steps > max_schema_compile_steps {
+  self.work_steps.val += 1
+  if self.work_steps.val > max_schema_compile_steps {
     self.last_err_unsatisfiable = false
     return Err(
       UnsupportedSchema(
@@ -81,9 +98,30 @@ fn SchemaCompiler::check_work_step(
 }
 
 ///|
-/// Roll back speculative non-primitive rules and any cached `$ref` bindings created
-/// since `saved_order_len`, preventing failed or pruned branches from leaking empty
-/// or unreachable productions.
+/// Return `true` iff `name` is reserved for built-in GBNF primitive/root rules.
+/// User-defined `$defs` / property hints must never allocate these names directly.
+fn is_reserved_builtin_rule(name : String) -> Bool {
+  name == "root" ||
+  name == "ws" ||
+  name == "char" ||
+  name == "string" ||
+  name == "integer" ||
+  name == "number" ||
+  name == "boolean" ||
+  name == "null" ||
+  name == "value" ||
+  name == "object" ||
+  name == "array" ||
+  name == "fmt-date" ||
+  name == "fmt-uuid" ||
+  name == "fmt-datetime" ||
+  name == "fmt-email"
+}
+
+///|
+/// Roll back ALL speculative rules (including newly added built-in primitives) and
+/// cached `$ref` bindings created since `saved_order_len`, preventing failed or pruned
+/// branches from leaking empty, overwritten, or unreachable productions.
 fn SchemaCompiler::rollback_rules_to(
   self : SchemaCompiler,
   saved_order_len : Int32,
@@ -91,25 +129,19 @@ fn SchemaCompiler::rollback_rules_to(
   if self.rule_order.length() <= saved_order_len {
     return
   }
-  let kept_tail : Array[String] = []
   let removed : Map[String, Bool] = Map([])
-  for i = saved_order_len; i < self.rule_order.length(); i = i + 1 {
-    let rname = self.rule_order[i]
-    let is_prim = self.used_primitives.contains(rname) ||
-      rname == "object" ||
-      rname == "array"
-    if is_prim {
-      kept_tail.push(rname)
-    } else {
-      self.rules.remove(rname)
-      removed[rname] = true
-    }
-  }
   while self.rule_order.length() > saved_order_len {
-    let _ = self.rule_order.pop()
-  }
-  for rname in kept_tail {
-    self.rule_order.push(rname)
+    match self.rule_order.pop() {
+      Some(rname) => {
+        self.rules.remove(rname)
+        self.used_primitives.remove(rname)
+        if rname == "object" || rname == "array" {
+          self.used_primitives.remove("value")
+        }
+        removed[rname] = true
+      }
+      None => break
+    }
   }
   if !removed.is_empty() {
     let dead_refs : Array[String] = []
@@ -152,13 +184,13 @@ fn SchemaCompiler::add_rule(
 fn SchemaCompiler::fresh_name(self : SchemaCompiler, hint : String) -> String {
   let clean = sanitize_rule_name(hint)
   let base = if clean.length() == 0 { "rule" } else { clean }
-  if !self.rules.contains(base) && base != "root" {
+  if !self.rules.contains(base) && !is_reserved_builtin_rule(base) {
     return base
   }
   while true {
     let candidate = "\{base}-\{self.counter}"
     self.counter += 1
-    if !self.rules.contains(candidate) && candidate != "root" {
+    if !self.rules.contains(candidate) && !is_reserved_builtin_rule(candidate) {
       return candidate
     }
   }
@@ -2100,7 +2132,16 @@ fn validate_json_against_schema(
   root_doc : Json,
   visiting : Map[String, Bool],
   depth : Int32,
+  work_steps : Ref[Int32],
 ) -> Result[Bool, SchemaError] {
+  work_steps.val += 1
+  if work_steps.val > max_schema_compile_steps {
+    return Err(
+      UnsupportedSchema(
+        "maximum Layer 1 schema compilation step budget (\{max_schema_compile_steps}) exceeded",
+      ),
+    )
+  }
   if depth > 128 {
     return Err(UnsupportedSchema("schema nesting too deep"))
   }
@@ -2125,7 +2166,14 @@ fn validate_json_against_schema(
       }
       visiting[ref_str] = true
       let ok = match
-        validate_json_against_schema(val, target, root_doc, visiting, depth + 1) {
+        validate_json_against_schema(
+          val,
+          target,
+          root_doc,
+          visiting,
+          depth + 1,
+          work_steps,
+        ) {
         Ok(res) => {
           visiting.remove(ref_str)
           res
@@ -2146,7 +2194,14 @@ fn validate_json_against_schema(
     Some(Array(branches)) =>
       for sub in branches {
         match
-          validate_json_against_schema(val, sub, root_doc, visiting, depth + 1) {
+          validate_json_against_schema(
+            val,
+            sub,
+            root_doc,
+            visiting,
+            depth + 1,
+            work_steps,
+          ) {
           Ok(true) => ()
           Ok(false) => return Ok(false)
           Err(e) => return Err(e)
@@ -2179,7 +2234,14 @@ fn validate_json_against_schema(
       let mut any_ok = false
       for v in variants {
         match
-          validate_json_against_schema(val, v, root_doc, visiting, depth + 1) {
+          validate_json_against_schema(
+            val,
+            v,
+            root_doc,
+            visiting,
+            depth + 1,
+            work_steps,
+          ) {
           Ok(true) => {
             any_ok = true
             break
@@ -2203,7 +2265,14 @@ fn validate_json_against_schema(
       let mut hit = 0
       for v in variants {
         match
-          validate_json_against_schema(val, v, root_doc, visiting, depth + 1) {
+          validate_json_against_schema(
+            val,
+            v,
+            root_doc,
+            visiting,
+            depth + 1,
+            work_steps,
+          ) {
           Ok(true) => hit += 1
           Ok(false) => ()
           Err(e) => return Err(e)
@@ -2383,6 +2452,7 @@ fn validate_json_against_schema(
                 root_doc,
                 Map([]),
                 depth + 1,
+                work_steps,
               ) {
               Ok(true) => ()
               Ok(false) => return Ok(false)
@@ -2436,6 +2506,7 @@ fn validate_json_against_schema(
                   root_doc,
                   Map([]),
                   depth + 1,
+                  work_steps,
                 ) {
                 Ok(true) => ()
                 Ok(false) => all_ok = false
@@ -2453,6 +2524,7 @@ fn validate_json_against_schema(
                       root_doc,
                       Map([]),
                       depth + 1,
+                      work_steps,
                     ) {
                     Ok(true) => ()
                     Ok(false) => all_ok = false
@@ -2505,7 +2577,19 @@ fn SchemaCompiler::verify_merged_compiles(
   if self.active_allof_checks.contains(node_key) {
     return Ok(())
   }
-  let check_compiler = SchemaCompiler::new(self.root_doc)
+  if self.depth >= max_schema_compile_depth {
+    self.last_err_unsatisfiable = false
+    return Err(
+      UnsupportedSchema(
+        "maximum Layer 1 schema nesting depth (\{max_schema_compile_depth}) exceeded",
+      ),
+    )
+  }
+  match self.check_work_step() {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  let check_compiler = SchemaCompiler::new_child(self)
   self.active_allof_checks.each(fn(k, v) {
     check_compiler.active_allof_checks[k] = v
   })
@@ -2530,6 +2614,7 @@ fn validate_candidate_against_merged(
   type_mask : Int32,
   lo_bound : NumBound?,
   hi_bound : NumBound?,
+  work_steps : Ref[Int32],
 ) -> Result[Bool, SchemaError] {
   if !json_type_matches_mask(cand, type_mask) {
     return Ok(false)
@@ -2558,7 +2643,14 @@ fn validate_candidate_against_merged(
     }
     _ => ()
   }
-  validate_json_against_schema(cand, check_doc, root_doc, Map([]), 0)
+  validate_json_against_schema(
+    cand,
+    check_doc,
+    root_doc,
+    Map([]),
+    0,
+    work_steps,
+  )
 }
 
 ///|
@@ -3135,6 +3227,7 @@ fn SchemaCompiler::compile_allof(
           type_mask,
           lo_bound,
           hi_bound,
+          self.work_steps,
         ) {
         Ok(true) => {
           if !check_doc_verified {
@@ -3286,6 +3379,7 @@ fn SchemaCompiler::compile_object_or_type(
             self.root_doc,
             visiting,
             0,
+            self.work_steps,
           ) {
           Ok(true) => ()
           Ok(false) =>
@@ -3320,6 +3414,7 @@ fn SchemaCompiler::compile_object_or_type(
               self.root_doc,
               visiting,
               0,
+              self.work_steps,
             ) {
             Ok(true) =>
               if !json_array_contains_struct(valid_vals, v) {
@@ -3461,20 +3556,64 @@ fn SchemaCompiler::compile_object_or_type(
           ),
         )
       }
+      // Draft 2020-12 §7.6.1: when `"type"` is omitted, type-specific keywords apply ONLY
+      // to instances of that primitive type; all other 5 JSON primitive types remain valid.
       if has_obj {
-        let r = self.compile_object(obj, name_hint)
-        self.last_err_unsatisfiable = false
-        return r
+        self.need_generic_value()
+        let saved_len = self.rule_order.length()
+        let r_expr = match self.compile_object(obj, name_hint) {
+          Ok(e) => "\{e} | array | string | number | boolean | null"
+          Err(_) if self.last_err_unsatisfiable => {
+            self.rollback_rules_to(saved_len)
+            self.last_err_unsatisfiable = false
+            "array | string | number | boolean | null"
+          }
+          Err(e) => {
+            self.last_err_unsatisfiable = false
+            return Err(e)
+          }
+        }
+        let rule_name = self.fresh_name("\{name_hint}-untyped-obj")
+        let _ = self.add_rule(rule_name, r_expr)
+        return Ok(rule_name)
       }
       if has_arr {
-        let r = self.compile_array(obj, name_hint)
-        self.last_err_unsatisfiable = false
-        return r
+        self.need_generic_value()
+        let saved_len = self.rule_order.length()
+        let r_expr = match self.compile_array(obj, name_hint) {
+          Ok(e) => "object | \{e} | string | number | boolean | null"
+          Err(_) if self.last_err_unsatisfiable => {
+            self.rollback_rules_to(saved_len)
+            self.last_err_unsatisfiable = false
+            "object | string | number | boolean | null"
+          }
+          Err(e) => {
+            self.last_err_unsatisfiable = false
+            return Err(e)
+          }
+        }
+        let rule_name = self.fresh_name("\{name_hint}-untyped-arr")
+        let _ = self.add_rule(rule_name, r_expr)
+        return Ok(rule_name)
       }
       if has_str {
-        let r = self.compile_string(obj, name_hint)
-        self.last_err_unsatisfiable = false
-        return r
+        self.need_generic_value()
+        let saved_len = self.rule_order.length()
+        let r_expr = match self.compile_string(obj, name_hint) {
+          Ok(e) => "object | array | \{e} | number | boolean | null"
+          Err(_) if self.last_err_unsatisfiable => {
+            self.rollback_rules_to(saved_len)
+            self.last_err_unsatisfiable = false
+            "object | array | number | boolean | null"
+          }
+          Err(e) => {
+            self.last_err_unsatisfiable = false
+            return Err(e)
+          }
+        }
+        let rule_name = self.fresh_name("\{name_hint}-untyped-str")
+        let _ = self.add_rule(rule_name, r_expr)
+        return Ok(rule_name)
       }
       if has_num {
         return Err(

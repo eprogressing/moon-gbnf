@@ -32,20 +32,13 @@ pub fn normalize_ranges(ranges : Array[CharRange]) -> Array[CharRange] {
   if valid.length() <= 1 {
     return valid
   }
-  // Insertion sort (character classes are typically small; deterministic & zero-alloc).
-  for i = 1; i < valid.length(); i = i + 1 {
-    let key = valid[i]
-    let mut j = i - 1
-    while j >= 0 &&
-          (
-            valid[j].start > key.start ||
-            (valid[j].start == key.start && valid[j].end > key.end)
-          ) {
-      valid[j + 1] = valid[j]
-      j -= 1
+  valid.sort_by(fn(a, b) {
+    if a.start != b.start {
+      a.start.compare(b.start)
+    } else {
+      a.end.compare(b.end)
     }
-    valid[j + 1] = key
-  }
+  })
   let merged : Array[CharRange] = [valid[0]]
   for i = 1; i < valid.length(); i = i + 1 {
     let cur = valid[i]
