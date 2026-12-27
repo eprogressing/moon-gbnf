@@ -79,6 +79,10 @@ async function runSuiteA(bridge) {
         required: ["port"],
       },
     ],
+    properties: {
+      code: true,
+      port: true,
+    },
     additionalProperties: false,
   });
   const schemaRes = JSON.parse(bridge.compile_schema_playground(validSchema));
@@ -307,8 +311,23 @@ async function runSuiteA(bridge) {
   );
   assert.equal(schemaBad.ok, true);
   assert.equal(schemaBad.accepted, false);
-  assert.equal(schemaBad.valid_prefix_len, 9);
-  assert.equal(schemaBad.decoder_mode, "layer1_pure_gbnf");
+  assert.equal(schemaBad.valid_prefix_len, 15);
+  assert.equal(schemaBad.decoder_mode, "layer2_stateful");
+
+  // Regression P1-08: rejected full input ("[]x") MUST NOT expose prefix <eos> in allowed_token_ids
+  const rejEos = JSON.parse(
+    bridge.step_decode_playground(
+      JSON.stringify({ type: "array", uniqueItems: true }),
+      "schema",
+      "[]x",
+      '["<eos>","]"]',
+    ),
+  );
+  assert.equal(rejEos.ok, true);
+  assert.equal(rejEos.accepted, false);
+  assert.equal(rejEos.is_complete, false);
+  assert.equal(rejEos.prefix_is_complete, true);
+  assert.ok(!rejEos.allowed_token_ids.includes(0));
 
   // A4: Layer 2 Draft 2020-12 validation, compile_schema_playground routing, and stateful stepping
   const l2UniqueSchema = JSON.stringify({
@@ -324,7 +343,7 @@ async function runSuiteA(bridge) {
   assert.ok(l2Compile.domain_gbnf.includes("root ::="));
 
   assert.equal(schemaRes.layer2_supported, true);
-  assert.equal(schemaRes.decoder_mode, "layer1_pure_gbnf");
+  assert.equal(schemaRes.decoder_mode, "layer2_stateful");
   assert.equal(badJson.layer2_supported, false);
   assert.equal(badJson.decoder_mode, "invalid");
 
@@ -672,7 +691,7 @@ async function runSuiteB3(bridge) {
   assert.equal(byId.get("compile-status").getAttribute("data-ok"), "true");
   assert.equal(
     byId.get("decoder-tier-badge").getAttribute("data-tier"),
-    "layer1_pure_gbnf",
+    "layer2_stateful",
   );
   assert.ok(byId.get("compiled-gbnf-preview").textContent.includes("root ::="));
 
@@ -1368,6 +1387,7 @@ async function runSuiteB4(stageDir) {
           { type: "object", properties: { tag: { type: "string", pattern: "^[A-Z]{2}$" } }, required: ["tag"] },
           { type: "object", properties: { count: { type: "integer", minimum: 1, maximum: 9 } }, required: ["count"] }
         ],
+        properties: { tag: true, count: true },
         additionalProperties: false
       }, null, 2);
       src.dispatchEvent(new Event("input", { bubbles: true }));

@@ -73,7 +73,15 @@
           <div class="section-bar">
             <span class="section-title">Source Definition</span>
             <div class="compile-badges">
-              <span id="decoder-tier-badge" class="pill tier-badge" data-tier="layer1_pure_gbnf">Layer 1 · Pure GBNF</span>
+              <label class="toggle-control" title="Force Layer 2 stateful Draft 2020-12 decoding">
+                <input id="toggle-force-layer2" type="checkbox" />
+                <span>Force Layer 2</span>
+              </label>
+              <label class="toggle-control" title="Enforce strict RFC format assertions (Draft 2020-12 format-assertion)">
+                <input id="toggle-format-assertion" type="checkbox" />
+                <span>Strict Format</span>
+              </label>
+              <span id="decoder-tier-badge" class="pill tier-badge" data-tier="layer2_stateful">Layer 2 · Stateful Draft 2020-12</span>
               <span id="compile-status" class="status-badge" data-ok="true">Ready</span>
             </div>
           </div>

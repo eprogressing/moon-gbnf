@@ -202,7 +202,7 @@ async function main() {
     );
   }
 
-  process.exit(failed === 0 ? 0 : 1);
+  process.exitCode = failed === 0 ? 0 : 1;
 }
 
 main();

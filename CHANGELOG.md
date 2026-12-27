@@ -2,6 +2,33 @@
 
 All notable changes to `eprogressing/moon-gbnf` are documented in this file.
 
+## [0.3.0] - 2026-12-28
+
+### Fixed & Hardened — `moonc v1.0.0-rc3` Compliance, 3-Way 2,306/2,306 Conformance & Adversarial Soundness
+- **MoonBit `1.0.0-rc3` zero-warning compliance**: fixed `[0102] pub_struct_all_private` on `Draft202012Validator`, `IncJsonState`, and `SchemaDecoder`, regenerated all `.mbti` interface files across root and `e2e/`, and curated the public API surface (`pkg.generated.mbti`) by moving internal plumbing helpers behind package-private visibility and whitebox tests (`*_wbtest.mbt`).
+- **100% 3-way Official Draft 2020-12 Conformance (`2,306 / 2,306` assertions, `0` false accepts, `0` false rejects)**:
+  - Default `SchemaDecoder::new` now guarantees **100% Draft 2020-12 semantic equivalence** with `Draft202012Validator` (routing to Layer 1 `PureGbnf` only on the provably exact CFG fragment, and transparently running Layer 2 `StatefulLayer2` otherwise), while adding opt-in `canonical_layer1=true` for canonical-JSON Layer 1 tool-calling fast paths.
+  - `e2e/draft2020_12/runner_test.mbt` now verifies **all three** execution paths (`Draft202012Validator`, default `SchemaDecoder` + `<eos>` gating, and forced-Layer-2 `SchemaDecoder`) across all 67 official files (`2,306` assertions).
+  - Respects custom `$schema` vocabularies (`root_vocab.validation == false`) in Layer 2 static domain GBNF (`build_layer2_domain_gbnf`).
+- **Closed Layer 1 & Layer 2 adversarial soundness & security holes (Rounds 1 & 2)**:
+  - Blocked JSON `\uXXXX`, `\/`, and non-BMP surrogate-pair escape bypasses on `additionalProperties` object key tries (`json_schema.mbt`).
+  - Enforced strict Draft 2020-12 §10.3.2.3 scoping for `additionalProperties` inside `allOf` (omitting forbidden optional keys while preserving satisfiable `{}` branches), and fixed `allOf` + `anyOf` distribution so unsupported Draft 2020-12 branches never silently drop (strict Fail-Closed).
+  - Fixed `oneOf` integer interval XOR at `Int64::MAX` and eliminated `Int64` subtraction overflow in finite-domain `oneOf` via arbitrary-precision `BigInt` (`json_schema_oneof.mbt`).
+  - Preserved exact decimal constants and exact `DecNum` integer bounds (`ceil`/`floor`) throughout Layer 1 (`json_schema.mbt`, `decimal.mbt`) and upgraded Layer 2 `DecNum` exponents to unbounded `BigInt`.
+  - Aligned Unicode scalar handling: allowed raw `U+007F`, counted UTF-16 surrogate pairs atomically as 1 codepoint while rejecting lone surrogates, replaced the 64-element non-BMP cutoff with exact UTF-16 surrogate-pair interval decomposition (`regex.mbt`), and excluded surrogates `U+D800..U+DFFF` from positive GBNF ranges and `accept_codepoint` (`charset.mbt`, `engine.mbt`).
+  - Shared RFC 6901 §6 and RFC 3986 §2.3 URI fragment percent-decoding across JSON Pointers, `$anchor`, and `$dynamicAnchor` (`draft2020_uri.mbt`, `draft2020_validator.mbt`).
+  - Implemented Draft 2020-12 §9.3.2 embedded `$id` dialect/vocabulary inheritance across direct descent, `$ref`, `$dynamicRef`, static domain narrowing, and mid-stream pruning (`draft2020_uri.mbt`, `draft2020_validator.mbt`, `inc_json.mbt`, `schema_decoder.mbt`).
+  - Generated 69 exact Unicode 16.0.0 property range tables (`ecma_unicode_tables.mbt`) covering all 30 General Categories, key binary properties (`White_Space` distinct from `\s`, `ID_Start`, `ID_Continue`, etc.), and distinct `Script=` / `Script_Extensions=` tables.
+  - Fixed IPv4 leading-zero rejection (`RFC 2673`) and strict RFC 3339 §5.7 UTC leap-second validation against the official IERS/NIST announcement table (`draft2020_format.mbt`).
+- **Resource-safety, stack-safety & Layer 2 performance**:
+  - Extended `O(1)`-stack iterative regex matching to single-atom AND fixed-sequence grouped repetitions (`^(a)+$`, `^(?:ab)+$`, `^((((ab))))+$`) with full per-character `steps` budget charging and a shared live call-frame cap (`ecma_max_live_frames = 280`), propagating `Draft202012Error::EvaluationLimit` through `not`, lookarounds, and `patternProperties` (`ecma_regex.mbt`, `draft2020_validator.mbt`, `schema_decoder.mbt`).
+  - Added unified group + postfix repetition nesting depth guard (`max_parse_depth = 256`), checked quantifier bounds (`max_gbnf_quantifier = 10_000`), Unicode scalar validation in GBNF escapes (`lexer.mbt`, `parser.mbt`, `validate.mbt`), and bounded active parse stacks (`max_active_stacks = 4096`) with 100% `mask_vocab` / `can_accept_codepoint` / `accept_str` parity (`engine.mbt`, `mask.mbt`).
+  - Deep-cloned completed `Json` containers across `IncJsonState::clone()`, `current_root_json()`, `finish()`, and all public `IncJsonEvent` payloads; added mid-stream early pruning (`maxItems`, `maxProperties`, `dependentRequired`, `maxLength`, unconditional value-start `type`/`const`/`enum`), and zero-allocation fast paths for plain strings, escaped strings (`\uXXXX`), and incomplete number tokens (`inc_json.mbt`, `schema_decoder.mbt`).
+- **CLI, Playground, Executable Docs, Examples, CI & Complete Third-Party Attribution**:
+  - CLI routes errors to real `stderr` (`eprintln`), enforces exact integer `--eos` / `eos_token_id` parsing and range bounds (shared with `playground_bridge`), and rejects `--layer2`/`--format-assertion` without `--schema` (`cmd/main.mbt`, `playground_bridge/bridge.mbt`).
+  - Playground bridge never exposes `<eos>` on rejected full input (`prefix_is_complete` reported separately), fixes Preset #2 to valid Draft 2020-12, adds interactive **Force Layer 2** and **Strict Format** UI toggles, prevents duplicate toggle listener registration, keeps compile/decode badges synced, and blocks Step/chips from extending rejected input (`playground_bridge/`, `web/`).
+  - Upgraded to executable `README.mbt.md` (`README.md -> README.mbt.md`) with verified `mbt check` doc-tests, added dedicated `examples/` directory, added root `.moonignore`, fixed `e2e/run_e2e.mjs` piped JSON truncation via `process.exitCode`, upgraded CI to 3-OS (`ubuntu-latest`/`macos-latest`/`windows-latest`) debug + release + all-4-target Draft 2020-12 + full 161-case E2E + mandatory Chromium CDP + archive hygiene assertions, and distributed verbatim `licenses/LICENSE-json-schema-spec-BSD3.txt` with full attribution in `NOTICE`, `THIRD_PARTY_LICENSES.md`, and `draft2020_uri.mbt` for the 9 embedded Draft 2020-12 meta-schemas.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added — Layer 2: Complete JSON Schema Draft 2020-12 Engine & Unified Dual-Layer `SchemaDecoder`

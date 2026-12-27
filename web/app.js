@@ -60,6 +60,11 @@ export const PRESETS = {
             required: ["port", "score"],
           },
         ],
+        properties: {
+          name: true,
+          port: true,
+          score: true,
+        },
         additionalProperties: false,
       },
       null,
@@ -480,6 +485,8 @@ export function initPlayground({ document, bridge }) {
     presetSelect: document.getElementById("preset-select"),
     sourceGutter: document.getElementById("source-gutter"),
     sourceInput: document.getElementById("source-input"),
+    toggleForceLayer2: document.getElementById("toggle-force-layer2"),
+    toggleFormatAssertion: document.getElementById("toggle-format-assertion"),
     decoderTierBadge: document.getElementById("decoder-tier-badge"),
     compileStatus: document.getElementById("compile-status"),
     diagnosticsList: document.getElementById("diagnostics-list"),
@@ -505,7 +512,9 @@ export function initPlayground({ document, bridge }) {
     mode: "schema",
     presetId: "schema-regex-pattern",
     compileOk: false,
-    decoderTier: "layer1_pure_gbnf",
+    decoderTier: "layer2_stateful",
+    forceLayer2: false,
+    formatAssertion: false,
     eosTokenId: -1,
     lastCompile: null,
     lastDecode: null,
@@ -875,16 +884,35 @@ export function initPlayground({ document, bridge }) {
         chip.appendChild(idSpan);
         chip.appendChild(tokSpan);
 
-        if (entry.allowed && !isEos) {
+        if (entry.allowed && !isEos && res.accepted) {
           chip.addEventListener("click", () => {
             if (!els.decodeInput) return;
             els.decodeInput.value = `${els.decodeInput.value}${entry.token}`;
             evaluateDecode();
           });
+        } else if (!res.accepted && !isEos) {
+          chip.classList.add("is-disabled");
+          chip.setAttribute("aria-disabled", "true");
         }
         els.maskResultsList.appendChild(chip);
       }
     }
+  }
+
+  function resolveStepMode() {
+    if (state.mode !== "schema") {
+      return state.mode;
+    }
+    if (state.forceLayer2 && state.formatAssertion) {
+      return "schema_layer2_strict";
+    }
+    if (state.formatAssertion) {
+      return "schema_strict_format";
+    }
+    if (state.forceLayer2) {
+      return "schema_layer2";
+    }
+    return "schema";
   }
 
   function evaluateDecode() {
@@ -896,8 +924,26 @@ export function initPlayground({ document, bridge }) {
       renderDecodeResult(null, text);
       return;
     }
-    const raw = bridge.step_decode_playground(source, state.mode, text, vocabJson);
+    const stepMode = resolveStepMode();
+    const raw = bridge.step_decode_playground(source, stepMode, text, vocabJson);
     const parsed = JSON.parse(raw);
+    if (parsed && parsed.ok && parsed.decoder_mode) {
+      renderDecoderTier(parsed.decoder_mode);
+      if (els.compileStatus && state.mode === "schema") {
+        const isL2 = parsed.decoder_mode === "layer2_stateful";
+        els.compileStatus.setAttribute("data-layer", isL2 ? "layer2" : "layer1");
+        if (isL2) {
+          els.compileStatus.textContent = state.formatAssertion
+            ? "Layer 2 Active · Draft 2020-12 (Strict Format)"
+            : "Layer 2 Active · Draft 2020-12";
+        } else if (state.lastCompile && state.lastCompile.ok) {
+          const ruleCount = Array.isArray(state.lastCompile.rules)
+            ? state.lastCompile.rules.length
+            : 0;
+          els.compileStatus.textContent = `Compiled OK · ${ruleCount} rules`;
+        }
+      }
+    }
     renderDecodeResult(parsed, text);
   }
 
@@ -1055,6 +1101,20 @@ export function initPlayground({ document, bridge }) {
     });
   }
 
+  if (els.toggleForceLayer2) {
+    els.toggleForceLayer2.addEventListener("change", () => {
+      state.forceLayer2 = Boolean(els.toggleForceLayer2.checked);
+      evaluateDecode();
+    });
+  }
+
+  if (els.toggleFormatAssertion) {
+    els.toggleFormatAssertion.addEventListener("change", () => {
+      state.formatAssertion = Boolean(els.toggleFormatAssertion.checked);
+      evaluateDecode();
+    });
+  }
+
   if (els.presetSelect) {
     els.presetSelect.addEventListener("change", () => {
       applyPreset(els.presetSelect.value);
@@ -1121,14 +1181,42 @@ export function initPlayground({ document, bridge }) {
           return;
         }
       }
+      if (state.lastDecode && !state.lastDecode.accepted) {
+        return;
+      }
       const ranges =
         state.lastDecode && Array.isArray(state.lastDecode.allowed_ranges)
           ? state.lastDecode.allowed_ranges
           : [];
-      const nextChar = pickNextCharFromRanges(ranges);
-      if (nextChar !== null) {
-        els.decodeInput.value = `${els.decodeInput.value}${nextChar}`;
-        evaluateDecode();
+      const curText = els.decodeInput.value;
+      const source = els.sourceInput ? els.sourceInput.value : "";
+      const stepMode = resolveStepMode();
+      const candidates = [];
+      const firstPick = pickNextCharFromRanges(ranges);
+      if (firstPick !== null) {
+        candidates.push(firstPick);
+      }
+      for (const r of ranges) {
+        for (let cp = r.start; cp <= r.end && candidates.length < 32; cp += 1) {
+          const ch = String.fromCodePoint(cp);
+          if (!candidates.includes(ch)) {
+            candidates.push(ch);
+          }
+        }
+      }
+      for (const ch of candidates) {
+        const probeRaw = bridge.step_decode_playground(
+          source,
+          stepMode,
+          `${curText}${ch}`,
+          "[]",
+        );
+        const probe = JSON.parse(probeRaw);
+        if (probe && probe.ok && probe.accepted) {
+          els.decodeInput.value = `${curText}${ch}`;
+          evaluateDecode();
+          return;
+        }
       }
     });
   }

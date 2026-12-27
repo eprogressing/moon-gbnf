@@ -24,10 +24,16 @@ priv struct StackSet {
 }
 
 ///|
+/// Maximum active parse stacks retained in a single decoding step to prevent
+/// exponential memory exhaustion on highly ambiguous grammars.
+let max_active_stacks : Int32 = 4096
+
+///|
 /// Reusable scratch buffers for `expand_work` / `step_stacks_with` across multiple steps.
 priv struct ExpandScratch {
   work : Array[Array[StackFrame]]
   seen : StackSet
+  mut overflowed : Bool
 }
 
 ///|
@@ -37,6 +43,7 @@ pub struct GrammarState {
   priv mut stacks : Array[Array[StackFrame]]
   priv mut cached_allowed : Array[CharRange]?
   priv mut cached_ascii_map : FixedArray[Bool]?
+  priv mut limit_exceeded : Bool
   priv scratch : ExpandScratch
 }
 
@@ -216,7 +223,7 @@ fn StackSet::insert_with_hash(
 
 ///|
 fn ExpandScratch::new() -> ExpandScratch {
-  { work: [], seen: StackSet::new(), }
+  { work: [], seen: StackSet::new(), overflowed: false, }
 }
 
 ///|
@@ -406,10 +413,17 @@ fn expand_work(
   let work = scratch.work
   let seen = scratch.seen
   seen.clear()
+  scratch.overflowed = false
   let out : Array[Array[StackFrame]] = []
   let mut has_empty = false
   let mut head = 0
+  let max_work_items = max_active_stacks * 8
   while head < work.length() {
+    if out.length() >= max_active_stacks || work.length() > max_work_items {
+      scratch.overflowed = true
+      work.clear()
+      return []
+    }
     let cur = work[head]
     head += 1
     // Pop completed frames.
@@ -644,8 +658,15 @@ pub fn GrammarState::new(grammar : CompiledGrammar) -> GrammarState {
     stacks: initial_stacks,
     cached_allowed: None,
     cached_ascii_map: None,
+    limit_exceeded: scratch.overflowed,
     scratch,
   }
+}
+
+///|
+/// Return `true` iff the most recent expansion exceeded the active-stack resource budget.
+pub fn GrammarState::stack_limit_exceeded(self : GrammarState) -> Bool {
+  self.limit_exceeded
 }
 
 ///|
@@ -669,7 +690,11 @@ pub fn GrammarState::active_stack_count(self : GrammarState) -> Int32 {
 /// Transactionally feed one Unicode code point.
 /// Returns `true` and advances the state if legal; returns `false` leaving state unchanged otherwise.
 pub fn GrammarState::accept_codepoint(self : GrammarState, cp : Int32) -> Bool {
+  if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+    return false
+  }
   let next = step_stacks_with(self.grammar, self.stacks, cp, self.scratch)
+  self.limit_exceeded = self.scratch.overflowed
   if next.length() == 0 {
     false
   } else {
@@ -695,10 +720,14 @@ pub fn GrammarState::accept_str(self : GrammarState, s : String) -> Bool {
   match step_str_stacks(self.grammar, self.stacks, s, scratch=self.scratch) {
     Some(next) => {
       self.stacks = next
+      self.limit_exceeded = false
       self.invalidate_cache()
       true
     }
-    None => false
+    None => {
+      self.limit_exceeded = self.scratch.overflowed
+      false
+    }
   }
 }
 
@@ -708,11 +737,16 @@ pub fn GrammarState::reset(self : GrammarState) -> Unit {
   self.scratch.work.clear()
   let root_alts = self.grammar.rules[self.grammar.root_id].alts
   for alt_i = 0; alt_i < root_alts.length(); alt_i = alt_i + 1 {
-    self.scratch.work.push([
-      { rule_id: self.grammar.root_id, alt_idx: alt_i, elem_idx: 0, },
-    ])
+    if root_alts[alt_i].length() == 0 {
+      self.scratch.work.push([])
+    } else {
+      self.scratch.work.push([
+        { rule_id: self.grammar.root_id, alt_idx: alt_i, elem_idx: 0, },
+      ])
+    }
   }
   self.stacks = expand_work(self.grammar, self.scratch)
+  self.limit_exceeded = self.scratch.overflowed
   self.invalidate_cache()
 }
 

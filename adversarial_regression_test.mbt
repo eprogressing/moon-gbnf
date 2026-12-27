@@ -1,0 +1,572 @@
+// Copyright 2026 eprogressing
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+///|
+test "adversarial: escaped object keys cannot bypass declared properties" {
+  let s1 = "{\"type\":\"object\",\"properties\":{\"admin\":{\"const\":false}},\"additionalProperties\":true}"
+  let cg1 = @moon-gbnf.compile_json_schema(s1).unwrap()
+  assert_false(cg1.matches("{\"\\u0061dmin\": true}"))
+  assert_true(cg1.matches("{\"admin\": false}"))
+  assert_true(cg1.matches("{\"\\u0061_other\": true}"))
+
+  let dec1 = @moon-gbnf.SchemaDecoder::new(s1).unwrap()
+  assert_false(dec1.matches("{\"\\u0061dmin\": true}"))
+  assert_true(dec1.matches("{\"\\u0061dmin\": false}"))
+  assert_true(dec1.matches("{\"\\u0061_other\": true}"))
+
+  let s2 = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":100}},\"additionalProperties\":{\"type\":\"string\"}}"
+  let cg2 = @moon-gbnf.compile_json_schema(s2).unwrap()
+  assert_false(cg2.matches("{\"\\u0061\": \"hacked\"}"))
+  let dec2 = @moon-gbnf.SchemaDecoder::new(s2).unwrap()
+  assert_false(dec2.matches("{\"\\u0061\": \"hacked\"}"))
+  assert_true(dec2.matches("{\"\\u0061\": 100}"))
+
+  let s3 = "{\"type\":\"object\",\"properties\":{\"a/b\":{\"const\":1}},\"additionalProperties\":true}"
+  let cg3 = @moon-gbnf.compile_json_schema(s3).unwrap()
+  assert_false(cg3.matches("{\"a\\/b\": 2}"))
+  let dec3 = @moon-gbnf.SchemaDecoder::new(s3).unwrap()
+  assert_false(dec3.matches("{\"a\\/b\": 2}"))
+  assert_true(dec3.matches("{\"a\\/b\": 1}"))
+}
+
+///|
+test "adversarial: allOf + anyOf never silently drops unsupported Draft 2020-12 branches" {
+  let schema = "{\"allOf\":[{\"type\":\"integer\"},{\"anyOf\":[{\"minimum\":1,\"maximum\":5},{\"multipleOf\":10}]}]}"
+  // Layer 1 MUST fail-closed instead of silently dropping `multipleOf: 10`
+  match @moon-gbnf.compile_json_schema(schema) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+    _ => fail("expected Layer 1 fail-closed UnsupportedSchema")
+  }
+  // SchemaDecoder automatically upgrades to Layer 2 and accepts both branches
+  let dec = @moon-gbnf.SchemaDecoder::new(schema).unwrap()
+  assert_eq(dec.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_true(dec.matches("3"))
+  assert_true(dec.matches("10"))
+  assert_true(dec.matches("20"))
+  assert_false(dec.matches("7"))
+}
+
+///|
+test "adversarial: SchemaDecoder exact Draft 2020-12 parity on custom vocab, untyped, format, integers" {
+  // 1. Built-in meta/core disables validation vocabulary -> "type": "string" must accept 123
+  let core_schema = "{\"$schema\":\"https://json-schema.org/draft/2020-12/meta/core\",\"type\":\"string\"}"
+  let v_core = @moon-gbnf.Draft202012Validator::new(core_schema).unwrap()
+  assert_true(v_core.is_valid("123"))
+  let d_core = @moon-gbnf.SchemaDecoder::new(core_schema).unwrap()
+  assert_true(d_core.matches("123"))
+  let d_core_l2 = @moon-gbnf.SchemaDecoder::new(core_schema, force_layer2=true).unwrap()
+  assert_true(d_core_l2.matches("123"))
+
+  // 2. Untyped schemas ignore non-matching JSON types
+  let d_minlen = @moon-gbnf.SchemaDecoder::new("{\"minLength\":3}").unwrap()
+  assert_true(d_minlen.matches("42"))
+  assert_false(d_minlen.matches("\"ab\""))
+  assert_true(d_minlen.matches("\"abc\""))
+
+  let d_req = @moon-gbnf.SchemaDecoder::new("{\"required\":[\"a\"]}").unwrap()
+  assert_true(d_req.matches("123"))
+  assert_false(d_req.matches("{}"))
+
+  let d_minitems = @moon-gbnf.SchemaDecoder::new("{\"minItems\":2}").unwrap()
+  assert_true(d_minitems.matches("\"hi\""))
+  assert_false(d_minitems.matches("[1]"))
+
+  // 3. Draft 2020-12 integer accepts 1.0 and 1e2
+  let d_int = @moon-gbnf.SchemaDecoder::new("{\"type\":\"integer\"}").unwrap()
+  assert_true(d_int.matches("1.0"))
+  assert_true(d_int.matches("1e2"))
+  assert_false(d_int.matches("1.5"))
+
+  // 4. Format annotation-only accepts non-strings and non-matching strings
+  let d_fmt = @moon-gbnf.SchemaDecoder::new("{\"format\":\"date\"}").unwrap()
+  assert_true(d_fmt.matches("12"))
+  assert_true(d_fmt.matches("false"))
+  assert_true(d_fmt.matches("\"not-a-date\""))
+}
+
+///|
+test "adversarial: Unicode surrogate pair length, raw U+007F, and non-BMP escaped regex" {
+  // Surrogate pair "\uD83D\uDCA9" is 1 Unicode scalar in BOTH Layer 1 and Layer 2
+  let cg_min2 = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"minLength\":2}",
+  ).unwrap()
+  assert_false(cg_min2.matches("\"\\uD83D\\uDCA9\""))
+  assert_true(cg_min2.matches("\"\\uD83D\\uDCA9\\uD83D\\uDCA9\""))
+
+  let cg_max1 = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"maxLength\":1}",
+  ).unwrap()
+  assert_true(cg_max1.matches("\"\\uD83D\\uDCA9\""))
+  assert_false(cg_max1.matches("\"\\uD800\""))
+
+  let dec_min2 = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"string\",\"minLength\":2}",
+  ).unwrap()
+  assert_false(dec_min2.matches("\"\\uD83D\\uDCA9\""))
+
+  // Raw U+007F is valid per RFC 8259
+  let cg_str = @moon-gbnf.compile_json_schema("{\"type\":\"string\"}").unwrap()
+  assert_true(cg_str.matches("\"\u{007F}\""))
+
+  // Non-BMP regex matches both raw emoji and UTF-16 surrogate escape
+  let cg_emoji = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^[😀]$\"}",
+  ).unwrap()
+  assert_true(cg_emoji.matches("\"😀\""))
+  assert_true(cg_emoji.matches("\"\\uD83D\\uDE00\""))
+  assert_false(cg_emoji.matches("\"a\""))
+}
+
+///|
+test "adversarial: oneOf Int64::MAX boundary, exact decimals, and huge exponents" {
+  // Probe A: [0, Int64::MAX] XOR [-10, -1] MUST accept Int64::MAX
+  let oneof_a = "{\"oneOf\":[{\"type\":\"integer\",\"minimum\":0,\"maximum\":9223372036854775807},{\"type\":\"integer\",\"minimum\":-10,\"maximum\":-1}]}"
+  let cg_a = @moon-gbnf.compile_json_schema(oneof_a).unwrap()
+  assert_true(cg_a.matches("9223372036854775807"))
+  assert_true(cg_a.matches("9223372036854775806"))
+  assert_true(cg_a.matches("-5"))
+  assert_false(cg_a.matches("9223372036854775808"))
+
+  // Probe B: (-inf, Int64::MAX] XOR [0, +inf) MUST reject Int64::MAX (overlaps BOTH!) and accept Int64::MAX + 1
+  let oneof_b = "{\"oneOf\":[{\"type\":\"integer\",\"maximum\":9223372036854775807},{\"type\":\"integer\",\"minimum\":0}]}"
+  let cg_b = @moon-gbnf.compile_json_schema(oneof_b).unwrap()
+  assert_false(cg_b.matches("9223372036854775807"))
+  assert_false(cg_b.matches("9223372036854775806"))
+  assert_true(cg_b.matches("9223372036854775808"))
+  assert_true(cg_b.matches("-1"))
+
+  // Exact decimal const in Layer 1 (no Float64 rounding!)
+  let cg_dec = @moon-gbnf.compile_json_schema(
+    "{\"const\":0.123456789123456789}",
+  ).unwrap()
+  assert_true(cg_dec.matches("0.123456789123456789"))
+  assert_false(cg_dec.matches("0.12345678912345678"))
+
+  // Huge exponents in Layer 2 (zero exponent clamping!)
+  let v_huge = @moon-gbnf.Draft202012Validator::new(
+    "{\"const\":1e1000000000000000}",
+  ).unwrap()
+  assert_true(v_huge.is_valid("1e1000000000000000"))
+  assert_false(v_huge.is_valid("1e1000000000000001"))
+}
+
+///|
+test "adversarial: stack safety, ReDoS budget propagation, lexer overflow, and Unicode scalar checks" {
+  // 1. Long regex match (15,000 chars) must NOT overflow JS/WASM call stack
+  let buf = StringBuilder()
+  for i = 0; i < 15000; i = i + 1 {
+    buf.write_char('a')
+  }
+  let long_a = buf.to_string()
+  assert_eq(@moon-gbnf.ecma_regex_matches("^a+$", long_a), Ok(true))
+
+  // 2. Deeply nested GBNF parens must return clean Err(ParseError), never stack overflow
+  let pbuf = StringBuilder()
+  pbuf.write_string("root ::= ")
+  for i = 0; i < 6000; i = i + 1 {
+    pbuf.write_char('(')
+  }
+  pbuf.write_string("\"a\"")
+  for i = 0; i < 6000; i = i + 1 {
+    pbuf.write_char(')')
+  }
+  match @moon-gbnf.parse(pbuf.to_string()) {
+    Err(pe) => assert_true(pe.message.contains("depth"))
+    Ok(_) => fail("expected ParseError on excessive nesting depth")
+  }
+
+  // 3. ReDoS step exhaustion inside `not` MUST return EvaluationLimit (NEVER valid=true + EOS!)
+  let redos_schema = "{\"not\":{\"pattern\":\"^(a+)+b$|^a+$\"}}"
+  match
+    @moon-gbnf.validate_draft2020_12(
+      redos_schema, "\"aaaaaaaaaaaaaaaaaaaaaaaaa\"",
+    ) {
+    Err(@moon-gbnf.Draft202012Error::EvaluationLimit(_)) => ()
+    _ => fail("expected EvaluationLimit on ReDoS step exhaustion")
+  }
+  let redos_dec = @moon-gbnf.SchemaDecoder::new(redos_schema).unwrap()
+  assert_false(redos_dec.matches("\"aaaaaaaaaaaaaaaaaaaaaaaaa\""))
+
+  // 4. Negative lookahead step exhaustion MUST NOT invert to Ok(true)
+  match
+    @moon-gbnf.ecma_regex_matches(
+      "^(?!(a+)+b|a+$)", "aaaaaaaaaaaaaaaaaaaaaaaaa",
+    ) {
+    Err(msg) => assert_true(msg.contains("limit"))
+    Ok(v) => fail("expected Err on lookahead budget exhaustion, got Ok(\{v})")
+  }
+
+  // 5. GBNF repetition Int32 overflow and invalid Unicode scalar escapes rejected cleanly
+  match @moon-gbnf.parse("root ::= \"a\"{4294967296}") {
+    Err(_) => ()
+    Ok(_) => fail("expected ParseError on repetition overflow")
+  }
+  match @moon-gbnf.parse("root ::= \"a\"{2147483648}") {
+    Err(_) => ()
+    Ok(_) => fail("expected ParseError on Int32 repetition overflow")
+  }
+  match @moon-gbnf.parse("root ::= \"\\uD800\"") {
+    Err(_) => ()
+    Ok(_) => fail("expected ParseError on lone surrogate escape")
+  }
+  match @moon-gbnf.parse("root ::= \"\\U00110000\"") {
+    Err(_) => ()
+    Ok(_) => fail("expected ParseError on > U+10FFFF escape")
+  }
+}
+
+///|
+test "adversarial: RFC 6901 JSON Pointer ~1/~0 and percent-encoded fragments in Layer 1 & Layer 2" {
+  let ptr_schema = "{\"$defs\":{\"a/b\":{\"type\":\"integer\"},\"a~1b\":{\"type\":\"string\"}},\"$ref\":\"#/$defs/a~1b\"}"
+  let cg = @moon-gbnf.compile_json_schema(ptr_schema).unwrap()
+  assert_true(cg.matches("1"))
+  assert_false(cg.matches("\"x\""))
+
+  let pct_schema = "{\"$defs\":{\"a\":{\"type\":\"integer\"}},\"$ref\":\"#%2F$defs%2Fa\"}"
+  let cg_pct = @moon-gbnf.compile_json_schema(pct_schema).unwrap()
+  assert_true(cg_pct.matches("42"))
+  assert_false(cg_pct.matches("\"no\""))
+  let v_pct = @moon-gbnf.Draft202012Validator::new(pct_schema).unwrap()
+  assert_true(v_pct.is_valid("42"))
+  assert_false(v_pct.is_valid("\"no\""))
+}
+
+///|
+test "adversarial: Layer 2 early pruning, IncJsonState clone isolation, bounded stacks, Unicode & format" {
+  // 1. maxItems: 1 rejects comma immediately after `[1`
+  let d_arr = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"array\",\"uniqueItems\":true,\"maxItems\":1}",
+  ).unwrap()
+  assert_true(d_arr.accept_str("[1"))
+  assert_eq(d_arr.allowed_token_ids(["<eos>", ",", "]"], eos_token_id=0), [2])
+
+  // 2. maxProperties: 1 + dependentRequired rejects `{"a"` immediately at key close
+  let d_dep = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"object\",\"maxProperties\":1,\"dependentRequired\":{\"a\":[\"b\"]}}",
+  ).unwrap()
+  assert_false(d_dep.accept_str("{\"a\""))
+
+  // 3. maxLength: 1 rejects overlength string prefix `"aa` before closing quote
+  let d_len = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"string\",\"maxLength\":1,\"not\":{\"const\":\"b\"}}",
+  ).unwrap()
+  assert_true(d_len.accept_str("\"a"))
+  assert_false(d_len.accept_str("a"))
+  assert_true(d_len.accept_str("\""))
+  assert_true(d_len.is_complete())
+
+  // 4. IncJsonState clone & current_root_json deep-copy isolation
+  let inc = @moon-gbnf.IncJsonState::new()
+  let _ = inc.accept_str("[1,2]").unwrap()
+  let inc2 = inc.clone()
+  match inc.current_root_json() {
+    Some(Array(arr)) => arr.push(Json::number(99.0))
+    _ => fail("expected array")
+  }
+  match inc2.current_root_json() {
+    Some(Array(arr2)) => assert_eq(arr2.length(), 2)
+    _ => fail("expected independent cloned array")
+  }
+
+  // 5. Exponential ambiguous grammar is bounded cleanly by max_active_stacks
+  let ambig = @moon-gbnf.compile(
+    "root ::= \"a\" root \"b\" | \"a\" root \"c\" | \"\"",
+  ).unwrap()
+  let st = @moon-gbnf.GrammarState::new(ambig)
+  let mut hit_limit = false
+  for i = 0; i < 20; i = i + 1 {
+    if !st.accept_char('a') {
+      hit_limit = st.stack_limit_exceeded()
+      break
+    }
+  }
+  assert_true(hit_limit)
+
+  // 6. Extended Unicode properties, IPv4 leading zeros, and RFC 3339 leap-second date
+  assert_eq(@moon-gbnf.ecma_regex_matches("^\\p{Lu}$", "Ā"), Ok(true))
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches("^\\p{Script=Greek}$", "Ω"),
+    Ok(true),
+  )
+  assert_false(@moon-gbnf.validate_format_value("ipv4", "01.02.03.04"))
+  assert_true(@moon-gbnf.validate_format_value("ipv4", "192.168.0.1"))
+  assert_false(
+    @moon-gbnf.validate_format_value("date-time", "2024-01-15T23:59:60Z"),
+  )
+  assert_true(
+    @moon-gbnf.validate_format_value("date-time", "1998-12-31T23:59:60Z"),
+  )
+}
+
+///|
+test "adversarial R2: embedded $id vocabulary inheritance & static array domain" {
+  // 1. Static array domain must not narrow child resource declaring meta/core
+  let s_core_child =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
+    #|  "type": "array",
+    #|  "items": {
+    #|    "$id": "https://example.com/sub-no-val",
+    #|    "$schema": "https://json-schema.org/draft/2020-12/meta/core",
+    #|    "type": "string"
+    #|  }
+    #|}
+  let v1 = @moon-gbnf.Draft202012Validator::new(s_core_child).unwrap()
+  assert_true(v1.is_valid("[123]"))
+  let d1 = @moon-gbnf.SchemaDecoder::new(s_core_child).unwrap()
+  assert_true(d1.matches("[123]"))
+  let d1_l2 = @moon-gbnf.SchemaDecoder::new(s_core_child, force_layer2=true).unwrap()
+  assert_true(d1_l2.matches("[123]"))
+
+  // 2. Embedded $id without its own $schema inherits enclosing dialect (meta/applicator disables validation)
+  let s_inherit =
+    #|{
+    #|  "$schema": "https://json-schema.org/draft/2020-12/meta/applicator",
+    #|  "properties": {
+    #|    "a": {
+    #|      "$id": "https://example.com/sub-inherit",
+    #|      "type": "string"
+    #|    }
+    #|  }
+    #|}
+  let v2 = @moon-gbnf.Draft202012Validator::new(s_inherit).unwrap()
+  assert_true(v2.is_valid("{\"a\":123}"))
+  let d2 = @moon-gbnf.SchemaDecoder::new(s_inherit).unwrap()
+  assert_true(d2.matches("{\"a\":123}"))
+  let d2_l2 = @moon-gbnf.SchemaDecoder::new(s_inherit, force_layer2=true).unwrap()
+  assert_true(d2_l2.matches("{\"a\":123}"))
+
+  // 3. Referenced embedded $id child inside $defs inherits enclosing dialect
+  let s_inherit_ref =
+    #|{
+    #|  "$id": "https://example.org/root",
+    #|  "$schema": "https://json-schema.org/draft/2020-12/meta/applicator",
+    #|  "$defs": {
+    #|    "c": { "$id": "child", "type": "string" }
+    #|  },
+    #|  "items": { "$ref": "child" }
+    #|}
+  let v3 = @moon-gbnf.Draft202012Validator::new(s_inherit_ref).unwrap()
+  assert_true(v3.is_valid("[1]"))
+  let d3 = @moon-gbnf.SchemaDecoder::new(s_inherit_ref).unwrap()
+  assert_true(d3.matches("[1]"))
+}
+
+///|
+test "adversarial R2: oneOf full Int64 range no overflow & exact DecNum Layer 1" {
+  // 1. Full signed Int64 span in oneOf must NOT overflow hi - lo into finite enumeration
+  let s_full = "{\"oneOf\":[{\"type\":\"integer\",\"minimum\":-9223372036854775808,\"maximum\":9223372036854775807},{\"type\":\"null\"}]}"
+  let cg_full = @moon-gbnf.compile_json_schema(s_full).unwrap()
+  assert_true(cg_full.matches("0"))
+  assert_true(cg_full.matches("null"))
+  assert_true(cg_full.matches("-9223372036854775808"))
+  assert_true(cg_full.matches("9223372036854775807"))
+
+  let s_half = "{\"oneOf\":[{\"type\":\"integer\",\"minimum\":-9223372036854775808,\"maximum\":0},{\"type\":\"null\"}]}"
+  let cg_half = @moon-gbnf.compile_json_schema(s_half).unwrap()
+  assert_true(cg_half.matches("0"))
+  assert_false(cg_half.matches("1"))
+
+  // 2. Exact DecNum bounds in Layer 1 never authorize mathematically invalid integers
+  let cg_min_eps = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"integer\",\"minimum\":1.0000000000000001}",
+  ).unwrap()
+  assert_false(cg_min_eps.matches("1"))
+  assert_true(cg_min_eps.matches("2"))
+
+  let cg_max_eps = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"integer\",\"maximum\":0.99999999999999999}",
+  ).unwrap()
+  assert_false(cg_max_eps.matches("1"))
+  assert_true(cg_max_eps.matches("0"))
+
+  let cg_tiny = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"integer\",\"minimum\":1e-400}",
+  ).unwrap()
+  assert_false(cg_tiny.matches("0"))
+  assert_true(cg_tiny.matches("1"))
+
+  // 3. High-precision decimal const collisions in allOf / oneOf
+  let s_allof_const = "{\"allOf\":[{\"const\":0.123456789123456789},{\"const\":0.12345678912345678}]}"
+  assert_true(@moon-gbnf.compile_json_schema(s_allof_const) is Err(_))
+  let s_oneof_const = "{\"oneOf\":[{\"const\":0.123456789123456789},{\"const\":0.12345678912345678}]}"
+  let cg_oneof_const = @moon-gbnf.compile_json_schema(s_oneof_const).unwrap()
+  assert_true(cg_oneof_const.matches("0.123456789123456789"))
+  assert_true(cg_oneof_const.matches("0.12345678912345678"))
+
+  // 4. Default SchemaDecoder routes non-integer minLength repr to Layer 2
+  let d_ml = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"string\",\"minLength\":1.00000000000000001}",
+  ).unwrap()
+  assert_false(d_ml.matches("\"a\""))
+  assert_true(d_ml.matches("\"ab\""))
+}
+
+///|
+test "adversarial R2: regex stack safety, budget charging, Unicode 16, postfix GBNF depth" {
+  // 1. Grouped repetitions survive large inputs without JS/WASM stack overflow
+  let buf_a = StringBuilder()
+  for i = 0; i < 4000; i = i + 1 {
+    buf_a.write_char('a')
+  }
+  let long_a = buf_a.to_string()
+  assert_eq(@moon-gbnf.ecma_regex_matches("^(a)+$", long_a), Ok(true))
+
+  let buf_ab = StringBuilder()
+  for i = 0; i < 600; i = i + 1 {
+    buf_ab.write_string("ab")
+  }
+  let long_ab = buf_ab.to_string()
+  assert_eq(@moon-gbnf.ecma_regex_matches("^(?:ab)+$", long_ab), Ok(true))
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches("^((((((((((ab))))))))))+$", long_ab),
+    Ok(true),
+  )
+
+  // 2. Iterative scan budget charging prevents uncharged quadratic scans
+  let buf_q = StringBuilder()
+  for i = 0; i < 2000; i = i + 1 {
+    buf_q.write_char('a')
+  }
+  assert_true(
+    @moon-gbnf.ecma_regex_matches("a{2001}", buf_q.to_string()) is Err(_),
+  )
+
+  // 3. Exact Unicode 16 property tables (zero White_Space/Lu/Script/Script_Extensions discrepancies)
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches("^\\p{White_Space}$", "\uFEFF"),
+    Ok(false),
+  )
+  assert_eq(@moon-gbnf.ecma_regex_matches("^\\p{White_Space}$", " "), Ok(true))
+  assert_eq(@moon-gbnf.ecma_regex_matches("^\\p{Lu}$", "Ǆ"), Ok(true))
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches("^\\p{Script=Latin}$", "ᴦ"),
+    Ok(false),
+  )
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches("^\\p{Script_Extensions=Katakana}$", "ー"),
+    Ok(true),
+  )
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches("^\\p{Script=Katakana}$", "ー"),
+    Ok(false),
+  )
+  assert_eq(@moon-gbnf.ecma_regex_matches("^\\p{ID_Start}$", "A"), Ok(true))
+
+  // 4. Deep GBNF postfix repetition returns clean ParseError (no RangeError)
+  let q_buf = StringBuilder()
+  q_buf.write_string("root ::= \"a\"")
+  for i = 0; i < 6000; i = i + 1 {
+    q_buf.write_char('?')
+  }
+  assert_true(@moon-gbnf.compile(q_buf.to_string()) is Err(_))
+}
+
+///|
+test "adversarial R2: allOf+anyOf optional prop, non-BMP >64 ranges, surrogates, anchors, leap seconds, stack-cap mask, event clone" {
+  // 1. allOf + anyOf + additionalProperties:false preserves satisfiable `{}` branch
+  let s_opt =
+    #|{
+    #|  "allOf": [
+    #|    {"additionalProperties": false},
+    #|    {"anyOf": [{"type": "object", "properties": {"foo": {"type": "integer"}}}, {"type": "string"}]}
+    #|  ]
+    #|}
+  let cg_opt = @moon-gbnf.compile_json_schema(s_opt).unwrap()
+  assert_true(cg_opt.matches("{}"))
+  assert_false(cg_opt.matches("{\"foo\":1}"))
+  assert_true(cg_opt.matches("\"hi\""))
+
+  // 2. Non-BMP regex range with 65 elements (`^[😀-🙀]$`) and non-BMP property trie
+  let cg_65 = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^[😀-🙀]$\"}",
+  ).unwrap()
+  assert_true(cg_65.matches("\"\\uD83D\\uDE00\""))
+  assert_true(cg_65.matches("\"\\uD83D\\uDE40\""))
+  assert_false(cg_65.matches("\"\\uD83D\\uDE41\""))
+
+  let cg_nonbmp_prop = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"object\",\"properties\":{\"😀\":{\"const\":false}},\"additionalProperties\":true}",
+  ).unwrap()
+  assert_true(cg_nonbmp_prop.matches("{\"\\uD83D\\uDE01\":true}"))
+  assert_false(cg_nonbmp_prop.matches("{\"\\uD83D\\uDE00\":true}"))
+
+  // 3. Positive GBNF range spanning surrogate block excludes U+D800..U+DFFF
+  let cg_sur = @moon-gbnf.compile("root ::= [\\uD7FF-\\uE000]").unwrap()
+  let st_sur = @moon-gbnf.GrammarState::new(cg_sur)
+  assert_true(st_sur.can_accept_codepoint(0xD7FF))
+  assert_true(st_sur.can_accept_codepoint(0xE000))
+  assert_false(st_sur.can_accept_codepoint(0xD800))
+  assert_false(st_sur.accept_codepoint(0xD800))
+
+  // 4. Active-stack cap: mask_vocab agrees with can_accept_codepoint & accept_str
+  let ambig = @moon-gbnf.compile(
+    "root ::= \"a\" root \"b\" | \"a\" root \"c\" | \"\"",
+  ).unwrap()
+  let st_ambig = @moon-gbnf.GrammarState::new(ambig)
+  for i = 0; i < 10; i = i + 1 {
+    assert_true(st_ambig.accept_char('a'))
+  }
+  let m = st_ambig.mask_vocab(["a", "aa", "b"])
+  assert_eq(m[0], st_ambig.can_accept_codepoint(97))
+  assert_eq(m[0], st_ambig.can_accept_str("a"))
+  assert_eq(m[0], st_ambig.clone().accept_str("a"))
+
+  // 5. Percent-encoded plain-name $anchor and $dynamicAnchor (`#%61`)
+  let s_anc = "{\"$defs\":{\"a\":{\"$anchor\":\"a\",\"type\":\"number\"}},\"$ref\":\"#%61\"}"
+  let v_anc = @moon-gbnf.Draft202012Validator::new(s_anc).unwrap()
+  assert_true(v_anc.is_valid("1"))
+  assert_false(v_anc.is_valid("\"x\""))
+
+  // 6. Strict RFC 3339 leap seconds reject unannounced month-end dates
+  assert_false(
+    @moon-gbnf.validate_format_value("date-time", "2024-01-31T23:59:60Z"),
+  )
+  assert_false(
+    @moon-gbnf.validate_format_value("date-time", "2024-02-29T23:59:60Z"),
+  )
+  assert_true(
+    @moon-gbnf.validate_format_value("date-time", "2016-12-31T23:59:60Z"),
+  )
+  assert_true(
+    @moon-gbnf.validate_format_value("date-time", "2017-01-01T00:59:60+01:00"),
+  )
+
+  // 7. patternProperties regex exhaustion propagates as EvaluationLimit (not additionalProperties)
+  let s_pp = "{\"patternProperties\":{\"^(a+)+b$|^a+$\":true},\"additionalProperties\":false}"
+  let d_pp = @moon-gbnf.SchemaDecoder::new(s_pp).unwrap()
+  assert_false(d_pp.accept_str("{\"aaaaaaaaaaaaaaaaaaaaaaaaa\":1}"))
+  match d_pp.last_error() {
+    Some(msg) => assert_true(msg.contains("EvaluationLimit"))
+    None =>
+      fail(
+        "expected EvaluationLimit diagnostic on patternProperties exhaustion",
+      )
+  }
+
+  // 8. Public IncJsonEvent payloads are isolated snapshots (mutating event cannot corrupt parser)
+  let inc = @moon-gbnf.IncJsonState::new()
+  let evts = inc.accept_str("[[1]]").unwrap()
+  for e in evts {
+    match e {
+      @moon-gbnf.IncJsonEvent::RootClosed(Array(arr)) => arr.clear()
+      _ => ()
+    }
+  }
+  match inc.current_root_json() {
+    Some(Array(arr)) => assert_eq(arr.length(), 1)
+    _ =>
+      fail("IncJsonState root corrupted by mutating RootClosed event payload")
+  }
+}

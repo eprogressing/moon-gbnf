@@ -559,29 +559,61 @@ test "json schema allOf: distributing single anyOf and merging shared property" 
 
 ///|
 test "json schema allOf: additionalProperties conflict detection and propagation" {
-  // Branch additionalProperties: false forbids sibling property
-  let bad_schema =
+  // Branch additionalProperties: false omits optional sibling property `b` (so `{}` and `{"a":1}` remain valid, `{"b":"x"}` is rejected)
+  let opt_schema =
     #|{
     #|  "allOf": [
     #|    { "type": "object", "properties": { "a": { "type": "integer" } }, "additionalProperties": false },
     #|    { "properties": { "b": { "type": "string" } } }
     #|  ]
     #|}
+  let cg_opt = @moon-gbnf.compile_json_schema(opt_schema).unwrap()
+  assert_true(cg_opt.matches("{}"))
+  assert_true(cg_opt.matches("{\"a\":1}"))
+  assert_false(cg_opt.matches("{\"b\":\"x\"}"))
+
+  // Branch additionalProperties: false forbids required sibling property `b` (provably unsatisfiable)
+  let bad_schema =
+    #|{
+    #|  "allOf": [
+    #|    { "type": "object", "properties": { "a": { "type": "integer" } }, "additionalProperties": false },
+    #|    { "properties": { "b": { "type": "string" } }, "required": ["b"] }
+    #|  ]
+    #|}
   match @moon-gbnf.compile_json_schema(bad_schema) {
     Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
     _ =>
       abort(
-        "expected UnsupportedSchema for additionalProperties: false conflict",
+        "expected UnsupportedSchema for additionalProperties: false conflict with required key",
       )
   }
 
-  // Outer allOf with additionalProperties: false (no outer properties) applies cleanly to merged properties
+  // Draft 2020-12 §10.3.2.3: outer `additionalProperties: false` sees ONLY its own sibling
+  // `properties` (never properties inside nested `allOf`), so omitting outer `properties` is unsatisfiable.
+  let bad_outer_schema =
+    #|{
+    #|  "allOf": [
+    #|    { "type": "object", "properties": { "a": { "type": "integer" } }, "required": ["a"] },
+    #|    { "properties": { "b": { "type": "string" } }, "required": ["b"] }
+    #|  ],
+    #|  "additionalProperties": false
+    #|}
+  match @moon-gbnf.compile_json_schema(bad_outer_schema) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+    _ =>
+      abort(
+        "expected UnsupportedSchema for outer additionalProperties: false without sibling properties",
+      )
+  }
+
+  // Valid Draft 2020-12 closed `allOf`: declare allowed keys in sibling `properties` alongside `additionalProperties: false`
   let outer_schema =
     #|{
     #|  "allOf": [
     #|    { "type": "object", "properties": { "a": { "type": "integer" } }, "required": ["a"] },
     #|    { "properties": { "b": { "type": "string" } }, "required": ["b"] }
     #|  ],
+    #|  "properties": { "a": true, "b": true },
     #|  "additionalProperties": false
     #|}
   let outer_ap = @moon-gbnf.compile_json_schema(outer_schema).unwrap()
@@ -595,6 +627,7 @@ test "json schema allOf: additionalProperties conflict detection and propagation
     #|    { "type": "object", "properties": { "a": { "type": "integer" } }, "additionalProperties": { "minimum": 10 } },
     #|    { "properties": { "b": { "type": "integer" } }, "required": ["a", "b"] }
     #|  ],
+    #|  "properties": { "a": true, "b": true },
     #|  "additionalProperties": false
     #|}
   let prop_ap = @moon-gbnf.compile_json_schema(prop_schema).unwrap()
@@ -749,6 +782,7 @@ test "json schema combined M1 features with GrammarState token masking" {
     #|      "required": ["code", "count"]
     #|    }
     #|  ],
+    #|  "properties": { "code": true, "count": true },
     #|  "additionalProperties": false
     #|}
   let cg = @moon-gbnf.compile_json_schema(schema).unwrap()
@@ -784,7 +818,9 @@ test "json schema combined M1 features with GrammarState token masking" {
 
 ///|
 test "json schema allOf: outer additionalProperties false and schema with anyOf" {
-  let schema_false =
+  // Draft 2020-12 §10.3.2.3: outer `additionalProperties: false` without sibling `properties`
+  // forbids all properties declared only inside `allOf` -> unsatisfiable (fail-closed).
+  let bad_outer =
     #|{
     #|  "allOf": [
     #|    { "type": "object", "properties": { "a": { "type": "integer" } }, "required": ["a"] },
@@ -796,6 +832,27 @@ test "json schema allOf: outer additionalProperties false and schema with anyOf"
     #|    }
     #|  ],
     #|  "additionalProperties": false
+    #|}
+  match @moon-gbnf.compile_json_schema(bad_outer) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)) => ()
+    _ =>
+      fail(
+        "expected UnsupportedSchema for Draft-invalid outer additionalProperties: false",
+      )
+  }
+
+  // Valid Draft 2020-12 closed union: each branch closes its own properties, OR outer declares allowed keys.
+  let schema_false =
+    #|{
+    #|  "allOf": [
+    #|    { "type": "object", "properties": { "a": { "type": "integer" } }, "required": ["a"] },
+    #|    {
+    #|      "anyOf": [
+    #|        { "properties": { "a": true, "b": { "type": "string" } }, "required": ["b"], "additionalProperties": false },
+    #|        { "properties": { "a": true, "c": { "type": "boolean" } }, "required": ["c"], "additionalProperties": false }
+    #|      ]
+    #|    }
+    #|  ]
     #|}
   let cg_false = @moon-gbnf.compile_json_schema(schema_false).unwrap()
   assert_eq(cg_false.matches("{\"a\": 1, \"b\": \"ok\"}"), true)
@@ -814,6 +871,7 @@ test "json schema allOf: outer additionalProperties false and schema with anyOf"
     #|      ]
     #|    }
     #|  ],
+    #|  "properties": { "a": true, "b": true, "c": true },
     #|  "additionalProperties": { "type": "string" }
     #|}
   let cg_typed = @moon-gbnf.compile_json_schema(schema_typed).unwrap()
@@ -973,6 +1031,7 @@ test "json schema allOf: nested allOf with outer additionalProperties false and 
     #|            { "type": "object", "properties": { "x": { "type": "integer" } }, "required": ["x"] },
     #|            { "properties": { "y": { "type": "string" } }, "required": ["y"] }
     #|          ],
+    #|          "properties": { "x": true, "y": true },
     #|          "additionalProperties": false
     #|        }
     #|      },
@@ -1000,6 +1059,7 @@ test "json schema allOf: nested allOf with outer additionalProperties false and 
     #|            { "type": "object", "properties": { "x": { "type": "integer" } }, "required": ["x"] },
     #|            { "properties": { "y": { "type": "string" } }, "required": ["y"] }
     #|          ],
+    #|          "properties": { "x": true, "y": true },
     #|          "additionalProperties": false
     #|        }
     #|      },
@@ -1028,6 +1088,7 @@ test "json schema allOf: nested allOf with outer additionalProperties false and 
     #|            { "type": "object", "properties": { "x": { "type": "integer" } }, "required": ["x"] },
     #|            { "properties": { "y": { "type": "string" } }, "required": ["y"] }
     #|          ],
+    #|          "properties": { "x": true, "y": true },
     #|          "additionalProperties": { "type": "integer" }
     #|        }
     #|      },
@@ -1050,6 +1111,7 @@ test "json schema allOf: nested allOf with outer additionalProperties false and 
     #|            { "type": "object", "properties": { "x": { "type": "integer" } }, "required": ["x"] },
     #|            { "properties": { "y": { "type": "string" } }, "required": ["y"] }
     #|          ],
+    #|          "properties": { "x": true, "y": true },
     #|          "additionalProperties": { "type": "integer" }
     #|        }
     #|      },
@@ -1087,12 +1149,11 @@ test "json schema allOf: nested allOf with outer additionalProperties false and 
     #|            { "type": "object", "properties": { "a": { "type": "integer" } }, "required": ["a"] },
     #|            {
     #|              "anyOf": [
-    #|                { "properties": { "b": { "type": "string" } }, "required": ["b"] },
-    #|                { "properties": { "c": { "type": "boolean" } }, "required": ["c"] }
+    #|                { "properties": { "a": true, "b": { "type": "string" } }, "required": ["b"], "additionalProperties": false },
+    #|                { "properties": { "a": true, "c": { "type": "boolean" } }, "required": ["c"], "additionalProperties": false }
     #|              ]
     #|            }
-    #|          ],
-    #|          "additionalProperties": false
+    #|          ]
     #|        }
     #|      },
     #|      "required": ["inner"]
@@ -1124,6 +1185,7 @@ test "json schema allOf: $defs target using allOf + additionalProperties false i
     #|        { "type": "object", "properties": { "x": { "type": "integer" } }, "required": ["x"] },
     #|        { "properties": { "y": { "type": "string" } }, "required": ["y"] }
     #|      ],
+    #|      "properties": { "x": true, "y": true },
     #|      "additionalProperties": false
     #|    }
     #|  },

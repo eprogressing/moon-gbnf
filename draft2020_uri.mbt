@@ -1,3 +1,17 @@
+// Copyright 2026 eprogressing
+//
+// Original MoonBit URI, JSON Pointer, and schema registry code in this file is
+// licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
+//
+// Third-party attribution:
+// The nine official JSON Schema Draft 2020-12 standard meta-schema documents
+// embedded verbatim in `builtin_draft2020_12_metaschemas()` originate from
+// `json-schema-org/json-schema-spec` (https://github.com/json-schema-org/json-schema-spec)
+// and are redistributed under the BSD-3-Clause license (elected from the
+// upstream BSD-3-Clause / AFL-3.0 dual license):
+//   Copyright (c) 2022 JSON Schema Specification Authors
+// See `licenses/LICENSE-json-schema-spec-BSD3.txt` and `THIRD_PARTY_LICENSES.md`.
+
 ///|
 /// RFC 3986 URI reference resolution, RFC 6901 JSON Pointer traversal, UTF-8
 /// percent-decoding, embedded Draft 2020-12 standard metaschemas, and the
@@ -88,7 +102,7 @@ fn uri_is_scheme_cont(c : Char) -> Bool {
 ///
 /// Returns `(uri, None)` when no `#` is present, or `(before, Some(after))`
 /// when `#` appears.
-pub fn split_uri_fragment(uri : String) -> (String, String?) {
+fn split_uri_fragment(uri : String) -> (String, String?) {
   let chars = uri_str_to_chars(uri)
   let n = chars.length()
   for i = 0; i < n; i = i + 1 {
@@ -105,7 +119,7 @@ pub fn split_uri_fragment(uri : String) -> (String, String?) {
 ///|
 /// Strip a trailing empty fragment (`#`) from `uri`, leaving non-empty
 /// fragments intact.
-pub fn strip_empty_fragment(uri : String) -> String {
+fn strip_empty_fragment(uri : String) -> String {
   match split_uri_fragment(uri) {
     (before, Some("")) => before
     _ => uri
@@ -342,7 +356,7 @@ fn remove_dot_segments(path : String) -> String {
 /// paths (`/...`), relative paths with `.` / `..` dot-segment removal,
 /// query-only references, fragment-only references, and opaque/URN bases
 /// (e.g. `urn:uuid:...`).
-pub fn resolve_uri_ref(base : String, ref_str : String) -> String {
+fn resolve_uri_ref(base : String, ref_str : String) -> String {
   let b = parse_uri_parts(base)
   let r = parse_uri_parts(ref_str)
 
@@ -388,7 +402,7 @@ pub fn resolve_uri_ref(base : String, ref_str : String) -> String {
 /// Validate a JSON Schema Draft 2020-12 `$anchor` / `$dynamicAnchor` name.
 ///
 /// Per Draft 2020-12 §8.2.2, valid anchor names match `^[A-Za-z_][A-Za-z0-9._-]*$`.
-pub fn is_valid_anchor_name(s : String) -> Bool {
+fn is_valid_anchor_name(s : String) -> Bool {
   let chars = uri_str_to_chars(s)
   let n = chars.length()
   if n == 0 {
@@ -497,7 +511,7 @@ fn decode_utf8_bytes_into(
 /// Properly decodes 1-, 2-, 3-, and 4-byte UTF-8 sequences (including non-BMP
 /// scalar values such as emoji) and rejects incomplete escapes, invalid hex
 /// digits, overlong UTF-8 encodings, and surrogates.
-pub fn percent_decode_utf8(s : String) -> Result[String, String] {
+fn percent_decode_utf8(s : String) -> Result[String, String] {
   let chars = uri_str_to_chars(s)
   let n = chars.length()
   let buf = StringBuilder()
@@ -539,7 +553,7 @@ pub fn percent_decode_utf8(s : String) -> Result[String, String] {
 /// Unescape a single RFC 6901 JSON Pointer reference token.
 ///
 /// Replaces `~1` with `/` before `~0` with `~` (so `~01` becomes `~1`, not `/`).
-pub fn json_pointer_unescape(seg : String) -> String {
+fn json_pointer_unescape(seg : String) -> String {
   let chars = uri_str_to_chars(seg)
   let n = chars.length()
   let buf = StringBuilder()
@@ -674,7 +688,7 @@ fn split_json_pointer_segments(pointer : String) -> Array[String]? {
 /// `""` returns `Some(root)`. Any non-empty pointer must start with `/`.
 /// Object members are indexed by unescaped key; arrays are indexed by exact
 /// non-negative base-10 integers without leading zeros (other than `"0"`).
-pub fn resolve_rfc6901_pointer(root : Json, pointer : String) -> Json? {
+fn resolve_rfc6901_pointer(root : Json, pointer : String) -> Json? {
   if pointer.length() == 0 {
     return Some(root)
   }
@@ -708,28 +722,31 @@ pub fn resolve_rfc6901_pointer(root : Json, pointer : String) -> Json? {
 ///|
 /// Resolve a URI fragment identifier as an RFC 6901 JSON Pointer against `root`.
 ///
-/// `""` returns `Some(root)`. Fragments beginning with `/` are first
-/// UTF-8 percent-decoded and then resolved with `resolve_rfc6901_pointer`.
-pub fn resolve_uri_fragment_pointer(root : Json, fragment : String) -> Json? {
+/// `""` returns `Some(root)`. Per RFC 6901 §6, the URI fragment is UTF-8
+/// percent-decoded first; if the decoded fragment begins with `/`, it is
+/// resolved with `resolve_rfc6901_pointer`.
+fn resolve_uri_fragment_pointer(root : Json, fragment : String) -> Json? {
   if fragment.length() == 0 {
     return Some(root)
   }
-  let chars = uri_str_to_chars(fragment)
-  if chars[0] != '/' {
+  let decoded = match percent_decode_utf8(fragment) {
+    Ok(s) => s
+    Err(_) => return None
+  }
+  if !decoded.has_prefix("/") {
     return None
   }
-  match percent_decode_utf8(fragment) {
-    Ok(decoded) => resolve_rfc6901_pointer(root, decoded)
-    Err(_) => None
-  }
+  resolve_rfc6901_pointer(root, decoded)
 }
 
 ///|
 /// A single JSON Schema resource identified by its canonical base URI, along
-/// with maps of plain-name `$anchor` and `$dynamicAnchor` subschemas.
-pub(all) struct SchemaResource {
+/// with its effective (declared or inherited) `$schema` dialect URI and maps of
+/// plain-name `$anchor` and `$dynamicAnchor` subschemas.
+priv struct SchemaResource {
   canonical_uri : String
   schema : Json
+  dialect_schema_uri : String?
   anchors : Map[String, (Json, String)]
   dynamic_anchors : Map[String, (Json, String)]
 }
@@ -738,7 +755,7 @@ pub(all) struct SchemaResource {
 /// Registry of indexed JSON Schema resources (root schema, embedded `$id`
 /// resources, caller-provided remote schemas, and embedded Draft 2020-12
 /// standard metaschemas).
-pub(all) struct SchemaRegistry {
+priv struct SchemaRegistry {
   resources : Map[String, SchemaResource]
   root_uri : String
 }
@@ -800,15 +817,22 @@ fn index_subschema(
   }
 
   // If this non-root subschema declares a valid `$id`, start a new embedded resource.
+  // Per Draft 2020-12 Core §9.3.2, an embedded resource without its own `$schema`
+  // inherits the enclosing resource's effective dialect URI.
   let (active_res, active_ptr) = if !is_resource_root {
     match obj.get("$id") {
       Some(String(id_str)) if is_valid_id_value(id_str) => {
         let new_uri = strip_empty_fragment(
           resolve_uri_ref(current_res.canonical_uri, id_str),
         )
+        let child_dialect = match obj.get("$schema") {
+          Some(String(s)) => Some(s)
+          _ => current_res.dialect_schema_uri
+        }
         let new_res : SchemaResource = {
           canonical_uri: new_uri,
           schema: node,
+          dialect_schema_uri: child_dialect,
           anchors: Map([]),
           dynamic_anchors: Map([]),
         }
@@ -917,9 +941,18 @@ fn index_document(
       }
     _ => base_norm
   }
+  let dialect_schema_uri = match doc {
+    Object(obj) =>
+      match obj.get("$schema") {
+        Some(String(s)) => Some(s)
+        _ => None
+      }
+    _ => None
+  }
   let res : SchemaResource = {
     canonical_uri,
     schema: doc,
+    dialect_schema_uri,
     anchors: Map([]),
     dynamic_anchors: Map([]),
   }
@@ -936,7 +969,7 @@ fn index_document(
 ///|
 /// Build a `SchemaRegistry` pre-loaded with the 9 official Draft 2020-12
 /// standard metaschemas, all caller-supplied `remotes`, and `root_schema`.
-pub fn SchemaRegistry::new(
+fn SchemaRegistry::new(
   root_schema : Json,
   remotes : Map[String, Json],
 ) -> SchemaRegistry {
@@ -964,7 +997,7 @@ pub fn SchemaRegistry::new(
 
 ///|
 /// Look up a registered `SchemaResource` by its canonical or retrieval URI.
-pub fn SchemaRegistry::lookup_resource(
+fn SchemaRegistry::lookup_resource(
   self : SchemaRegistry,
   uri : String,
 ) -> SchemaResource? {
@@ -1080,7 +1113,7 @@ fn SchemaRegistry::traverse_pointer_with_resources(
 /// Returns `Some((target_resource, target_schema, pointer_in_resource, is_dynamic_anchor))`
 /// where `is_dynamic_anchor` is `true` iff `ref_str` resolved to a plain-name
 /// `$dynamicAnchor` (enabling Draft 2020-12 dynamic-scope bookend resolution).
-pub fn SchemaRegistry::resolve_ref(
+fn SchemaRegistry::resolve_ref(
   self : SchemaRegistry,
   base_uri : String,
   ref_str : String,
@@ -1093,36 +1126,36 @@ pub fn SchemaRegistry::resolve_ref(
   }
   match frag_opt {
     None | Some("") => Some((res, res.schema, "", false))
-    Some(frag) => {
-      let f_chars = uri_str_to_chars(frag)
-      if f_chars[0] == '/' {
-        let decoded = match percent_decode_utf8(frag) {
-          Ok(p) => p
-          Err(_) => return None
-        }
-        match self.traverse_pointer_with_resources(res, decoded) {
-          Some((active_res, target_json, rel_ptr)) =>
-            Some((active_res, target_json, rel_ptr, false))
-          None => None
-        }
-      } else {
-        match res.dynamic_anchors.get(frag) {
-          Some((sub, ptr)) => Some((res, sub, ptr, true))
-          None =>
-            match res.anchors.get(frag) {
-              Some((sub, ptr)) => Some((res, sub, ptr, false))
+    Some(frag) =>
+      // Per RFC 6901 §6 and RFC 3986 §2.3, percent-decode the URI fragment once
+      // (validating UTF-8) before classifying JSON Pointer (`/...`) vs plain-name anchor.
+      match percent_decode_utf8(frag) {
+        Err(_) => None
+        Ok(decoded) =>
+          if decoded.has_prefix("/") {
+            match self.traverse_pointer_with_resources(res, decoded) {
+              Some((active_res, target_json, rel_ptr)) =>
+                Some((active_res, target_json, rel_ptr, false))
               None => None
             }
-        }
+          } else {
+            match res.dynamic_anchors.get(decoded) {
+              Some((sub, ptr)) => Some((res, sub, ptr, true))
+              None =>
+                match res.anchors.get(decoded) {
+                  Some((sub, ptr)) => Some((res, sub, ptr, false))
+                  None => None
+                }
+            }
+          }
       }
-    }
   }
 }
 
 ///|
 /// Return the 9 official JSON Schema Draft 2020-12 standard metaschemas as a
 /// map from canonical metaschema URI to raw JSON text for offline resolution.
-pub fn builtin_draft2020_12_metaschemas() -> Map[String, String] {
+fn builtin_draft2020_12_metaschemas() -> Map[String, String] {
   let m : Map[String, String] = Map([])
 
   m["https://json-schema.org/draft/2020-12/schema"] = (

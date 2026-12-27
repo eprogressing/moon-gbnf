@@ -12,7 +12,7 @@ permissions:
 
 concurrency:
   group: "pages"
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -26,15 +26,13 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install MoonBit
-        run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> $GITHUB_PATH
+      - name: Install MoonBit toolchain (moonc >= 1.0.0-rc3)
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
 
       - name: Check, Test, Build & Verify Playground
         run: |
-          moon version
-          moon check --warn-list "+missing_doc" --deny-warn
+          moon version --all
+          moon check --target all --warn-list "+missing_doc" --deny-warn
           moon test --target js
           moon build --target js --release
           node web/build.mjs --no-build --stage _build/pages

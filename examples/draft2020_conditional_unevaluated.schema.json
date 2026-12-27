@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Conditional Unevaluated Properties (Layer 2)",
+  "type": "object",
+  "properties": {
+    "kind": { "enum": ["email", "sms"] }
+  },
+  "required": ["kind"],
+  "if": {
+    "properties": { "kind": { "const": "email" } }
+  },
+  "then": {
+    "properties": {
+      "address": { "type": "string", "format": "email" }
+    },
+    "required": ["address"]
+  },
+  "else": {
+    "properties": {
+      "phone": { "type": "string", "pattern": "^\\+[1-9][0-9]{7,14}$" }
+    },
+    "required": ["phone"]
+  },
+  "unevaluatedProperties": false
+}

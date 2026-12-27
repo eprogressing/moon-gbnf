@@ -1122,8 +1122,7 @@ fn json_unescaped_ranges() -> Array[CharRange] {
   [
     { start: 0x20, end: 0x21, },
     { start: 0x23, end: 0x5B, },
-    { start: 0x5D, end: 0x7E, },
-    { start: 0x80, end: 0xD7FF, },
+    { start: 0x5D, end: 0xD7FF, },
     { start: 0xE000, end: 0x10FFFF, },
   ]
 }
@@ -1138,13 +1137,41 @@ fn is_all_unicode_ranges(ranges : Array[CharRange]) -> Bool {
 }
 
 ///|
+fn json_surrogate_pair_expr() -> Expr {
+  let d_char = CharClass(
+    [{ start: 68, end: 68, }, { start: 100, end: 100, }],
+    false,
+  )
+  let hi_n2 = CharClass(
+    [{ start: 56, end: 57, }, { start: 65, end: 66, }, { start: 97, end: 98, }],
+    false,
+  )
+  let lo_n2 = CharClass(
+    [{ start: 67, end: 70, }, { start: 99, end: 102, }],
+    false,
+  )
+  let hex = hex_digit_class()
+  Seq([
+    Literal([117]),
+    d_char,
+    hi_n2,
+    hex,
+    hex,
+    Literal([92, 117]),
+    d_char,
+    lo_n2,
+    hex,
+    hex,
+  ])
+}
+
+///|
 fn json_char_expr() -> Expr {
   let unesc_excl = CharClass(
     [
       { start: 0x00, end: 0x1F, },
       { start: 0x22, end: 0x22, },
       { start: 0x5C, end: 0x5C, },
-      { start: 0x7F, end: 0x7F, },
     ],
     true,
   )
@@ -1161,12 +1188,30 @@ fn json_char_expr() -> Expr {
     ]),
     false,
   )
-  let hex_digit = CharClass(
-    [{ start: 48, end: 57, }, { start: 65, end: 70, }, { start: 97, end: 102, }],
+  let hex = hex_digit_class()
+  let non_d_n3 = CharClass(
+    [
+      { start: 48, end: 57, },
+      { start: 65, end: 67, },
+      { start: 69, end: 70, },
+      { start: 97, end: 99, },
+      { start: 101, end: 102, },
+    ],
     false,
   )
-  let u_escape = Seq([Literal([117]), Repeat(hex_digit, 4, Some(4))])
-  let escaped = Seq([Literal([92]), Alt([short_chars, u_escape])])
+  let d_char = CharClass(
+    [{ start: 68, end: 68, }, { start: 100, end: 100, }],
+    false,
+  )
+  let low_bmp_n2 = CharClass([{ start: 48, end: 55, }], false)
+  let bmp_u_escape = Seq([
+    Literal([117]),
+    Alt([Seq([non_d_n3, hex, hex, hex]), Seq([d_char, low_bmp_n2, hex, hex])]),
+  ])
+  let escaped = Seq([
+    Literal([92]),
+    Alt([short_chars, bmp_u_escape, json_surrogate_pair_expr()]),
+  ])
   Alt([unesc_excl, escaped])
 }
 
@@ -1338,9 +1383,20 @@ fn encode_lit_u_sub(cp : Int32) -> Expr {
 }
 
 ///|
+fn encode_surrogate_pair_u_sub(cp : Int32) -> Expr {
+  let u = cp - 0x10000
+  let hi = 0xD800 + (u >> 10)
+  let lo = 0xDC00 + (u & 0x3FF)
+  Seq([encode_lit_u_sub(hi), Literal([92]), encode_lit_u_sub(lo)])
+}
+
+///|
 fn encode_lit_json(cp : Int32) -> Expr {
   if cp > 0xFFFF {
-    return Literal([cp])
+    return Alt([
+      Literal([cp]),
+      Seq([Literal([92]), encode_surrogate_pair_u_sub(cp)]),
+    ])
   }
   let u_sub = encode_lit_u_sub(cp)
   if cp == 0x22 {
@@ -1359,11 +1415,105 @@ fn encode_lit_json(cp : Int32) -> Expr {
     Seq([Literal([92]), Alt([Literal([102]), u_sub])])
   } else if cp == 0x2F {
     Alt([Literal([47]), Seq([Literal([92]), Alt([Literal([47]), u_sub])])])
-  } else if cp < 0x20 || cp == 0x7F {
+  } else if cp < 0x20 {
     Seq([Literal([92]), u_sub])
   } else {
     Alt([Literal([cp]), Seq([Literal([92]), u_sub])])
   }
+}
+
+///|
+/// Encode any non-BMP Unicode code point range set (`U+10000..U+10FFFF`) into exact
+/// UTF-16 surrogate pair escape sub-expressions (`uXXXX\\uYYYY`) with O(1) branches per range.
+fn encode_non_bmp_ranges_u_subs(non_bmp : Array[CharRange]) -> Array[Expr] {
+  let out : Array[Expr] = []
+  if non_bmp.length() == 0 {
+    return out
+  }
+  if non_bmp.length() == 1 &&
+    non_bmp[0].start == 0x10000 &&
+    non_bmp[0].end == 0x10FFFF {
+    out.push(json_surrogate_pair_expr())
+    return out
+  }
+  let hex_digit = CharClass(
+    [{ start: 48, end: 57, }, { start: 65, end: 70, }, { start: 97, end: 102, }],
+    false,
+  )
+  let low_full = Seq([
+    Literal([92, 117]),
+    CharClass([{ start: 68, end: 68, }, { start: 100, end: 100, }], false),
+    CharClass([{ start: 67, end: 70, }, { start: 99, end: 102, }], false),
+    hex_digit,
+    hex_digit,
+  ])
+  for r in non_bmp {
+    let lo = if r.start < 0x10000 { 0x10000 } else { r.start }
+    let hi = if r.end > 0x10FFFF { 0x10FFFF } else { r.end }
+    if lo > hi {
+      continue
+    }
+    let lo_off = lo - 0x10000
+    let hi_off = hi - 0x10000
+    let h1 = 0xD800 + (lo_off >> 10)
+    let l1 = 0xDC00 + (lo_off & 0x3FF)
+    let h2 = 0xD800 + (hi_off >> 10)
+    let l2 = 0xDC00 + (hi_off & 0x3FF)
+    if h1 == h2 {
+      match
+        (
+          build_bmp_hex_trie([{ start: h1, end: h1, }], 0, 0),
+          build_bmp_hex_trie([{ start: l1, end: l2, }], 0, 0),
+        ) {
+        (Some(ht), Some(lt)) =>
+          out.push(
+            simplify_expr(Seq([Literal([117]), ht, Literal([92, 117]), lt])),
+          )
+        _ => ()
+      }
+    } else {
+      let mut mid_h_lo = h1
+      let mut mid_h_hi = h2
+      if l1 > 0xDC00 {
+        match
+          (
+            build_bmp_hex_trie([{ start: h1, end: h1, }], 0, 0),
+            build_bmp_hex_trie([{ start: l1, end: 0xDFFF, }], 0, 0),
+          ) {
+          (Some(ht), Some(lt)) =>
+            out.push(
+              simplify_expr(Seq([Literal([117]), ht, Literal([92, 117]), lt])),
+            )
+          _ => ()
+        }
+        mid_h_lo = h1 + 1
+      }
+      if l2 < 0xDFFF {
+        mid_h_hi = h2 - 1
+      }
+      if mid_h_lo <= mid_h_hi {
+        match build_bmp_hex_trie([{ start: mid_h_lo, end: mid_h_hi, }], 0, 0) {
+          Some(ht) =>
+            out.push(simplify_expr(Seq([Literal([117]), ht, low_full])))
+          None => ()
+        }
+      }
+      if l2 < 0xDFFF {
+        match
+          (
+            build_bmp_hex_trie([{ start: h2, end: h2, }], 0, 0),
+            build_bmp_hex_trie([{ start: 0xDC00, end: l2, }], 0, 0),
+          ) {
+          (Some(ht), Some(lt)) =>
+            out.push(
+              simplify_expr(Seq([Literal([117]), ht, Literal([92, 117]), lt])),
+            )
+          _ => ()
+        }
+      }
+    }
+  }
+  out
 }
 
 ///|
@@ -1410,12 +1560,20 @@ fn encode_charset_json(ranges : Array[CharRange]) -> Expr {
       esc_subs.push(CharClass(short_norm, false))
     }
   }
-  let u_ranges = ranges_intersect(ranges, [{ start: 0, end: 0xFFFF, }])
+  let u_ranges = ranges_intersect(ranges, [
+    { start: 0, end: 0xD7FF, },
+    { start: 0xE000, end: 0xFFFF, },
+  ])
   if u_ranges.length() > 0 {
     match build_bmp_hex_trie(u_ranges, 0, 0) {
       Some(trie) => esc_subs.push(simplify_expr(Seq([Literal([117]), trie])))
       None => ()
     }
+  }
+  // 3. Non-BMP UTF-16 surrogate pair escapes (\uD800-\uDBFF\uDC00-\uDFFF) — exact for ANY range size
+  let non_bmp = ranges_intersect(ranges, [{ start: 0x10000, end: 0x10FFFF, }])
+  for sub in encode_non_bmp_ranges_u_subs(non_bmp) {
+    esc_subs.push(sub)
   }
   if esc_subs.length() == 1 {
     branches.push(simplify_expr(Seq([Literal([92]), esc_subs[0]])))

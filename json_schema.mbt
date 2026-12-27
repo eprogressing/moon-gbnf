@@ -182,7 +182,7 @@ fn SchemaCompiler::need_char(self : SchemaCompiler) -> Unit {
   if !self.used_primitives.contains("char") {
     self.used_primitives["char"] = true
     let _ = self.add_rule(
-      "char", "[^\"\\\\\\x7F\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" [0-9a-fA-F]{4})",
+      "char", "[^\"\\\\\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" ([0-9a-cA-Ce-fE-F] [0-9a-fA-F]{3} | [dD] [0-7] [0-9a-fA-F]{2} | [dD] [89abAB] [0-9a-fA-F]{2} \"\\\\u\" [dD] [c-fC-F] [0-9a-fA-F]{2}))",
     )
   }
 }
@@ -606,49 +606,14 @@ fn json_number_to_int_bound(
   exclusive : Bool,
   keyword : String,
 ) -> Result[Int64, SchemaError] {
-  if !n.is_finite() {
-    return Err(UnsupportedSchema("'\{keyword}' must be a finite number"))
-  }
-  match repr {
-    Some(r) =>
-      match parse_exact_int64_str(r) {
-        Some(k) =>
-          if exclusive {
-            if is_lower {
-              if k == 9223372036854775807L {
-                return Err(
-                  UnsupportedSchema("'\{keyword}' exceeds Int64 range"),
-                )
-              }
-              return Ok(k + 1L)
-            } else {
-              if k == -9223372036854775808L {
-                return Err(UnsupportedSchema("'\{keyword}' below Int64 range"))
-              }
-              return Ok(k - 1L)
-            }
-          } else {
-            return Ok(k)
-          }
-        None => ()
+  match dec_from_json_number(n, repr) {
+    None => Err(UnsupportedSchema("'\{keyword}' must be a finite number"))
+    Some(d) =>
+      match d.to_int64_bound(is_lower, exclusive) {
+        Some(v) => Ok(v)
+        None =>
+          Err(UnsupportedSchema("'\{keyword}' exceeds exact Int64 bound range"))
       }
-    None => ()
-  }
-  if n < -9007199254740991.0 || n > 9007199254740991.0 {
-    return Err(
-      UnsupportedSchema("'\{keyword}' exceeds exact numeric bound range"),
-    )
-  }
-  if is_lower {
-    if exclusive {
-      Ok(n.floor().to_int64() + 1L)
-    } else {
-      Ok(n.ceil().to_int64())
-    }
-  } else if exclusive {
-    Ok(n.ceil().to_int64() - 1L)
-  } else {
-    Ok(n.floor().to_int64())
   }
 }
 
@@ -1166,23 +1131,29 @@ fn insert_key_trie(root : KeyTrieNode, atoms : Array[JsonKeyAtom]) -> Unit {
 }
 
 ///|
-fn key_atom_gbnf(atom : JsonKeyAtom) -> String {
+fn key_atom_codepoint(atom : JsonKeyAtom) -> Int32 {
   match atom {
-    Plain(cp) => gbnf_quote_literal(cp.unsafe_to_char().to_string())
-    Esc(ch) => gbnf_quote_literal("\\" + ch.to_string())
-    Hex4(cp) => {
-      let n3 = (cp >> 12) & 0xF
-      let n2 = (cp >> 8) & 0xF
-      let n1 = (cp >> 4) & 0xF
-      let n0 = cp & 0xF
-      Expr::Seq([
-        Expr::Literal([92, 117]),
-        nibbles_to_hex_expr([n3]),
-        nibbles_to_hex_expr([n2]),
-        nibbles_to_hex_expr([n1]),
-        nibbles_to_hex_expr([n0]),
-      ]).to_gbnf()
-    }
+    Plain(cp) => cp
+    Hex4(cp) => cp
+    Esc('"') => 0x22
+    Esc('\\') => 0x5C
+    Esc('b') => 0x08
+    Esc('f') => 0x0C
+    Esc('n') => 0x0A
+    Esc('r') => 0x0D
+    Esc('t') => 0x09
+    Esc('/') => 0x2F
+    Esc(ch) => ch.to_int()
+  }
+}
+
+///|
+fn key_atom_gbnf(atom : JsonKeyAtom) -> String {
+  let cp = key_atom_codepoint(atom)
+  let expr = encode_lit_json(cp)
+  match expr {
+    Alt(_) => "(\{expr.to_gbnf()})"
+    _ => expr.to_gbnf()
   }
 }
 
@@ -1192,15 +1163,36 @@ fn trie_other_char_gbnf(children : Array[(JsonKeyAtom, KeyTrieNode)]) -> String 
     { start: 0x00, end: 0x1F, },
     { start: 0x22, end: 0x22, },
     { start: 0x5C, end: 0x5C, },
-    { start: 0x7F, end: 0x7F, },
   ]
   let excl_esc : Array[Char] = []
-  let excl_hex4 : Array[CharRange] = []
+  let excl_hex4 : Array[CharRange] = [{ start: 0xD800, end: 0xDFFF, }]
+  let excl_non_bmp : Array[CharRange] = []
   for pair in children {
-    match pair.0 {
-      Plain(cp) => excl_unesc.push({ start: cp, end: cp, })
-      Esc(ch) => excl_esc.push(ch)
-      Hex4(cp) => excl_hex4.push({ start: cp, end: cp, })
+    let cp = key_atom_codepoint(pair.0)
+    if cp >= 0x20 && cp != 0x22 && cp != 0x5C {
+      excl_unesc.push({ start: cp, end: cp, })
+    }
+    if cp <= 0xFFFF {
+      excl_hex4.push({ start: cp, end: cp, })
+    } else {
+      excl_non_bmp.push({ start: cp, end: cp, })
+    }
+    if cp == 0x22 {
+      excl_esc.push('"')
+    } else if cp == 0x5C {
+      excl_esc.push('\\')
+    } else if cp == 0x08 {
+      excl_esc.push('b')
+    } else if cp == 0x0C {
+      excl_esc.push('f')
+    } else if cp == 0x0A {
+      excl_esc.push('n')
+    } else if cp == 0x0D {
+      excl_esc.push('r')
+    } else if cp == 0x09 {
+      excl_esc.push('t')
+    } else if cp == 0x2F {
+      excl_esc.push('/')
     }
   }
   let unesc_cls = Expr::CharClass(normalize_ranges(excl_unesc), true)
@@ -1219,21 +1211,18 @@ fn trie_other_char_gbnf(children : Array[(JsonKeyAtom, KeyTrieNode)]) -> String 
   } else if norm_short.length() > 0 {
     esc_subs.push(Expr::CharClass(norm_short, false))
   }
-  if excl_hex4.length() == 0 {
-    esc_subs.push(
-      Expr::Seq([
-        Expr::Literal([117]),
-        Expr::Repeat(hex_digit_class(), 4, Some(4)),
-      ]),
-    )
-  } else {
-    let allowed_bmp = ranges_intersect(complement_ranges(excl_hex4), [
-      { start: 0, end: 0xFFFF, },
-    ])
-    match build_bmp_hex_trie(allowed_bmp, 0, 0) {
-      Some(trie) => esc_subs.push(Expr::Seq([Expr::Literal([117]), trie]))
-      None => ()
-    }
+  let allowed_bmp = ranges_intersect(complement_ranges(excl_hex4), [
+    { start: 0, end: 0xFFFF, },
+  ])
+  match build_bmp_hex_trie(allowed_bmp, 0, 0) {
+    Some(trie) => esc_subs.push(Expr::Seq([Expr::Literal([117]), trie]))
+    None => ()
+  }
+  let allowed_non_bmp = ranges_intersect(complement_ranges(excl_non_bmp), [
+    { start: 0x10000, end: 0x10FFFF, },
+  ])
+  for sub in encode_non_bmp_ranges_u_subs(allowed_non_bmp) {
+    esc_subs.push(sub)
   }
   let esc_expr = if esc_subs.length() == 1 {
     Expr::Seq([Expr::Literal([92]), esc_subs[0]])
@@ -1568,25 +1557,18 @@ fn SchemaCompiler::compile_array(
 }
 
 ///|
-fn split_pointer(ptr : String) -> Array[String] {
-  let parts : Array[String] = []
-  let buf = StringBuilder()
-  let mut idx = 0
-  for c in ptr {
-    if idx < 2 {
-      idx += 1
-      continue
-    }
-    if c == '/' {
-      parts.push(buf.to_string())
-      buf.reset()
-    } else {
-      buf.write_char(c)
-    }
-    idx += 1
-  }
-  parts.push(buf.to_string())
-  parts
+
+///|
+/// Return `true` iff `msg` represents a provable logical contradiction/unsatisfiability
+/// (safe to prune from a disjunction) rather than an unsupported Draft 2020-12 feature.
+fn is_provable_contradiction_msg(msg : String) -> Bool {
+  msg.contains("unsatisfiable") ||
+  msg.contains("conflict") ||
+  msg.contains("cannot be smaller than") ||
+  msg.contains("cannot exist with additionalProperties: false") ||
+  msg.contains("mutually exclusive") ||
+  msg.contains("empty intersection") ||
+  msg.contains("has no valid value")
 }
 
 ///|
@@ -1597,25 +1579,21 @@ fn resolve_json_pointer(
   if ref_str == "#" {
     return Ok(root)
   }
-  if !ref_str.has_prefix("#/") {
+  if !ref_str.has_prefix("#") {
     return Err(
       InvalidRef("only internal '#/' $ref pointers are supported: \{ref_str}"),
     )
   }
-  let segments = split_pointer(ref_str)
-  let mut cur = root
-  for seg in segments {
-    match cur {
-      Object(m) =>
-        match m.get(seg) {
-          Some(next) => cur = next
-          None =>
-            return Err(InvalidRef("segment '\{seg}' not found in \{ref_str}"))
-        }
-      _ => return Err(InvalidRef("cannot traverse '\{seg}' in \{ref_str}"))
-    }
+  let frag = ref_str.unsafe_substring(start=1, end=ref_str.length())
+  match resolve_uri_fragment_pointer(root, frag) {
+    Some(target) => Ok(target)
+    None =>
+      Err(
+        InvalidRef(
+          "pointer target not found or invalid internal '#/' $ref: \{ref_str}",
+        ),
+      )
   }
-  Ok(cur)
 }
 
 ///|
@@ -1632,8 +1610,19 @@ fn SchemaCompiler::compile_ref(
     Err(e) => return Err(e)
   }
   // Reserve a deterministic rule name BEFORE recursing so self-referential schemas work!
-  let segs = split_pointer(ref_str)
-  let hint = if segs.length() > 0 { segs[segs.length() - 1] } else { "ref" }
+  let hint = {
+    let parts = ref_str.split("/").collect()
+    if parts.length() > 0 {
+      let last = parts[parts.length() - 1].to_owned()
+      if last.length() > 0 && last != "#" {
+        json_pointer_unescape(last)
+      } else {
+        "ref"
+      }
+    } else {
+      "ref"
+    }
+  }
   let rule_name = self.fresh_name("ref-\{hint}")
   let _ = self.add_rule(rule_name, "")
   self.ref_rules[ref_str] = rule_name
@@ -1845,56 +1834,11 @@ priv struct NumBound {
 }
 
 ///|
-fn num_bound_int64(b : NumBound) -> Int64? {
-  match b.repr {
-    Some(r) => parse_exact_int64_str(r)
-    None => None
-  }
-}
-
-///|
-fn cmp_i64_vs_double(ia : Int64, d : Double) -> Int32 {
-  if d < -9223372036854775808.0 {
-    return 1
-  }
-  if d >= 9223372036854775808.0 {
-    return -1
-  }
-  if d.floor() == d {
-    let ib = d.to_int64()
-    if ia < ib {
-      -1
-    } else if ia > ib {
-      1
-    } else {
-      0
-    }
-  } else {
-    let da = ia.to_double()
-    if da < d {
-      -1
-    } else if da > d {
-      1
-    } else {
-      0
-    }
-  }
-}
-
-///|
 fn cmp_num_bound(a : NumBound, b : NumBound) -> Int32 {
-  match (num_bound_int64(a), num_bound_int64(b)) {
-    (Some(ia), Some(ib)) => if ia < ib { -1 } else if ia > ib { 1 } else { 0 }
-    (Some(ia), None) => cmp_i64_vs_double(ia, b.val)
-    (None, Some(ib)) => -cmp_i64_vs_double(ib, a.val)
-    (None, None) =>
-      if a.val < b.val {
-        -1
-      } else if a.val > b.val {
-        1
-      } else {
-        0
-      }
+  match
+    (dec_from_json_number(a.val, a.repr), dec_from_json_number(b.val, b.repr)) {
+    (Some(da), Some(db)) => da.compare(db)
+    _ => if a.val < b.val { -1 } else if a.val > b.val { 1 } else { 0 }
   }
 }
 
@@ -1948,11 +1892,20 @@ fn json_type_matches_mask(val : Json, mask : Int32) -> Bool {
     Null => (mask & type_bit_null) != 0
     Object(_) => (mask & type_bit_obj) != 0
     Array(_) => (mask & type_bit_arr) != 0
-    Number(n, ..) =>
-      if n.floor() == n {
-        (mask & type_bit_int) != 0
-      } else {
-        (mask & type_bit_frac) != 0
+    Number(n, repr=r) =>
+      match dec_from_json_number(n, r) {
+        Some(d) =>
+          if d.is_integer() {
+            (mask & type_bit_int) != 0
+          } else {
+            (mask & type_bit_frac) != 0
+          }
+        None =>
+          if n.floor() == n {
+            (mask & type_bit_int) != 0
+          } else {
+            (mask & type_bit_frac) != 0
+          }
       }
   }
 }
@@ -2337,7 +2290,6 @@ fn validate_json_against_schema(
             ),
           )
       }
-      let defer_ap_to_allof = m.contains("allOf") && prop_map.is_empty()
       let mut err_opt : SchemaError? = None
       let mut all_ok = true
       obj_map.each(fn(k, v) {
@@ -2357,25 +2309,23 @@ fn validate_json_against_schema(
                 Err(e) => err_opt = Some(e)
               }
             None =>
-              if !defer_ap_to_allof {
-                match ap_opt {
-                  Some(False) => all_ok = false
-                  Some(True) | None => ()
-                  Some(Object(_) as ap_schema) =>
-                    match
-                      validate_json_against_schema(
-                        v,
-                        ap_schema,
-                        root_doc,
-                        Map([]),
-                        depth + 1,
-                      ) {
-                      Ok(true) => ()
-                      Ok(false) => all_ok = false
-                      Err(e) => err_opt = Some(e)
-                    }
-                  Some(_) => ()
-                }
+              match ap_opt {
+                Some(False) => all_ok = false
+                Some(True) | None => ()
+                Some(Object(_) as ap_schema) =>
+                  match
+                    validate_json_against_schema(
+                      v,
+                      ap_schema,
+                      root_doc,
+                      Map([]),
+                      depth + 1,
+                    ) {
+                    Ok(true) => ()
+                    Ok(false) => all_ok = false
+                    Err(e) => err_opt = Some(e)
+                  }
+                Some(_) => ()
               }
           }
         }
@@ -2387,231 +2337,10 @@ fn validate_json_against_schema(
       if !all_ok {
         return Ok(false)
       }
-      if defer_ap_to_allof {
-        match ap_opt {
-          Some(False) | Some(Object(_)) => {
-            let decl : AllOfDeclared = { base_props: Map([]), anyofs: [], }
-            match
-              collect_allof_declared_inner(
-                schema, root_doc, visiting, decl, depth,
-              ) {
-              Ok(_) => ()
-              Err(e) => return Err(e)
-            }
-            match
-              check_allof_ap_with_anyofs(
-                val,
-                obj_map,
-                decl.base_props,
-                decl.anyofs,
-                0,
-                ap_opt,
-                root_doc,
-                visiting,
-                depth,
-              ) {
-              Ok(true) => ()
-              Ok(false) => return Ok(false)
-              Err(e) => return Err(e)
-            }
-          }
-          _ => ()
-        }
-      }
     }
     _ => ()
   }
   Ok(true)
-}
-
-///|
-priv struct AllOfDeclared {
-  base_props : Map[String, Bool]
-  anyofs : Array[Array[Json]]
-}
-
-///|
-fn collect_allof_declared_inner(
-  node : Json,
-  root_doc : Json,
-  visiting : Map[String, Bool],
-  out : AllOfDeclared,
-  depth : Int32,
-) -> Result[Unit, SchemaError] {
-  if depth > 128 {
-    return Err(UnsupportedSchema("schema nesting too deep"))
-  }
-  let m = match node {
-    True | False => return Ok(())
-    Object(obj) => obj
-    _ => return Err(UnsupportedSchema("JSON Schema node must be a JSON object"))
-  }
-  match reject_unsupported_keywords(m) {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
-  match m.get("$ref") {
-    Some(String(ref_str)) => {
-      if visiting.contains(ref_str) {
-        return Err(InvalidRef("cyclic $ref in allOf: \{ref_str}"))
-      }
-      let target = match resolve_json_pointer(root_doc, ref_str) {
-        Ok(t) => t
-        Err(e) => return Err(e)
-      }
-      visiting[ref_str] = true
-      let res = collect_allof_declared_inner(
-        target,
-        root_doc,
-        visiting,
-        out,
-        depth + 1,
-      )
-      visiting.remove(ref_str)
-      match res {
-        Ok(_) => ()
-        Err(e) => return Err(e)
-      }
-    }
-    Some(_) => return Err(InvalidRef("$ref must be a string"))
-    None => ()
-  }
-  match m.get("allOf") {
-    Some(Array(arr)) =>
-      for sub in arr {
-        match
-          collect_allof_declared_inner(sub, root_doc, visiting, out, depth + 1) {
-          Ok(_) => ()
-          Err(e) => return Err(e)
-        }
-      }
-    Some(_) => return Err(UnsupportedSchema("'allOf' must be an array"))
-    None => ()
-  }
-  match m.get("properties") {
-    Some(Object(pm)) => pm.each(fn(k, _) { out.base_props[k] = true })
-    Some(_) =>
-      return Err(UnsupportedSchema("'properties' must be a JSON object"))
-    None => ()
-  }
-  match m.get("anyOf") {
-    Some(Array(variants)) => out.anyofs.push(variants)
-    Some(_) => return Err(UnsupportedSchema("'anyOf' must be an array"))
-    None => ()
-  }
-  Ok(())
-}
-
-///|
-fn check_ap_against_declared(
-  obj_map : Map[String, Json],
-  declared : Map[String, Bool],
-  ap_opt : Json?,
-  root_doc : Json,
-  depth : Int32,
-) -> Result[Bool, SchemaError] {
-  let mut err_opt : SchemaError? = None
-  let mut all_ok = true
-  obj_map.each(fn(k, v) {
-    if all_ok && err_opt is None && !declared.contains(k) {
-      match ap_opt {
-        Some(False) => all_ok = false
-        Some(True) | None => ()
-        Some(Object(_) as ap_schema) =>
-          match
-            validate_json_against_schema(
-              v,
-              ap_schema,
-              root_doc,
-              Map([]),
-              depth + 1,
-            ) {
-            Ok(true) => ()
-            Ok(false) => all_ok = false
-            Err(e) => err_opt = Some(e)
-          }
-        Some(_) =>
-          err_opt = Some(
-            UnsupportedSchema(
-              "'additionalProperties' must be a boolean or schema object",
-            ),
-          )
-      }
-    }
-  })
-  match err_opt {
-    Some(e) => Err(e)
-    None => Ok(all_ok)
-  }
-}
-
-///|
-fn check_allof_ap_with_anyofs(
-  val : Json,
-  obj_map : Map[String, Json],
-  declared : Map[String, Bool],
-  anyofs : Array[Array[Json]],
-  idx : Int32,
-  ap_opt : Json?,
-  root_doc : Json,
-  visiting : Map[String, Bool],
-  depth : Int32,
-) -> Result[Bool, SchemaError] {
-  if depth > 128 {
-    return Err(UnsupportedSchema("schema nesting too deep"))
-  }
-  if idx >= anyofs.length() {
-    return check_ap_against_declared(obj_map, declared, ap_opt, root_doc, depth)
-  }
-  let variants = anyofs[idx]
-  for variant in variants {
-    match
-      validate_json_against_schema(val, variant, root_doc, visiting, depth + 1) {
-      Ok(true) => {
-        let v_decl : AllOfDeclared = { base_props: Map([]), anyofs: [], }
-        match
-          collect_allof_declared_inner(
-            variant,
-            root_doc,
-            visiting,
-            v_decl,
-            depth + 1,
-          ) {
-          Ok(_) => ()
-          Err(e) => return Err(e)
-        }
-        let next_declared : Map[String, Bool] = Map([])
-        declared.each(fn(k, v) { next_declared[k] = v })
-        v_decl.base_props.each(fn(k, v) { next_declared[k] = v })
-        let next_anyofs : Array[Array[Json]] = []
-        for j = idx + 1; j < anyofs.length(); j = j + 1 {
-          next_anyofs.push(anyofs[j])
-        }
-        for a in v_decl.anyofs {
-          next_anyofs.push(a)
-        }
-        match
-          check_allof_ap_with_anyofs(
-            val,
-            obj_map,
-            next_declared,
-            next_anyofs,
-            0,
-            ap_opt,
-            root_doc,
-            visiting,
-            depth + 1,
-          ) {
-          Ok(true) => return Ok(true)
-          Ok(false) => ()
-          Err(e) => return Err(e)
-        }
-      }
-      Ok(false) => ()
-      Err(e) => return Err(e)
-    }
-  }
-  Ok(false)
 }
 
 ///|
@@ -2985,53 +2714,47 @@ fn SchemaCompiler::compile_allof(
     _ => ()
   }
   // Check additionalProperties conflicts and propagate schema-valued additionalProperties
+  // strictly per Draft 2020-12 §10.3.2.3: every schema object's `additionalProperties`
+  // sees ONLY its own sibling `properties` (never properties declared inside nested `allOf` branches).
   let mut inner_add_false = false
-  let mut outer_add_false = false
   let inner_add_prop_schemas : Array[Json] = []
-  let outer_add_prop_schemas : Array[Json] = []
+  let forbidden_opt_props : Map[String, Bool] = Map([])
   for i = 0; i < branches.length(); i = i + 1 {
     let b_props = branch_prop_sets[i]
-    let (is_outer_no_props, ap) = branch_add_props[i]
+    let (_, ap) = branch_add_props[i]
     match ap {
-      False =>
-        if is_outer_no_props {
-          outer_add_false = true
-        } else {
-          inner_add_false = true
-          for rk in req_order {
-            if !b_props.contains(rk) {
-              return Err(
-                UnsupportedSchema(
-                  "allOf conflict: required key '\{rk}' forbidden by additionalProperties: false",
-                ),
-              )
-            }
-          }
-          for pk in prop_order {
-            if !b_props.contains(pk) {
-              return Err(
-                UnsupportedSchema(
-                  "allOf conflict: property '\{pk}' conflicts with additionalProperties: false in another branch",
-                ),
-              )
-            }
+      False => {
+        inner_add_false = true
+        for rk in req_order {
+          if !b_props.contains(rk) {
+            return Err(
+              UnsupportedSchema(
+                "allOf conflict: required key '\{rk}' forbidden by additionalProperties: false",
+              ),
+            )
           }
         }
+        // Optional properties declared in another branch that are forbidden by this
+        // branch's `additionalProperties: false` cannot appear in any valid instance,
+        // while objects omitting them (e.g. `{}`) remain completely valid.
+        for pk in prop_order {
+          if !b_props.contains(pk) {
+            forbidden_opt_props[pk] = true
+          }
+        }
+      }
       True => ()
-      Object(_) =>
-        if is_outer_no_props {
-          outer_add_prop_schemas.push(ap)
-        } else {
-          for pk in prop_order {
-            if !b_props.contains(pk) {
-              match prop_schemas.get(pk) {
-                Some(arr) => arr.push(ap)
-                None => ()
-              }
+      Object(_) => {
+        for pk in prop_order {
+          if !b_props.contains(pk) {
+            match prop_schemas.get(pk) {
+              Some(arr) => arr.push(ap)
+              None => ()
             }
           }
-          inner_add_prop_schemas.push(ap)
         }
+        inner_add_prop_schemas.push(ap)
+      }
       _ =>
         return Err(
           UnsupportedSchema(
@@ -3046,9 +2769,15 @@ fn SchemaCompiler::compile_allof(
     Some(t_json) => merged["type"] = t_json
     None => ()
   }
-  if prop_order.length() > 0 {
+  let effective_prop_order : Array[String] = []
+  for pk in prop_order {
+    if !forbidden_opt_props.contains(pk) {
+      effective_prop_order.push(pk)
+    }
+  }
+  if effective_prop_order.length() > 0 {
     let pm : Map[String, Json] = Map([])
-    for pk in prop_order {
+    for pk in effective_prop_order {
       let arr = prop_schemas.get(pk).unwrap_or([])
       if arr.length() == 1 {
         pm[pk] = arr[0]
@@ -3065,26 +2794,14 @@ fn SchemaCompiler::compile_allof(
     }
     merged["required"] = Json::array(rarr)
   }
-  let has_anyof = anyof_list is Some(_)
-  if inner_add_false || (!has_anyof && outer_add_false) {
+  if inner_add_false {
     merged["additionalProperties"] = Json::boolean(false)
-  } else {
-    let base_ap_schemas : Array[Json] = []
-    for s in inner_add_prop_schemas {
-      base_ap_schemas.push(s)
-    }
-    if !has_anyof {
-      for s in outer_add_prop_schemas {
-        base_ap_schemas.push(s)
-      }
-    }
-    if base_ap_schemas.length() == 1 {
-      merged["additionalProperties"] = base_ap_schemas[0]
-    } else if base_ap_schemas.length() > 1 {
-      merged["additionalProperties"] = Json::object(
-        Map([("allOf", Json::array(base_ap_schemas))]),
-      )
-    }
+  } else if inner_add_prop_schemas.length() == 1 {
+    merged["additionalProperties"] = inner_add_prop_schemas[0]
+  } else if inner_add_prop_schemas.length() > 1 {
+    merged["additionalProperties"] = Json::object(
+      Map([("allOf", Json::array(inner_add_prop_schemas))]),
+    )
   }
   match lo_bound {
     Some(lo) =>
@@ -3151,25 +2868,20 @@ fn SchemaCompiler::compile_allof(
       let parts : Array[String] = []
       let mut last_err : SchemaError? = None
       for i = 0; i < variants.length(); i = i + 1 {
-        let combined_map : Map[String, Json] = Map([
-          ("allOf", Json::array([base_json, variants[i]])),
-        ])
-        if !inner_add_false {
-          if outer_add_false {
-            combined_map["additionalProperties"] = Json::boolean(false)
-          } else if outer_add_prop_schemas.length() == 1 {
-            combined_map["additionalProperties"] = outer_add_prop_schemas[0]
-          } else if outer_add_prop_schemas.length() > 1 {
-            combined_map["additionalProperties"] = Json::object(
-              Map([("allOf", Json::array(outer_add_prop_schemas))]),
-            )
-          }
-        }
-        let combined = Json::object(combined_map)
+        let combined = Json::object(
+          Map([("allOf", Json::array([base_json, variants[i]]))]),
+        )
         match self.compile_node(combined, "\{name_hint}-v\{i}") {
           Ok(r) => parts.push(r)
           Err(InvalidRef(msg)) => return Err(InvalidRef(msg))
-          Err(e) => last_err = Some(e)
+          Err(UnsupportedSchema(msg)) =>
+            if is_provable_contradiction_msg(msg) {
+              last_err = Some(UnsupportedSchema(msg))
+            } else {
+              // Fail-closed: NEVER silently drop an unsupported Draft 2020-12 branch.
+              return Err(UnsupportedSchema(msg))
+            }
+          Err(e) => return Err(e)
         }
       }
       if parts.length() == 0 {
@@ -3562,8 +3274,9 @@ fn SchemaCompiler::compile_node(
 ///|
 /// Compile a JSON Schema document string into canonical GBNF grammar text.
 pub fn json_schema_to_gbnf(schema_str : String) -> Result[String, SchemaError] {
-  let doc = @json.parse(schema_str) catch {
-    e => return Err(InvalidJson("\{e}"))
+  let doc = match parse_json_exact(schema_str) {
+    Ok(d) => d
+    Err(e) => return Err(InvalidJson(e))
   }
   let compiler = SchemaCompiler::new(doc)
   let root_expr = match compiler.compile_node(doc, "root-body") {

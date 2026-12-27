@@ -330,6 +330,12 @@ fn bench_schema_json() -> String {
     #|      "required": ["tags", "score"]
     #|    }
     #|  ],
+    #|  "properties": {
+    #|    "id": true,
+    #|    "env": true,
+    #|    "tags": true,
+    #|    "score": true
+    #|  },
     #|  "additionalProperties": false
     #|}
   src
@@ -483,6 +489,14 @@ fn main {
     json_char_count
 
   let schema_payload = "{\"id\":42,\"env\":\"PROD-007\",\"tags\":[{\"label\":\"core\",\"weight\":10}],\"score\":99}"
+  // Assert Draft 2020-12 semantic validity of the benchmark schema & payload before timing!
+  let schema_val = @gbnf.Draft202012Validator::new(schema_src).unwrap()
+  if !schema_val.is_valid(schema_payload) {
+    abort("benchmark schema_payload must be valid under Draft 2020-12")
+  }
+  if !schema_cg.matches(schema_payload) {
+    abort("benchmark schema_payload must match Layer 1 GBNF")
+  }
   let schema_char_count = schema_payload.length().to_double()
   let step_schema_char_us = summary_mean_us(
       @mbench.single_bench(
@@ -551,20 +565,26 @@ fn main {
 
   let st_schema_init = @gbnf.GrammarState::new(schema_cg)
   let st_schema_mid = @gbnf.GrammarState::new(schema_cg)
-  ignore(st_schema_mid.accept_str("{\"id\":42,\"env\":\""))
+  if !st_schema_mid.accept_str("{\"id\":42,\"env\":\"") {
+    abort("failed to advance st_schema_mid prefix")
+  }
   let st_json_init = @gbnf.GrammarState::new(json_cg)
   let st_json_mid = @gbnf.GrammarState::new(json_cg)
-  ignore(st_json_mid.accept_str("{\"key\": "))
+  if !st_json_mid.accept_str("{\"key\": ") {
+    abort("failed to advance st_json_mid prefix")
+  }
   let st_clike_mid = @gbnf.GrammarState::new(clike_cg)
-  ignore(st_clike_mid.accept_str("int compute(int n) { "))
+  if !st_clike_mid.accept_str("int compute(int n) { ") {
+    abort("failed to advance st_clike_mid prefix")
+  }
   ignore(arith_cg)
 
   let rows : Array[(String, @gbnf.GrammarState)] = [
-    ("JSON Schema (initial `{`)", st_schema_init),
-    ("JSON Schema (mid-value `pattern`)", st_schema_mid),
-    ("JSON GBNF (initial `{`)", st_json_init),
-    ("JSON GBNF (mid-value `{\"key\": `)", st_json_mid),
-    ("C-like GBNF (mid-body `{ `)", st_clike_mid),
+    ("Layer 1 JSON Schema (initial unstepped)", st_schema_init),
+    ("Layer 1 JSON Schema (mid-value `pattern`)", st_schema_mid),
+    ("Layer 1 JSON GBNF (initial unstepped)", st_json_init),
+    ("Layer 1 JSON GBNF (mid-value `{\"key\": `)", st_json_mid),
+    ("Layer 1 C-like GBNF (mid-body `{ `)", st_clike_mid),
   ]
 
   println("### Large-Vocabulary `mask_vocab` (32k / 64k / 128k)")
@@ -580,6 +600,89 @@ fn main {
     let c128 = measure_mask_cell("\{label} 128k", st, v128, sink)
     println("| \{label} | \{c32} | \{c64} | \{c128} |")
   }
+
+  // Layer 2 stateful SchemaDecoder benchmarks (explicitly validated & measured alongside Layer 1)
+  let l2_str_schema = "{\"type\":\"string\",\"not\":{\"const\":\"!\"}}"
+  let l2_str_validator = @gbnf.Draft202012Validator::new(l2_str_schema).unwrap()
+  let mut long_prefix = "\""
+  for i = 0; i < 128; i = i + 1 {
+    long_prefix = long_prefix + "a"
+  }
+  if !l2_str_validator.is_valid("\{long_prefix}\"") {
+    abort(
+      "Layer 2 mid-string benchmark instance failed Draft 2020-12 validation",
+    )
+  }
+  let l2_str_dec = @gbnf.SchemaDecoder::new(l2_str_schema, force_layer2=true).unwrap()
+  if !l2_str_dec.accept_str(long_prefix) {
+    abort("failed to advance Layer 2 mid-string decoder prefix")
+  }
+  let l2_arr_schema = "{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"uniqueItems\":true,\"maxItems\":4}"
+  let l2_arr_validator = @gbnf.Draft202012Validator::new(l2_arr_schema).unwrap()
+  if !l2_arr_validator.is_valid("[1,2]") || l2_arr_validator.is_valid("[1,1]") {
+    abort(
+      "Layer 2 uniqueItems benchmark schema failed Draft 2020-12 validation",
+    )
+  }
+  let l2_arr_dec = @gbnf.SchemaDecoder::new(l2_arr_schema).unwrap()
+  if !l2_arr_dec.accept_str("[1,") {
+    abort("failed to advance Layer 2 uniqueItems decoder prefix")
+  }
+  let measure_l2_cell = fn(
+    label : String,
+    dec : @gbnf.SchemaDecoder,
+    vocab : Array[String],
+  ) -> String {
+    let summary = @mbench.single_bench(
+      name=label,
+      fn() {
+        let mask = dec.mask_vocab(vocab, eos_token_id=0)
+        let mut cnt = 0
+        if mask.length() > 0 && mask[0] {
+          cnt += 1
+        }
+        if mask.length() > 1 && mask[mask.length() - 1] {
+          cnt += 1
+        }
+        sink.val = (sink.val + mask.length() + cnt) & 0x3FFFFFFF
+      },
+      count=3U,
+    )
+    let mean_us = summary_mean_us(summary)
+    let mean_ms = mean_us / 1000.0
+    let raw_tps = (vocab.length().to_double() * 1_000_000.0 / mean_us + 0.5).to_int64()
+    let tok_s = if raw_tps < 1L { 1L } else { raw_tps }
+    "\{format_fixed2(mean_ms)} ms \\| \{format_commas(tok_s)} tok/s"
+  }
+  let l2_rows : Array[(String, @gbnf.SchemaDecoder)] = [
+    ("Layer 2 `SchemaDecoder` (mid-string 128B `not`)", l2_str_dec),
+    ("Layer 2 `SchemaDecoder` (mid-array `uniqueItems` `[1,`)", l2_arr_dec),
+  ]
+  for row in l2_rows {
+    let (label, dec) = row
+    let c32 = measure_l2_cell("\{label} 32k", dec, v32)
+    let c64 = measure_l2_cell("\{label} 64k", dec, v64)
+    let c128 = measure_l2_cell("\{label} 128k", dec, v128)
+    println("| \{label} | \{c32} | \{c64} | \{c128} |")
+  }
+  // Matched escaped-string vocabulary benchmark (verifies zero-clone escape fast path)
+  let gen_escaped_vocab = fn(size : Int32) -> Array[String] {
+    let out : Array[String] = Array(capacity=size)
+    out.push("<eos>")
+    for i = 1; i < size; i = i + 1 {
+      out.push("\\u0071\{i}")
+    }
+    out
+  }
+  let esc32 = gen_escaped_vocab(32768)
+  let esc64 = gen_escaped_vocab(65536)
+  let esc128 = gen_escaped_vocab(128000)
+  let ec32 = measure_l2_cell("Layer 2 escaped 32k", l2_str_dec, esc32)
+  let ec64 = measure_l2_cell("Layer 2 escaped 64k", l2_str_dec, esc64)
+  let ec128 = measure_l2_cell("Layer 2 escaped 128k", l2_str_dec, esc128)
+  println(
+    "| Layer 2 `SchemaDecoder` (mid-string 128B `not`, escaped `\\u0071` vocab) | \{ec32} | \{ec64} | \{ec128} |",
+  )
   println("")
   println("<!-- checksum=\{sink.val} -->")
 }

@@ -138,6 +138,24 @@ body {
   background: var(--err-soft);
 }
 
+.toggle-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.toggle-control input[type="checkbox"] {
+  accent-color: var(--l2);
+  cursor: pointer;
+}
+
 .repo-link {
   color: var(--accent);
   text-decoration: none;

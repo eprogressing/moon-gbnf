@@ -121,54 +121,94 @@ fn schema_root_domain_mask(schema : Json) -> Int32 {
 }
 
 ///|
-/// Build a sound, lossless GBNF over-approximation grammar for a Layer 2 JSON Schema.
-///
-/// The generated grammar always parses and compiles with zero warnings, restricts tokens
-/// to syntactically valid RFC 8259 JSON, and tightens `root` to the statically guaranteed
-/// JSON value domain(s) from root `"type"`, `"const"`, or `"enum"` constraints.
-/// Note that `"type": "integer"` maps to the `number` nonterminal so Draft 2020-12
-/// integer forms like `1.0`, `1e2`, and `1.5e1` are never falsely masked out by syntax.
-pub fn build_layer2_domain_gbnf(schema : Json) -> String {
-  let mask = schema_root_domain_mask(schema)
-  let buf = StringBuilder()
-  if mask == dom_all {
-    buf.write_string("root ::= ws value ws\n")
+/// Build a sound, lossless GBNF over-approximation grammar for a Layer 2 JSON Schema,
+/// respecting whether the Draft 2020-12 `validation` vocabulary is enabled.
+fn build_layer2_domain_gbnf(
+  schema : Json,
+  validation_enabled~ : Bool = true,
+) -> String {
+  let mask = if validation_enabled {
+    schema_root_domain_mask(schema)
   } else {
+    dom_all
+  }
+  // Optional sound narrowing for homogeneous root arrays (`type: "array"` + `items` without `prefixItems`).
+  // Never narrow if `items` declares `$id` or `$schema` (which may switch vocabularies).
+  let mut root_array_item_mask = dom_all
+  if validation_enabled && mask == dom_array {
+    match schema {
+      Object(obj) if !obj.contains("prefixItems") =>
+        match obj.get("items") {
+          Some(Object(item_obj) as item_s) if !item_obj.contains("$id") &&
+            !item_obj.contains("$schema") => {
+            let im = schema_root_domain_mask(item_s)
+            if im != 0 && im != dom_all {
+              root_array_item_mask = im
+            }
+          }
+          _ => ()
+        }
+      _ => ()
+    }
+  }
+  let buf = StringBuilder()
+  let domain_expr = fn(m : Int32) -> String {
+    if m == dom_all {
+      return "value"
+    }
     let alts : Array[String] = []
-    if (mask & dom_object) != 0 {
+    if (m & dom_object) != 0 {
       alts.push("object")
     }
-    if (mask & dom_array) != 0 {
+    if (m & dom_array) != 0 {
       alts.push("array")
     }
-    if (mask & dom_string) != 0 {
+    if (m & dom_string) != 0 {
       alts.push("string")
     }
-    if (mask & dom_number) != 0 {
+    if (m & dom_number) != 0 {
       alts.push("number")
     }
-    if (mask & dom_boolean) != 0 {
+    if (m & dom_boolean) != 0 {
       alts.push("boolean")
     }
-    if (mask & dom_null) != 0 {
+    if (m & dom_null) != 0 {
       alts.push("null")
     }
     if alts.length() == 1 {
-      buf.write_string("root ::= ws \{alts[0]} ws\n")
+      alts[0]
     } else {
-      buf.write_string("root ::= ws (")
+      let ab = StringBuilder()
+      ab.write_char('(')
       for i = 0; i < alts.length(); i = i + 1 {
         if i > 0 {
-          buf.write_string(" | ")
+          ab.write_string(" | ")
         }
-        buf.write_string(alts[i])
+        ab.write_string(alts[i])
       }
-      buf.write_string(") ws\n")
+      ab.write_char(')')
+      ab.to_string()
     }
   }
+  if mask == dom_array && root_array_item_mask != dom_all {
+    let item_nt = domain_expr(root_array_item_mask)
+    buf.write_string(
+      "root ::= ws \"[\" ws (\{item_nt} ws (\",\" ws \{item_nt} ws)*)? \"]\" ws\n",
+    )
+  } else {
+    buf.write_string("root ::= ws \{domain_expr(mask)} ws\n")
+  }
   buf.write_string("ws ::= [ \\t\\n\\r]*\n")
-  let need_containers = mask == dom_all ||
-    (mask & (dom_object | dom_array)) != 0
+  let need_containers = if mask == dom_array && root_array_item_mask != dom_all {
+    (root_array_item_mask & (dom_object | dom_array)) != 0
+  } else {
+    mask == dom_all || (mask & (dom_object | dom_array)) != 0
+  }
+  let eff_mask = if mask == dom_array && root_array_item_mask != dom_all {
+    root_array_item_mask
+  } else {
+    mask
+  }
   if need_containers {
     buf.write_string(
       "value ::= object | array | string | number | boolean | null\n",
@@ -180,21 +220,21 @@ pub fn build_layer2_domain_gbnf(schema : Json) -> String {
       "array ::= \"[\" ws (value ws (\",\" ws value ws)*)? \"]\"\n",
     )
   }
-  if need_containers || (mask & dom_string) != 0 {
+  if need_containers || (eff_mask & dom_string) != 0 {
     buf.write_string("string ::= \"\\\"\" char* \"\\\"\"\n")
     buf.write_string(
       "char ::= [^\"\\\\\\x00-\\x1F] | \"\\\\\" ([\"\\\\bfnrt/] | \"u\" [0-9a-fA-F]{4})\n",
     )
   }
-  if need_containers || (mask & dom_number) != 0 {
+  if need_containers || (eff_mask & dom_number) != 0 {
     buf.write_string(
       "number ::= \"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ([eE] [+-]? [0-9]+)?\n",
     )
   }
-  if need_containers || (mask & dom_boolean) != 0 {
+  if need_containers || (eff_mask & dom_boolean) != 0 {
     buf.write_string("boolean ::= \"true\" | \"false\"\n")
   }
-  if need_containers || (mask & dom_null) != 0 {
+  if need_containers || (eff_mask & dom_null) != 0 {
     buf.write_string("null ::= \"null\"\n")
   }
   buf.to_string()
@@ -382,12 +422,12 @@ priv enum TokenMode {
 /// Tracks partial JSON structure, active container paths, duplicate keys, and exact
 /// numeric representations while emitting `IncJsonEvent` boundary notifications as
 /// tokens close. Use `clone()` for zero-interference speculative lookahead.
-pub struct IncJsonState {
-  priv mut phase : RootPhase
-  priv mut stack : Array[ContainerFrame]
-  priv mut token_mode : TokenMode
-  priv mut root_value : Json?
-  priv mut in_error : Bool
+struct IncJsonState {
+  mut phase : RootPhase
+  mut stack : Array[ContainerFrame]
+  mut token_mode : TokenMode
+  mut root_value : Json?
+  mut in_error : Bool
 }
 
 ///|
@@ -431,10 +471,19 @@ fn clone_strings(src : Array[String]) -> Array[String] {
 }
 
 ///|
+fn clone_json_deep(v : Json) -> Json {
+  match v {
+    Array(arr) => Json::array(clone_json_array(arr))
+    Object(map) => Json::object(clone_json_map(map))
+    _ => v
+  }
+}
+
+///|
 fn clone_json_array(src : Array[Json]) -> Array[Json] {
   let out : Array[Json] = Array(capacity=src.length())
   for v in src {
-    out.push(v)
+    out.push(clone_json_deep(v))
   }
   out
 }
@@ -443,7 +492,7 @@ fn clone_json_array(src : Array[Json]) -> Array[Json] {
 fn clone_json_map(src : Map[String, Json]) -> Map[String, Json] {
   let out : Map[String, Json] = Map([])
   for k, v in src {
-    out[k] = v
+    out[k] = clone_json_deep(v)
   }
   out
 }
@@ -490,11 +539,15 @@ pub fn IncJsonState::clone(self : IncJsonState) -> IncJsonState {
   for frame in self.stack {
     stack_copy.push(clone_frame(frame))
   }
+  let root_copy = match self.root_value {
+    Some(v) => Some(clone_json_deep(v))
+    None => None
+  }
   {
     phase: self.phase,
     stack: stack_copy,
     token_mode: clone_token_mode(self.token_mode),
-    root_value: self.root_value,
+    root_value: root_copy,
     in_error: self.in_error,
   }
 }
@@ -598,7 +651,7 @@ fn IncJsonState::deliver_value(
   if depth == 0 {
     self.root_value = Some(val)
     self.phase = RootDone
-    events.push(IncJsonEvent::RootClosed(val))
+    events.push(IncJsonEvent::RootClosed(clone_json_deep(val)))
     return Ok(())
   }
   let top_idx = depth - 1
@@ -617,7 +670,7 @@ fn IncJsonState::deliver_value(
         IncJsonEvent::PropertyValueClosed(
           parent_path,
           k,
-          val,
+          clone_json_deep(val),
           clone_json_map(props),
         ),
       )
@@ -631,7 +684,7 @@ fn IncJsonState::deliver_value(
         IncJsonEvent::ArrayItemClosed(
           parent_path,
           item_idx,
-          val,
+          clone_json_deep(val),
           clone_json_array(items),
         ),
       )
@@ -726,7 +779,12 @@ fn IncJsonState::step_structural(
                 let obj_path = container_path_at(self.stack, top_idx)
                 let _ = self.stack.pop()
                 let obj_json = Json::object(props)
-                events.push(IncJsonEvent::ObjectClosed(obj_path, obj_json))
+                events.push(
+                  IncJsonEvent::ObjectClosed(
+                    obj_path,
+                    clone_json_deep(obj_json),
+                  ),
+                )
                 self.deliver_value(obj_json, events)
               } else if c == '"' {
                 self.token_mode = InString(true, StrNormal, [])
@@ -769,7 +827,12 @@ fn IncJsonState::step_structural(
                 let obj_path = container_path_at(self.stack, top_idx)
                 let _ = self.stack.pop()
                 let obj_json = Json::object(props)
-                events.push(IncJsonEvent::ObjectClosed(obj_path, obj_json))
+                events.push(
+                  IncJsonEvent::ObjectClosed(
+                    obj_path,
+                    clone_json_deep(obj_json),
+                  ),
+                )
                 self.deliver_value(obj_json, events)
               } else {
                 Err("expected ',' or '}' in object but got '\{c}'")
@@ -782,7 +845,9 @@ fn IncJsonState::step_structural(
                 let arr_path = container_path_at(self.stack, top_idx)
                 let _ = self.stack.pop()
                 let arr_json = Json::array(items)
-                events.push(IncJsonEvent::ArrayClosed(arr_path, arr_json))
+                events.push(
+                  IncJsonEvent::ArrayClosed(arr_path, clone_json_deep(arr_json)),
+                )
                 self.deliver_value(arr_json, events)
               } else {
                 self.start_value(c)
@@ -796,7 +861,9 @@ fn IncJsonState::step_structural(
                 let arr_path = container_path_at(self.stack, top_idx)
                 let _ = self.stack.pop()
                 let arr_json = Json::array(items)
-                events.push(IncJsonEvent::ArrayClosed(arr_path, arr_json))
+                events.push(
+                  IncJsonEvent::ArrayClosed(arr_path, clone_json_deep(arr_json)),
+                )
                 self.deliver_value(arr_json, events)
               } else {
                 Err("expected ',' or ']' in array but got '\{c}'")
@@ -1171,7 +1238,11 @@ pub fn IncJsonState::current_root_json(self : IncJsonState) -> Json? {
     return None
   }
   match self.phase {
-    RootDone => self.root_value
+    RootDone =>
+      match self.root_value {
+        Some(v) => Some(clone_json_deep(v))
+        None => None
+      }
     RootActive =>
       if self.stack.length() == 0 {
         match self.token_mode {
@@ -1190,6 +1261,160 @@ pub fn IncJsonState::current_root_json(self : IncJsonState) -> Json? {
 }
 
 ///|
+/// Internal fast-path inspection: if the parser is currently inside a normal string body
+/// (`InString(is_key, StrNormal, buf)`), return `(is_key, current_value_path, current_cp_len)`.
+fn IncJsonState::active_normal_string_info(
+  self : IncJsonState,
+) -> (Bool, Array[PathSeg], Int32)? {
+  if self.in_error {
+    return None
+  }
+  match self.token_mode {
+    InString(is_key, StrNormal, buf) => {
+      let path = current_value_path(self.stack)
+      match decode_json_string_body(buf) {
+        Ok(s) => Some((is_key, path, unicode_codepoint_len(s)))
+        // Incomplete escape / pending UTF-16 low surrogate: defer length check
+        Err(_) => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+/// Internal fast-path inspection: if the parser is immediately after a `,` expecting
+/// another array item (`ArrExpectValue`) or object key (`ObjExpectKey`), return container path & count.
+fn IncJsonState::active_expecting_next_item_info(
+  self : IncJsonState,
+) -> (Bool, Array[PathSeg], Int32)? {
+  if self.in_error {
+    return None
+  }
+  match self.token_mode {
+    TokenNone => {
+      let depth = self.stack.length()
+      if depth == 0 {
+        return None
+      }
+      let top_idx = depth - 1
+      match self.stack[top_idx] {
+        ArrFrame(items, ArrExpectValue) =>
+          Some((false, container_path_at(self.stack, top_idx), items.length()))
+        ObjFrame(_, key_order, _, _, ObjExpectKey) =>
+          Some(
+            (true, container_path_at(self.stack, top_idx), key_order.length()),
+          )
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+/// Internal fast-path inspection: if the parser is immediately after an array element
+/// (`ArrExpectCommaOrClose`) with `TokenNone`, return `(arr_path, item_count)`.
+fn IncJsonState::active_array_comma_info(
+  self : IncJsonState,
+) -> (Array[PathSeg], Int32)? {
+  if self.in_error {
+    return None
+  }
+  match self.token_mode {
+    TokenNone => {
+      let depth = self.stack.length()
+      if depth == 0 {
+        return None
+      }
+      let top_idx = depth - 1
+      match self.stack[top_idx] {
+        ArrFrame(items, ArrExpectCommaOrClose) =>
+          Some((container_path_at(self.stack, top_idx), items.length()))
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+/// Internal fast-path inspection: if the parser is immediately after an object property
+/// value (`ObjExpectCommaOrClose`) with `TokenNone`, return `(obj_path, prop_count)`.
+fn IncJsonState::active_object_comma_info(
+  self : IncJsonState,
+) -> (Array[PathSeg], Int32)? {
+  if self.in_error {
+    return None
+  }
+  match self.token_mode {
+    TokenNone => {
+      let depth = self.stack.length()
+      if depth == 0 {
+        return None
+      }
+      let top_idx = depth - 1
+      match self.stack[top_idx] {
+        ObjFrame(_, key_order, _, _, ObjExpectCommaOrClose) =>
+          Some((container_path_at(self.stack, top_idx), key_order.length()))
+        _ => None
+      }
+    }
+    _ => None
+  }
+}
+
+///|
+/// Internal fast-path inspection: if the parser is currently expecting the start of a
+/// JSON value (`BeforeRoot`, `ObjExpectValue`, `ArrExpectValue`, or `ArrExpectValueOrClose`),
+/// return `(value_path, allow_close_bracket)`.
+fn IncJsonState::active_expecting_value_info(
+  self : IncJsonState,
+) -> (Array[PathSeg], Bool)? {
+  if self.in_error {
+    return None
+  }
+  match self.token_mode {
+    TokenNone =>
+      match self.phase {
+        BeforeRoot => Some(([], false))
+        RootDone => None
+        RootActive => {
+          let depth = self.stack.length()
+          if depth == 0 {
+            return None
+          }
+          let top_idx = depth - 1
+          match self.stack[top_idx] {
+            ObjFrame(_, _, _, Some(_), ObjExpectValue) =>
+              Some((current_value_path(self.stack), false))
+            ArrFrame(_, ArrExpectValue) =>
+              Some((current_value_path(self.stack), false))
+            ArrFrame(_, ArrExpectValueOrClose) =>
+              Some((current_value_path(self.stack), true))
+            _ => None
+          }
+        }
+      }
+    _ => None
+  }
+}
+
+///|
+/// Compute the path to the JSON value currently being parsed (including active key or array index).
+fn current_value_path(stack : Array[ContainerFrame]) -> Array[PathSeg] {
+  let out : Array[PathSeg] = []
+  for frame in stack {
+    match frame {
+      ObjFrame(_, _, _, Some(k), _) => out.push(PathSeg::Key(k))
+      ObjFrame(_, _, _, None, _) => ()
+      ArrFrame(items, _) => out.push(PathSeg::Index(items.length()))
+    }
+  }
+  out
+}
+
+///|
 /// Finalize parsing at end-of-input (EOF).
 ///
 /// If a root number is still open in a valid complete state, finalizes it and emits
@@ -1204,7 +1429,7 @@ pub fn IncJsonState::finish(
   match self.phase {
     RootDone =>
       match self.root_value {
-        Some(v) => Ok((v, []))
+        Some(v) => Ok((clone_json_deep(v), []))
         None => Err("internal error: missing root value")
       }
     RootActive =>

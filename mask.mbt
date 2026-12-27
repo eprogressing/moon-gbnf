@@ -285,6 +285,7 @@ pub fn GrammarState::clone(self : GrammarState) -> GrammarState {
     stacks: clone_stacks(self.stacks),
     cached_allowed: self.cached_allowed,
     cached_ascii_map: self.cached_ascii_map,
+    limit_exceeded: self.limit_exceeded,
     scratch: ExpandScratch::new(),
   }
 }
@@ -301,13 +302,20 @@ pub fn GrammarState::can_accept_codepoint(
   self : GrammarState,
   cp : Int32,
 ) -> Bool {
-  if cp < 0 || cp > 0x10FFFF {
+  if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
     return false
   }
-  if cp < 128 {
-    return self.ensure_ascii_bitmap()[cp]
+  let candidate = if cp < 128 {
+    self.ensure_ascii_bitmap()[cp]
+  } else {
+    fast_ranges_contains(self.ensure_allowed_ranges(), cp)
   }
-  fast_ranges_contains(self.ensure_allowed_ranges(), cp)
+  if !candidate {
+    return false
+  }
+  // Verify bounded stack expansion so `can_accept_codepoint` agrees with `accept_codepoint`
+  // even near `max_active_stacks`.
+  step_stacks_with(self.grammar, self.stacks, cp, self.scratch).length() > 0
 }
 
 ///|
@@ -346,7 +354,17 @@ fn is_vocab_token_allowed(
       return false
     }
     if len == 1 {
-      return true
+      // Verify bounded stack expansion via cached first-char transition so single-char
+      // tokens never disagree with `accept_str` near `max_active_stacks`.
+      let cache = match cache_ref.val {
+        Some(c) => c
+        None => {
+          let c = VocabStepCache::new(state.grammar, state.stacks)
+          cache_ref.val = Some(c)
+          c
+        }
+      }
+      return cache.step(0, u0) != cache_dead
     }
     let cache = match cache_ref.val {
       Some(c) => c
@@ -362,9 +380,6 @@ fn is_vocab_token_allowed(
   if !fast_ranges_contains(first_allowed, cp0) {
     return false
   }
-  if next_idx >= len {
-    return true
-  }
   let cache = match cache_ref.val {
     Some(c) => c
     None => {
@@ -372,6 +387,9 @@ fn is_vocab_token_allowed(
       cache_ref.val = Some(c)
       c
     }
+  }
+  if next_idx >= len {
+    return cache.step(0, cp0) != cache_dead
   }
   cache.step_token(tok, cp0, next_idx)
 }

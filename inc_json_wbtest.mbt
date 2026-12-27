@@ -1,10 +1,8 @@
 ///|
-fn assert_domain_gbnf_compiles(
-  schema_str : String,
-) -> @moon-gbnf.CompiledGrammar raise {
-  let schema = @moon-gbnf.parse_json_exact(schema_str).unwrap()
-  let gbnf = @moon-gbnf.build_layer2_domain_gbnf(schema)
-  let g = match @moon-gbnf.parse(gbnf) {
+fn assert_domain_gbnf_compiles(schema_str : String) -> CompiledGrammar raise {
+  let schema = parse_json_exact(schema_str).unwrap()
+  let gbnf = build_layer2_domain_gbnf(schema)
+  let g = match parse(gbnf) {
     Ok(g) => g
     Err(e) =>
       abort("failed to parse domain GBNF for \{schema_str}: \{e}\n\{gbnf}")
@@ -148,7 +146,7 @@ test "build_layer2_domain_gbnf union types const enum untyped and boolean schema
 
 ///|
 test "inc_json nested objects and arrays exact paths and event ordering" {
-  let st = @moon-gbnf.IncJsonState::new()
+  let st = IncJsonState::new()
   let input = "{\"users\":[{\"id\":1,\"ok\":true}],\"empty\":{}}"
   let events = st.accept_str(input).unwrap()
   assert_true(st.is_complete_value())
@@ -172,7 +170,7 @@ test "inc_json nested objects and arrays exact paths and event ordering" {
   assert_eq(events.length(), 14)
 
   match events[0] {
-    @moon-gbnf.IncJsonEvent::KeyClosed(path, key, existing, is_dup) => {
+    IncJsonEvent::KeyClosed(path, key, existing, is_dup) => {
       assert_eq(path, [])
       assert_eq(key, "users")
       assert_eq(existing, [])
@@ -181,11 +179,8 @@ test "inc_json nested objects and arrays exact paths and event ordering" {
     _ => fail("expected KeyClosed at 0")
   }
   match events[1] {
-    @moon-gbnf.IncJsonEvent::KeyClosed(path, key, existing, is_dup) => {
-      assert_eq(path, [
-        @moon-gbnf.PathSeg::Key("users"),
-        @moon-gbnf.PathSeg::Index(0),
-      ])
+    IncJsonEvent::KeyClosed(path, key, existing, is_dup) => {
+      assert_eq(path, [PathSeg::Key("users"), PathSeg::Index(0)])
       assert_eq(key, "id")
       assert_eq(existing, [])
       assert_false(is_dup)
@@ -194,18 +189,10 @@ test "inc_json nested objects and arrays exact paths and event ordering" {
   }
   // Verify snapshot immutability: event[2] props MUST only have "id" (NOT "ok"!)
   match events[2] {
-    @moon-gbnf.IncJsonEvent::PropertyValueClosed(path, key, val, props) => {
-      assert_eq(path, [
-        @moon-gbnf.PathSeg::Key("users"),
-        @moon-gbnf.PathSeg::Index(0),
-      ])
+    IncJsonEvent::PropertyValueClosed(path, key, val, props) => {
+      assert_eq(path, [PathSeg::Key("users"), PathSeg::Index(0)])
       assert_eq(key, "id")
-      assert_true(
-        @moon-gbnf.json_deep_equal(
-          val,
-          @moon-gbnf.parse_json_exact("1").unwrap(),
-        ),
-      )
+      assert_true(json_deep_equal(val, parse_json_exact("1").unwrap()))
       assert_eq(props.length(), 1)
       assert_true(props.contains("id"))
       assert_false(props.contains("ok"))
@@ -213,11 +200,8 @@ test "inc_json nested objects and arrays exact paths and event ordering" {
     _ => fail("expected PropertyValueClosed at 2")
   }
   match events[3] {
-    @moon-gbnf.IncJsonEvent::KeyClosed(path, key, existing, is_dup) => {
-      assert_eq(path, [
-        @moon-gbnf.PathSeg::Key("users"),
-        @moon-gbnf.PathSeg::Index(0),
-      ])
+    IncJsonEvent::KeyClosed(path, key, existing, is_dup) => {
+      assert_eq(path, [PathSeg::Key("users"), PathSeg::Index(0)])
       assert_eq(key, "ok")
       assert_eq(existing, ["id"])
       assert_false(is_dup)
@@ -225,11 +209,8 @@ test "inc_json nested objects and arrays exact paths and event ordering" {
     _ => fail("expected KeyClosed at 3")
   }
   match events[4] {
-    @moon-gbnf.IncJsonEvent::PropertyValueClosed(path, key, val, props) => {
-      assert_eq(path, [
-        @moon-gbnf.PathSeg::Key("users"),
-        @moon-gbnf.PathSeg::Index(0),
-      ])
+    IncJsonEvent::PropertyValueClosed(path, key, val, props) => {
+      assert_eq(path, [PathSeg::Key("users"), PathSeg::Index(0)])
       assert_eq(key, "ok")
       assert_true(val is True)
       assert_eq(props.length(), 2)
@@ -237,28 +218,25 @@ test "inc_json nested objects and arrays exact paths and event ordering" {
     _ => fail("expected PropertyValueClosed at 4")
   }
   match events[5] {
-    @moon-gbnf.IncJsonEvent::ObjectClosed(path, _) =>
-      assert_eq(path, [
-        @moon-gbnf.PathSeg::Key("users"),
-        @moon-gbnf.PathSeg::Index(0),
-      ])
+    IncJsonEvent::ObjectClosed(path, _) =>
+      assert_eq(path, [PathSeg::Key("users"), PathSeg::Index(0)])
     _ => fail("expected ObjectClosed at 5")
   }
   match events[6] {
-    @moon-gbnf.IncJsonEvent::ArrayItemClosed(path, idx, _, items) => {
-      assert_eq(path, [@moon-gbnf.PathSeg::Key("users")])
+    IncJsonEvent::ArrayItemClosed(path, idx, _, items) => {
+      assert_eq(path, [PathSeg::Key("users")])
       assert_eq(idx, 0)
       assert_eq(items.length(), 1)
     }
     _ => fail("expected ArrayItemClosed at 6")
   }
   match events[7] {
-    @moon-gbnf.IncJsonEvent::ArrayClosed(path, _) =>
-      assert_eq(path, [@moon-gbnf.PathSeg::Key("users")])
+    IncJsonEvent::ArrayClosed(path, _) =>
+      assert_eq(path, [PathSeg::Key("users")])
     _ => fail("expected ArrayClosed at 7")
   }
   match events[8] {
-    @moon-gbnf.IncJsonEvent::PropertyValueClosed(path, key, _, props) => {
+    IncJsonEvent::PropertyValueClosed(path, key, _, props) => {
       assert_eq(path, [])
       assert_eq(key, "users")
       assert_eq(props.length(), 1)
@@ -266,7 +244,7 @@ test "inc_json nested objects and arrays exact paths and event ordering" {
     _ => fail("expected PropertyValueClosed at 8")
   }
   match events[9] {
-    @moon-gbnf.IncJsonEvent::KeyClosed(path, key, existing, is_dup) => {
+    IncJsonEvent::KeyClosed(path, key, existing, is_dup) => {
       assert_eq(path, [])
       assert_eq(key, "empty")
       assert_eq(existing, ["users"])
@@ -275,12 +253,12 @@ test "inc_json nested objects and arrays exact paths and event ordering" {
     _ => fail("expected KeyClosed at 9")
   }
   match events[10] {
-    @moon-gbnf.IncJsonEvent::ObjectClosed(path, _) =>
-      assert_eq(path, [@moon-gbnf.PathSeg::Key("empty")])
+    IncJsonEvent::ObjectClosed(path, _) =>
+      assert_eq(path, [PathSeg::Key("empty")])
     _ => fail("expected ObjectClosed at 10")
   }
   match events[11] {
-    @moon-gbnf.IncJsonEvent::PropertyValueClosed(path, key, _, props) => {
+    IncJsonEvent::PropertyValueClosed(path, key, _, props) => {
       assert_eq(path, [])
       assert_eq(key, "empty")
       assert_eq(props.length(), 2)
@@ -288,13 +266,13 @@ test "inc_json nested objects and arrays exact paths and event ordering" {
     _ => fail("expected PropertyValueClosed at 11")
   }
   match events[12] {
-    @moon-gbnf.IncJsonEvent::ObjectClosed(path, _) => assert_eq(path, [])
+    IncJsonEvent::ObjectClosed(path, _) => assert_eq(path, [])
     _ => fail("expected ObjectClosed at 12")
   }
   match events[13] {
-    @moon-gbnf.IncJsonEvent::RootClosed(root) => {
-      let expected = @moon-gbnf.parse_json_exact(input).unwrap()
-      assert_true(@moon-gbnf.json_deep_equal(root, expected))
+    IncJsonEvent::RootClosed(root) => {
+      let expected = parse_json_exact(input).unwrap()
+      assert_true(json_deep_equal(root, expected))
     }
     _ => fail("expected RootClosed at 13")
   }
@@ -302,25 +280,17 @@ test "inc_json nested objects and arrays exact paths and event ordering" {
   // finish() after root already closed returns no duplicate events
   let (finished_json, final_events) = st.finish().unwrap()
   assert_eq(final_events.length(), 0)
-  assert_true(
-    @moon-gbnf.json_deep_equal(
-      finished_json,
-      @moon-gbnf.parse_json_exact(input).unwrap(),
-    ),
-  )
+  assert_true(json_deep_equal(finished_json, parse_json_exact(input).unwrap()))
 }
 
 ///|
 test "inc_json duplicate key detection and scoping" {
-  let st = @moon-gbnf.IncJsonState::new()
+  let st = IncJsonState::new()
   let events = st.accept_str("{\"a\":{\"a\":1},\"b\":2,\"a\":3}").unwrap()
-  let key_events : Array[
-    (Array[@moon-gbnf.PathSeg], String, Array[String], Bool),
-  ] = []
+  let key_events : Array[(Array[PathSeg], String, Array[String], Bool)] = []
   for ev in events {
     match ev {
-      @moon-gbnf.IncJsonEvent::KeyClosed(p, k, ex, dup) =>
-        key_events.push((p, k, ex, dup))
+      IncJsonEvent::KeyClosed(p, k, ex, dup) => key_events.push((p, k, ex, dup))
       _ => ()
     }
   }
@@ -331,7 +301,7 @@ test "inc_json duplicate key detection and scoping" {
   assert_eq(key_events[0].2, [])
   assert_false(key_events[0].3)
   // 1: inner "a" (different object scope -> NOT duplicate!)
-  assert_eq(key_events[1].0, [@moon-gbnf.PathSeg::Key("a")])
+  assert_eq(key_events[1].0, [PathSeg::Key("a")])
   assert_eq(key_events[1].1, "a")
   assert_eq(key_events[1].2, [])
   assert_false(key_events[1].3)
@@ -351,7 +321,7 @@ test "inc_json duplicate key detection and scoping" {
 test "inc_json exact number preservation via parse_json_exact" {
   let cases = ["1.0", "1e308", "1e309", "999999999999999999999999999", "-0.0"]
   for raw in cases {
-    let st = @moon-gbnf.IncJsonState::new()
+    let st = IncJsonState::new()
     let evts = st.accept_str(raw).unwrap()
     assert_eq(evts.length(), 0) // number still open until delimiter or finish()
     assert_true(st.is_complete_value())
@@ -365,7 +335,7 @@ test "inc_json exact number preservation via parse_json_exact" {
     match finished {
       Number(n, repr=Some(r)) => {
         assert_eq(r, raw)
-        let d = @moon-gbnf.dec_from_json_number(n, Some(r)).unwrap()
+        let d = dec_from_json_number(n, Some(r)).unwrap()
         assert_true(d.is_integer())
       }
       _ => fail("expected Number with exact repr after finish for \{raw}")
@@ -373,7 +343,7 @@ test "inc_json exact number preservation via parse_json_exact" {
   }
 
   // Exact bignum inequality inside an array
-  let st = @moon-gbnf.IncJsonState::new()
+  let st = IncJsonState::new()
   let _ = st
     .accept_str("[999999999999999999999999999,999999999999999999999999998]")
     .unwrap()
@@ -381,7 +351,7 @@ test "inc_json exact number preservation via parse_json_exact" {
   match root {
     Array(items) => {
       assert_eq(items.length(), 2)
-      assert_false(@moon-gbnf.json_deep_equal(items[0], items[1]))
+      assert_false(json_deep_equal(items[0], items[1]))
     }
     _ => fail("expected Array")
   }
@@ -394,7 +364,7 @@ test "inc_json mid-stream invalid number rejection and completeness tracking" {
     "{\"a\":1e}",
   ]
   for bad in bad_numbers {
-    let st = @moon-gbnf.IncJsonState::new()
+    let st = IncJsonState::new()
     match st.accept_str(bad) {
       Ok(_) =>
         // If accepted without error, finish() MUST fail (e.g. "1e-")
@@ -404,7 +374,7 @@ test "inc_json mid-stream invalid number rejection and completeness tracking" {
   }
   // Explicitly verify immediate mid-stream rejection (before EOF!)
   for immediate_bad in ["01", "1.a", "1e+a", "--1", "1.2.3"] {
-    let st = @moon-gbnf.IncJsonState::new()
+    let st = IncJsonState::new()
     assert_true(st.accept_str(immediate_bad) is Err(_))
     assert_true(st.is_in_error())
     // Subsequent calls stay in error
@@ -415,7 +385,7 @@ test "inc_json mid-stream invalid number rejection and completeness tracking" {
   }
 
   // Step-by-step completeness tracking on "-1.5e+2"
-  let st = @moon-gbnf.IncJsonState::new()
+  let st = IncJsonState::new()
   assert_false(st.is_complete_value())
   let _ = st.accept_char('-').unwrap()
   assert_false(st.is_complete_value())
@@ -435,8 +405,7 @@ test "inc_json mid-stream invalid number rejection and completeness tracking" {
   let evts = st.accept_char(' ').unwrap()
   assert_eq(evts.length(), 1)
   match evts[0] {
-    @moon-gbnf.IncJsonEvent::RootClosed(Number(_, repr=Some(r))) =>
-      assert_eq(r, "-1.5e+2")
+    IncJsonEvent::RootClosed(Number(_, repr=Some(r))) => assert_eq(r, "-1.5e+2")
     _ => fail("expected RootClosed(-1.5e+2)")
   }
   // Trailing garbage after root whitespace fails
@@ -446,13 +415,13 @@ test "inc_json mid-stream invalid number rejection and completeness tracking" {
 ///|
 test "inc_json string escapes surrogate pairs control chars and escaped keys" {
   // Surrogate pair + all standard escapes
-  let st = @moon-gbnf.IncJsonState::new()
+  let st = IncJsonState::new()
   let raw = "\"a\\\"b\\\\c\\/d\\b\\f\\n\\r\\t\\u0041\\uD83D\\uDE00\""
   let evts = st.accept_str(raw).unwrap()
   assert_eq(evts.length(), 1)
   match evts[0] {
-    @moon-gbnf.IncJsonEvent::RootClosed(String(s)) => {
-      let expected = match @moon-gbnf.parse_json_exact(raw).unwrap() {
+    IncJsonEvent::RootClosed(String(s)) => {
+      let expected = match parse_json_exact(raw).unwrap() {
         String(es) => es
         _ => abort("unreachable")
       }
@@ -463,7 +432,7 @@ test "inc_json string escapes surrogate pairs control chars and escaped keys" {
   }
 
   // Escaped key in object
-  let st_key = @moon-gbnf.IncJsonState::new()
+  let st_key = IncJsonState::new()
   let key_evts = st_key.accept_str("{\"k\\\"\\n\\u0042\": 7}").unwrap()
   match key_events_first(key_evts) {
     Some(k) => assert_eq(k, "k\"\nB")
@@ -471,30 +440,30 @@ test "inc_json string escapes surrogate pairs control chars and escaped keys" {
   }
 
   // Unescaped DEL (0x7F) is legal in RFC 8259
-  let st_del = @moon-gbnf.IncJsonState::new()
+  let st_del = IncJsonState::new()
   assert_true(st_del.accept_str("\"\u{7F}\"") is Ok(_))
 
   // Unescaped control characters < 0x20 MUST be rejected immediately
-  let st_ctrl = @moon-gbnf.IncJsonState::new()
+  let st_ctrl = IncJsonState::new()
   let _ = st_ctrl.accept_char('"').unwrap()
   assert_true(st_ctrl.accept_char('\n') is Err(_))
 
-  let st_nul = @moon-gbnf.IncJsonState::new()
+  let st_nul = IncJsonState::new()
   let _ = st_nul.accept_char('"').unwrap()
   assert_true(st_nul.accept_char('\u{00}') is Err(_))
 
   // Invalid escapes MUST be rejected immediately
-  let st_bad_esc = @moon-gbnf.IncJsonState::new()
+  let st_bad_esc = IncJsonState::new()
   assert_true(st_bad_esc.accept_str("\"\\a\"") is Err(_))
-  let st_bad_hex = @moon-gbnf.IncJsonState::new()
+  let st_bad_hex = IncJsonState::new()
   assert_true(st_bad_hex.accept_str("\"\\u12G4\"") is Err(_))
 }
 
 ///|
-fn key_events_first(evts : Array[@moon-gbnf.IncJsonEvent]) -> String? {
+fn key_events_first(evts : Array[IncJsonEvent]) -> String? {
   for ev in evts {
     match ev {
-      @moon-gbnf.IncJsonEvent::KeyClosed(_, k, _, _) => return Some(k)
+      IncJsonEvent::KeyClosed(_, k, _, _) => return Some(k)
       _ => ()
     }
   }
@@ -511,30 +480,23 @@ test "inc_json root primitives structural errors and trailing garbage" {
       (" null ", "null"),
       (" \"hi\" ", "\"hi\""),
     ] {
-    let st = @moon-gbnf.IncJsonState::new()
+    let st = IncJsonState::new()
     let evts = st.accept_str(pair.0).unwrap()
     assert_eq(evts.length(), 1)
     assert_true(st.is_complete_value())
     let (v, fin_evts) = st.finish().unwrap()
     assert_eq(fin_evts.length(), 0)
-    assert_true(
-      @moon-gbnf.json_deep_equal(
-        v,
-        @moon-gbnf.parse_json_exact(pair.1).unwrap(),
-      ),
-    )
+    assert_true(json_deep_equal(v, parse_json_exact(pair.1).unwrap()))
   }
 
   // Root number finalized by finish()
-  let st_num = @moon-gbnf.IncJsonState::new()
+  let st_num = IncJsonState::new()
   let evts = st_num.accept_str("  42").unwrap()
   assert_eq(evts.length(), 0)
   assert_true(st_num.is_complete_value())
   let (v, fin1) = st_num.finish().unwrap()
   assert_eq(fin1.length(), 1)
-  assert_true(
-    @moon-gbnf.json_deep_equal(v, @moon-gbnf.parse_json_exact("42").unwrap()),
-  )
+  assert_true(json_deep_equal(v, parse_json_exact("42").unwrap()))
   // Second finish() is idempotent
   let (_, fin2) = st_num.finish().unwrap()
   assert_eq(fin2.length(), 0)
@@ -545,7 +507,7 @@ test "inc_json root primitives structural errors and trailing garbage" {
     "[1 2]", "{\"a\":1]", "[1}", "}", "]", "truefalse", "{} 1", "42 43", "tru",
   ]
   for bad in invalid_inputs {
-    let st = @moon-gbnf.IncJsonState::new()
+    let st = IncJsonState::new()
     match st.accept_str(bad) {
       Ok(_) => assert_true(st.finish() is Err(_))
       Err(_) => assert_true(st.is_in_error())
@@ -555,7 +517,7 @@ test "inc_json root primitives structural errors and trailing garbage" {
 
 ///|
 test "inc_json clone deep isolation and reset" {
-  let base = @moon-gbnf.IncJsonState::new()
+  let base = IncJsonState::new()
   let _ = base.accept_str("{\"items\":[1,{\"name\":\"al").unwrap()
 
   // Branch A completes with "alice" and adds a second item
@@ -578,54 +540,52 @@ test "inc_json clone deep isolation and reset" {
   let json_a = branch_a.current_root_json().unwrap()
   let json_b = branch_b.current_root_json().unwrap()
   assert_true(
-    @moon-gbnf.json_deep_equal(
+    json_deep_equal(
       json_a,
-      @moon-gbnf.parse_json_exact("{\"items\":[1,{\"name\":\"alice\"},2]}").unwrap(),
+      parse_json_exact("{\"items\":[1,{\"name\":\"alice\"},2]}").unwrap(),
     ),
   )
   assert_true(
-    @moon-gbnf.json_deep_equal(
+    json_deep_equal(
       json_b,
-      @moon-gbnf.parse_json_exact("{\"items\":[1,{\"name\":\"albert\"}]}").unwrap(),
+      parse_json_exact("{\"items\":[1,{\"name\":\"albert\"}]}").unwrap(),
     ),
   )
-  assert_false(@moon-gbnf.json_deep_equal(json_a, json_b))
+  assert_false(json_deep_equal(json_a, json_b))
 
   // Base itself can still finish along a third independent path!
   let _ = base.accept_str("ex\"}],\"extra\":true}").unwrap()
   assert_true(base.is_complete_value())
   assert_true(
-    @moon-gbnf.json_deep_equal(
+    json_deep_equal(
       base.current_root_json().unwrap(),
-      @moon-gbnf.parse_json_exact(
-        "{\"items\":[1,{\"name\":\"alex\"}],\"extra\":true}",
-      ).unwrap(),
+      parse_json_exact("{\"items\":[1,{\"name\":\"alex\"}],\"extra\":true}").unwrap(),
     ),
   )
 
   // Clone mid-number isolation
-  let num_base = @moon-gbnf.IncJsonState::new()
+  let num_base = IncJsonState::new()
   let _ = num_base.accept_str("12").unwrap()
   let num_a = num_base.clone()
   let num_b = num_base.clone()
   let _ = num_a.accept_str("3").unwrap()
   let _ = num_b.accept_str(".5").unwrap()
   assert_true(
-    @moon-gbnf.json_deep_equal(
+    json_deep_equal(
       num_base.current_root_json().unwrap(),
-      @moon-gbnf.parse_json_exact("12").unwrap(),
+      parse_json_exact("12").unwrap(),
     ),
   )
   assert_true(
-    @moon-gbnf.json_deep_equal(
+    json_deep_equal(
       num_a.current_root_json().unwrap(),
-      @moon-gbnf.parse_json_exact("123").unwrap(),
+      parse_json_exact("123").unwrap(),
     ),
   )
   assert_true(
-    @moon-gbnf.json_deep_equal(
+    json_deep_equal(
       num_b.current_root_json().unwrap(),
-      @moon-gbnf.parse_json_exact("12.5").unwrap(),
+      parse_json_exact("12.5").unwrap(),
     ),
   )
 
@@ -636,9 +596,9 @@ test "inc_json clone deep isolation and reset" {
   let _ = branch_c.accept_str("[true,null]").unwrap()
   assert_true(branch_c.is_complete_value())
   assert_true(
-    @moon-gbnf.json_deep_equal(
+    json_deep_equal(
       branch_c.current_root_json().unwrap(),
-      @moon-gbnf.parse_json_exact("[true,null]").unwrap(),
+      parse_json_exact("[true,null]").unwrap(),
     ),
   )
 }
@@ -646,14 +606,12 @@ test "inc_json clone deep isolation and reset" {
 ///|
 test "inc_json single char closes number and container together plus Show formatting" {
   // Closing '}' on {"x":1.5e2} emits PropertyValueClosed, ObjectClosed, RootClosed in one accept_char
-  let st = @moon-gbnf.IncJsonState::new()
+  let st = IncJsonState::new()
   let prefix_evts = st.accept_str("{\"x\":1.5e2").unwrap()
   assert_eq(prefix_evts.length(), 1) // KeyClosed("x")
   assert_true(Show::to_string(prefix_evts[0]).contains("KeyClosed"))
-  assert_true(Show::to_string(@moon-gbnf.PathSeg::Key("x")).contains("Key"))
-  assert_true(
-    Show::to_string(@moon-gbnf.PathSeg::Index(0)).contains("Index(0)"),
-  )
+  assert_true(Show::to_string(PathSeg::Key("x")).contains("Key"))
+  assert_true(Show::to_string(PathSeg::Index(0)).contains("Index(0)"))
 
   let close_evts = st.accept_char('}').unwrap()
   assert_eq(close_evts.length(), 3)
@@ -662,7 +620,7 @@ test "inc_json single char closes number and container together plus Show format
   assert_true(Show::to_string(close_evts[2]).contains("RootClosed"))
 
   // Closing ']' on [1,2] emits ArrayItemClosed, ArrayClosed, RootClosed in one accept_char
-  let st_arr = @moon-gbnf.IncJsonState::new()
+  let st_arr = IncJsonState::new()
   let _ = st_arr.accept_str("[1,2").unwrap()
   let arr_close_evts = st_arr.accept_char(']').unwrap()
   assert_eq(arr_close_evts.length(), 3)

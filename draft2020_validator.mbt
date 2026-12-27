@@ -11,6 +11,7 @@ pub(all) enum Draft202012Error {
   InvalidSchema(String)
   UnresolvedRef(String)
   InvalidRegex(String)
+  EvaluationLimit(String)
 }
 
 ///|
@@ -21,6 +22,7 @@ pub impl Show for Draft202012Error with fn output(self, logger) {
     InvalidSchema(msg) => logger.write_string("InvalidSchema(\{msg})")
     UnresolvedRef(msg) => logger.write_string("UnresolvedRef(\{msg})")
     InvalidRegex(msg) => logger.write_string("InvalidRegex(\{msg})")
+    EvaluationLimit(msg) => logger.write_string("EvaluationLimit(\{msg})")
   }
 }
 
@@ -61,10 +63,10 @@ pub impl Show for Draft202012Result with fn output(self, logger) {
 ///|
 /// Compiled JSON Schema Draft 2020-12 validator with offline metaschema and
 /// remote schema registry.
-pub struct Draft202012Validator {
-  priv root_schema : Json
-  priv registry : SchemaRegistry
-  priv format_assertion : Bool
+struct Draft202012Validator {
+  root_schema : Json
+  registry : SchemaRegistry
+  format_assertion : Bool
 }
 
 ///|
@@ -89,7 +91,7 @@ priv struct EvalResult {
 
 ///|
 /// Maximum recursive schema evaluation depth to guard against infinite `$ref` cycles.
-let draft2020_max_eval_depth : Int32 = 128
+let draft2020_max_eval_depth : Int32 = 80
 
 ///|
 let vocab_uri_core : String = "https://json-schema.org/draft/2020-12/vocab/core"
@@ -133,22 +135,17 @@ fn default_vocab_config(format_assertion : Bool) -> VocabConfig {
 }
 
 ///|
-/// Resolve the active `VocabConfig` for a schema resource based on its `$schema`
-/// metaschema `$vocabulary` declaration, falling back to `fallback` if `$schema`
-/// is absent or declares no `$vocabulary`.
-fn resolve_resource_vocab(
+/// Resolve the active `VocabConfig` for a metaschema URI (if present), falling back
+/// to `fallback` if `meta_uri_opt` is `None` or declares no `$vocabulary`.
+fn resolve_dialect_vocab_uri(
   registry : SchemaRegistry,
-  res_schema : Json,
+  meta_uri_opt : String?,
   global_format_assertion : Bool,
   fallback : VocabConfig,
 ) -> Result[VocabConfig, Draft202012Error] {
-  let meta_uri = match res_schema {
-    Object(obj) =>
-      match obj.get("$schema") {
-        Some(String(s)) => s
-        _ => return Ok(fallback)
-      }
-    _ => return Ok(fallback)
+  let meta_uri = match meta_uri_opt {
+    Some(s) => s
+    None => return Ok(fallback)
   }
   let meta_res = match registry.lookup_resource(meta_uri) {
     Some(r) => r
@@ -185,6 +182,46 @@ fn resolve_resource_vocab(
 }
 
 ///|
+/// Resolve the active `VocabConfig` for a registered `SchemaResource` using its
+/// effective (declared or inherited) `$schema` dialect URI.
+fn resolve_schema_resource_vocab(
+  registry : SchemaRegistry,
+  res : SchemaResource,
+  global_format_assertion : Bool,
+  fallback : VocabConfig,
+) -> Result[VocabConfig, Draft202012Error] {
+  resolve_dialect_vocab_uri(
+    registry,
+    res.dialect_schema_uri,
+    global_format_assertion,
+    fallback,
+  )
+}
+
+///|
+/// Resolve the active `VocabConfig` for a schema resource based on its `$schema`
+/// metaschema `$vocabulary` declaration, falling back to `fallback` if `$schema`
+/// is absent or declares no `$vocabulary`.
+fn resolve_resource_vocab(
+  registry : SchemaRegistry,
+  res_schema : Json,
+  global_format_assertion : Bool,
+  fallback : VocabConfig,
+) -> Result[VocabConfig, Draft202012Error] {
+  let meta_uri_opt = match res_schema {
+    Object(obj) =>
+      match obj.get("$schema") {
+        Some(String(s)) => Some(s)
+        _ => None
+      }
+    _ => None
+  }
+  resolve_dialect_vocab_uri(
+    registry, meta_uri_opt, global_format_assertion, fallback,
+  )
+}
+
+///|
 fn eval_ok_empty() -> EvalResult {
   {
     valid: true,
@@ -215,15 +252,20 @@ fn eval_fail_one(
 /// Build a canonical `DecNum` from a non-negative `Int32`.
 fn dec_from_nonneg_int(n : Int32) -> DecNum {
   if n == 0 {
-    { neg: false, coeff: @bigint.BigInt::from_int(0), exp10: 0L, }
+    let zero = @bigint.BigInt::from_int(0)
+    { neg: false, coeff: zero, exp10: zero, }
   } else {
     let mut x = n
-    let mut e : Int64 = 0L
+    let mut e = 0
     while x % 10 == 0 {
       x = x / 10
-      e += 1L
+      e += 1
     }
-    { neg: false, coeff: @bigint.BigInt::from_int(x), exp10: e, }
+    {
+      neg: false,
+      coeff: @bigint.BigInt::from_int(x),
+      exp10: @bigint.BigInt::from_int(e),
+    }
   }
 }
 
@@ -469,6 +511,14 @@ fn Draft202012Validator::validate_subschema(
         {
           canonical_uri: norm_base,
           schema: subschema,
+          dialect_schema_uri: match subschema {
+            Object(obj) =>
+              match obj.get("$schema") {
+                Some(String(s)) => Some(s)
+                _ => None
+              }
+            _ => None
+          },
           anchors: Map([]),
           dynamic_anchors: Map([]),
         },
@@ -476,9 +526,9 @@ fn Draft202012Validator::validate_subschema(
       )
   }
   let vocab = match
-    resolve_resource_vocab(
+    resolve_schema_resource_vocab(
       reg,
-      res.schema,
+      res,
       fmt_assert,
       default_vocab_config(fmt_assert),
     ) {
@@ -526,7 +576,7 @@ fn Draft202012Validator::eval_schema(
 ) -> Result[EvalResult, Draft202012Error] {
   if depth > draft2020_max_eval_depth {
     return Err(
-      Draft202012Error::InvalidSchema(
+      Draft202012Error::EvaluationLimit(
         "maximum schema evaluation depth (\{draft2020_max_eval_depth}) exceeded",
       ),
     )
@@ -559,9 +609,9 @@ fn Draft202012Validator::eval_schema(
                 dynamic_scope.push(embedded_res)
                 pushed_scope = true
                 match
-                  resolve_resource_vocab(
+                  resolve_schema_resource_vocab(
                     self.registry,
-                    embedded_res.schema,
+                    embedded_res,
                     self.format_assertion,
                     current_vocab,
                   ) {
@@ -631,9 +681,9 @@ fn Draft202012Validator::eval_schema_object(
           )
         Some((target_res, target_schema, target_ptr, _)) => {
           let target_vocab = match
-            resolve_resource_vocab(
+            resolve_schema_resource_vocab(
               self.registry,
-              target_res.schema,
+              target_res,
               self.format_assertion,
               default_vocab_config(self.format_assertion),
             ) {
@@ -691,25 +741,29 @@ fn Draft202012Validator::eval_schema_object(
             let full = resolve_uri_ref(active_res.canonical_uri, ref_str)
             match split_uri_fragment(full) {
               (_, Some(frag)) if frag.length() > 0 =>
-                for scope_res in dynamic_scope {
-                  match scope_res.dynamic_anchors.get(frag) {
-                    Some((dyn_schema, dyn_ptr)) => {
-                      target_res = scope_res
-                      target_schema = dyn_schema
-                      target_ptr = dyn_ptr
-                      break
+                match percent_decode_utf8(frag) {
+                  Ok(decoded_frag) =>
+                    for scope_res in dynamic_scope {
+                      match scope_res.dynamic_anchors.get(decoded_frag) {
+                        Some((dyn_schema, dyn_ptr)) => {
+                          target_res = scope_res
+                          target_schema = dyn_schema
+                          target_ptr = dyn_ptr
+                          break
+                        }
+                        None => ()
+                      }
                     }
-                    None => ()
-                  }
+                  Err(_) => ()
                 }
               _ => ()
             }
           }
 
           let target_vocab = match
-            resolve_resource_vocab(
+            resolve_schema_resource_vocab(
               self.registry,
-              target_res.schema,
+              target_res,
               self.format_assertion,
               default_vocab_config(self.format_assertion),
             ) {
@@ -1096,9 +1150,13 @@ fn Draft202012Validator::eval_schema_object(
             for pat_str, pat_schema in pat_map {
               let pat_ptr = append_pointer_segment(base_ptr, pat_str)
               for inst_key, inst_val in inst_map {
-                let matched = match ecma_regex_matches(pat_str, inst_key) {
-                  Ok(b) => b
-                  Err(msg) => return Err(Draft202012Error::InvalidRegex(msg))
+                let matched = match ecma_regex_eval(pat_str, inst_key) {
+                  EcmaMatched => true
+                  EcmaNoMatch => false
+                  EcmaSyntaxError(msg) =>
+                    return Err(Draft202012Error::InvalidRegex(msg))
+                  EcmaBudgetExceeded(msg) =>
+                    return Err(Draft202012Error::EvaluationLimit(msg))
                 }
                 if matched {
                   same_schema_matched_props[inst_key] = true
@@ -1616,9 +1674,9 @@ fn Draft202012Validator::eval_schema_object(
 
         match obj.get("pattern") {
           Some(String(pat)) =>
-            match ecma_regex_matches(pat, s) {
-              Ok(true) => ()
-              Ok(false) => {
+            match ecma_regex_eval(pat, s) {
+              EcmaMatched => ()
+              EcmaNoMatch => {
                 all_valid = false
                 errors.push({
                   instance_path,
@@ -1627,7 +1685,10 @@ fn Draft202012Validator::eval_schema_object(
                   message: "string does not match pattern '\{pat}'",
                 })
               }
-              Err(msg) => return Err(Draft202012Error::InvalidRegex(msg))
+              EcmaSyntaxError(msg) =>
+                return Err(Draft202012Error::InvalidRegex(msg))
+              EcmaBudgetExceeded(msg) =>
+                return Err(Draft202012Error::EvaluationLimit(msg))
             }
           _ => ()
         }

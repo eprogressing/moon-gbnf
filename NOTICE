@@ -4,12 +4,23 @@ Copyright 2026 eprogressing
 Original source code and documentation in this repository are licensed under
 the Apache License, Version 2.0 (see the LICENSE file in the root directory).
 
-This repository also includes adapted third-party GBNF grammar test fixtures
-derived from ggml-org/llama.cpp (https://github.com/ggml-org/llama.cpp,
-grammars/ directory). Those third-party grammar test fixtures remain licensed
-under their original MIT License and retain the copyright notice:
+This repository includes third-party materials under permissive OSI-approved
+licenses (complete verbatim license texts are distributed under licenses/ and
+documented in THIRD_PARTY_LICENSES.md):
 
-  Copyright (c) 2023-2026 The ggml authors
+1. ggml-org/llama.cpp GBNF grammar test fixtures
+   (https://github.com/ggml-org/llama.cpp, grammars/ directory)
+   License: MIT License (licenses/LICENSE-llama.cpp-MIT.txt)
+   Copyright (c) 2023-2026 The ggml authors
 
-The complete verbatim MIT License text and attribution details are included
-in licenses/LICENSE-llama.cpp-MIT.txt and THIRD_PARTY_LICENSES.md.
+2. json-schema-org/JSON-Schema-Test-Suite Draft 2020-12 test cases
+   (https://github.com/json-schema-org/JSON-Schema-Test-Suite, e2e/draft2020_12/)
+   License: MIT License (licenses/LICENSE-JSON-Schema-Test-Suite-MIT.txt)
+   Copyright (c) 2012 Julian Berman
+
+3. json-schema-org/json-schema-spec Draft 2020-12 standard meta-schema documents
+   (https://github.com/json-schema-org/json-schema-spec, 9 meta-schemas embedded
+   in draft2020_uri.mbt for offline zero-FFI metaschema resolution)
+   License: BSD-3-Clause (elected from BSD-3-Clause / AFL-3.0 dual license;
+   verbatim upstream LICENSE distributed in licenses/LICENSE-json-schema-spec-BSD3.txt)
+   Copyright (c) 2022 JSON Schema Specification Authors

@@ -1,6 +1,6 @@
 ///|
 /// Return the exact count of Unicode scalar values (code points) in `s`.
-pub fn unicode_codepoint_len(s : String) -> Int32 {
+fn unicode_codepoint_len(s : String) -> Int32 {
   let mut count = 0
   for _ in s {
     count += 1
@@ -99,26 +99,60 @@ fn fmt_is_valid_date(s : String) -> Bool {
 }
 
 ///|
+/// Shift a Gregorian calendar date `(year, month, day)` by `day_delta` (`-1`, `0`, or `+1`).
+fn fmt_shift_date(
+  year : Int32,
+  month : Int32,
+  day : Int32,
+  day_delta : Int32,
+) -> (Int32, Int32, Int32) {
+  if day_delta == 0 {
+    return (year, month, day)
+  }
+  if day_delta > 0 {
+    let max_d = fmt_days_in_month(year, month)
+    if day < max_d {
+      (year, month, day + 1)
+    } else if month < 12 {
+      (year, month + 1, 1)
+    } else {
+      (year + 1, 1, 1)
+    }
+  } else if day > 1 {
+    (year, month, day - 1)
+  } else if month > 1 {
+    let prev_m = month - 1
+    (year, prev_m, fmt_days_in_month(year, prev_m))
+  } else {
+    (year - 1, 12, 31)
+  }
+}
+
+///|
 /// Validate RFC 3339 `full-time` in `chars[start .. chars.length()]`.
-fn fmt_check_full_time(chars : Array[Char], start : Int32) -> Bool {
+/// Returns `Some((is_leap_second, utc_day_delta))` on success, `None` if invalid.
+fn fmt_parse_full_time_meta(
+  chars : Array[Char],
+  start : Int32,
+) -> (Bool, Int32)? {
   let len = chars.length()
   if start + 9 > len {
-    return false
+    return None
   }
   if chars[start + 2] != ':' || chars[start + 5] != ':' {
-    return false
+    return None
   }
   let hour = match fmt_parse_2digits(chars, start) {
     Some(h) => h
-    None => return false
+    None => return None
   }
   let minute = match fmt_parse_2digits(chars, start + 3) {
     Some(m) => m
-    None => return false
+    None => return None
   }
   let second = match fmt_parse_2digits(chars, start + 6) {
     Some(sec) => sec
-    None => return false
+    None => return None
   }
   if hour < 0 ||
     hour > 23 ||
@@ -126,7 +160,7 @@ fn fmt_check_full_time(chars : Array[Char], start : Int32) -> Bool {
     minute > 59 ||
     second < 0 ||
     second > 60 {
-    return false
+    return None
   }
   let mut i = start + 8
   // Optional fractional seconds: "." 1*DIGIT
@@ -137,52 +171,105 @@ fn fmt_check_full_time(chars : Array[Char], start : Int32) -> Bool {
       i += 1
     }
     if i == frac_start {
-      return false
+      return None
     }
   }
   if i >= len {
-    return false
+    return None
   }
   // Required time-offset: "Z" | "z" | ("+" | "-") HH ":" MM
   let offset_mins = if chars[i] == 'Z' || chars[i] == 'z' {
     if i + 1 != len {
-      return false
+      return None
     }
     0
   } else if chars[i] == '+' || chars[i] == '-' {
     let sign = if chars[i] == '+' { 1 } else { -1 }
     if i + 6 != len || chars[i + 3] != ':' {
-      return false
+      return None
     }
     let off_h = match fmt_parse_2digits(chars, i + 1) {
       Some(h) => h
-      None => return false
+      None => return None
     }
     let off_m = match fmt_parse_2digits(chars, i + 4) {
       Some(m) => m
-      None => return false
+      None => return None
     }
     if off_h < 0 || off_h > 23 || off_m < 0 || off_m > 59 {
-      return false
+      return None
     }
     sign * (off_h * 60 + off_m)
   } else {
-    return false
+    return None
+  }
+  let raw_utc_mins = hour * 60 + minute - offset_mins
+  let day_delta = if raw_utc_mins < 0 {
+    -1
+  } else if raw_utc_mins >= 1440 {
+    1
+  } else {
+    0
   }
   // Leap second 60 is valid ONLY when UTC-adjusted time is 23:59:60
   if second == 60 {
-    let utc_mins = ((hour * 60 + minute - offset_mins) % 1440 + 1440) % 1440
+    let utc_mins = (raw_utc_mins % 1440 + 1440) % 1440
     if utc_mins != 23 * 60 + 59 {
-      return false
+      return None
     }
+    return Some((true, day_delta))
   }
-  true
+  Some((false, day_delta))
 }
 
 ///|
 fn fmt_is_valid_time(s : String) -> Bool {
   let chars = s.to_array()
-  fmt_check_full_time(chars, 0)
+  fmt_parse_full_time_meta(chars, 0) is Some(_)
+}
+
+///|
+
+///|
+/// Official IERS / NIST UTC positive leap-second dates (1972-06-30 through 2016-12-31;
+/// no positive leap seconds have been announced by IERS Bulletin C since 2016-12-31).
+fn fmt_is_announced_utc_leap_second_date(
+  year : Int32,
+  month : Int32,
+  day : Int32,
+) -> Bool {
+  if month == 6 && day == 30 {
+    year == 1972 ||
+    year == 1981 ||
+    year == 1982 ||
+    year == 1983 ||
+    year == 1985 ||
+    year == 1992 ||
+    year == 1993 ||
+    year == 1994 ||
+    year == 1997 ||
+    year == 2012 ||
+    year == 2015
+  } else if month == 12 && day == 31 {
+    year == 1972 ||
+    year == 1973 ||
+    year == 1974 ||
+    year == 1975 ||
+    year == 1976 ||
+    year == 1977 ||
+    year == 1978 ||
+    year == 1979 ||
+    year == 1987 ||
+    year == 1989 ||
+    year == 1990 ||
+    year == 1995 ||
+    year == 1998 ||
+    year == 2005 ||
+    year == 2008 ||
+    year == 2016
+  } else {
+    false
+  }
 }
 
 ///|
@@ -197,7 +284,28 @@ fn fmt_is_valid_date_time(s : String) -> Bool {
   if chars[10] != 'T' && chars[10] != 't' {
     return false
   }
-  fmt_check_full_time(chars, 11)
+  match fmt_parse_full_time_meta(chars, 11) {
+    None => false
+    Some((false, _)) => true
+    Some((true, day_delta)) => {
+      // RFC 3339 §5.7 / IERS Bulletin C: positive leap seconds occur only at
+      // 23:59:60Z on officially announced UTC leap-second dates.
+      let year = match fmt_parse_4digits(chars, 0) {
+        Some(y) => y
+        None => return false
+      }
+      let month = match fmt_parse_2digits(chars, 5) {
+        Some(m) => m
+        None => return false
+      }
+      let day = match fmt_parse_2digits(chars, 8) {
+        Some(d) => d
+        None => return false
+      }
+      let (uy, um, ud) = fmt_shift_date(year, month, day, day_delta)
+      fmt_is_announced_utc_leap_second_date(uy, um, ud)
+    }
+  }
 }
 
 ///|
@@ -378,7 +486,7 @@ fn fmt_check_ipv4_slice(
 ///|
 fn fmt_is_valid_ipv4(s : String) -> Bool {
   let chars = s.to_array()
-  fmt_check_ipv4_slice(chars, 0, chars.length(), false)
+  fmt_check_ipv4_slice(chars, 0, chars.length(), true)
 }
 
 ///|
@@ -843,9 +951,9 @@ fn idna_is_disallowed(cp : Int32) -> Bool {
     return false
   }
   // General allowed non-ASCII: Letters, Marks, Decimal Digits
-  if ecma_is_unicode_letter(cp) ||
+  if ecma_match_unicode_prop(Letter, cp) ||
     idna_is_combining_mark(cp) ||
-    ecma_is_unicode_nd(cp) {
+    ecma_match_unicode_prop(DecimalDigit, cp) {
     return false
   }
   true

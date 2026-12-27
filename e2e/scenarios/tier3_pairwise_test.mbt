@@ -441,13 +441,20 @@ test "E4-T3-05 allOf with additionalProperties conflict vs outer closed and type
     "{\"allOf\": [{\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"integer\"}}, \"additionalProperties\": false}, {\"properties\": {\"b\": {\"type\": \"string\"}}, \"required\": [\"b\"]}]}",
   )
 
-  // Outer additionalProperties: false applies cleanly across merged allOf properties
+  // Draft 2020-12 §10.3.2.3: outer additionalProperties: false without sibling properties
+  // forbids properties declared inside allOf -> unsatisfiable.
+  assert_schema_unsupported(
+    "{\"allOf\": [{\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"integer\"}}, \"required\": [\"a\"]}, {\"properties\": {\"b\": {\"type\": \"string\"}}, \"required\": [\"b\"]}], \"additionalProperties\": false}",
+  )
+
+  // Valid Draft 2020-12 outer closed allOf declares allowed keys in sibling `properties`
   let outer_closed =
     #|{
     #|  "allOf": [
     #|    { "type": "object", "properties": { "a": { "type": "integer", "minimum": 1, "maximum": 9 } }, "required": ["a"] },
     #|    { "properties": { "b": { "type": "string", "pattern": "^[a-z]+$" } }, "required": ["b"] }
     #|  ],
+    #|  "properties": { "a": true, "b": true },
     #|  "additionalProperties": false
     #|}
   @harness.assert_schema_accepts(outer_closed, "{\"a\": 1, \"b\": \"ok\"}")
@@ -455,13 +462,14 @@ test "E4-T3-05 allOf with additionalProperties conflict vs outer closed and type
     outer_closed, "{\"a\": 1, \"b\": \"ok\", \"c\": 2}",
   )
 
-  // Outer typed additionalProperties applies to extra keys, while declared properties keep own schemas
+  // Valid Draft 2020-12 outer typed additionalProperties declares allowed keys in sibling `properties`
   let outer_typed =
     #|{
     #|  "allOf": [
     #|    { "type": "object", "properties": { "a": { "type": "integer", "minimum": 1, "maximum": 9 } }, "required": ["a"] },
     #|    { "properties": { "b": { "type": "string" } }, "required": ["b"] }
     #|  ],
+    #|  "properties": { "a": true, "b": true },
     #|  "additionalProperties": { "type": "integer", "minimum": 1, "maximum": 9 }
     #|}
   @harness.assert_schema_accepts(
@@ -516,6 +524,7 @@ test "E4-T3-06 compound M1 schema mask_vocab and allowed_token_ids on 32768 voca
     #|      "required": ["val"]
     #|    }
     #|  ],
+    #|  "properties": { "code": true, "val": true },
     #|  "additionalProperties": false
     #|}
   let cg = @harness.compile_schema_ok(schema)
@@ -741,6 +750,7 @@ test "E4-T3-09 large vocab 32768 65536 128000 mask_vocab allowed_token_ids and c
     #|      "required": ["count"]
     #|    }
     #|  ],
+    #|  "properties": { "tool": true, "count": true },
     #|  "additionalProperties": false
     #|}
   let cg_schema = @harness.compile_schema_ok(schema)

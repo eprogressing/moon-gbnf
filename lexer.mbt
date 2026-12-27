@@ -129,17 +129,27 @@ fn hex_value(c : Char) -> Int32? {
 }
 
 ///|
+
+///|
+let max_gbnf_quantifier : Int32 = 10_000
+
+///|
+fn is_valid_gbnf_scalar(cp : Int32) -> Bool {
+  cp >= 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)
+}
+
+///|
 fn Lexer::read_hex(
   self : Lexer,
   digits : Int32,
   err_span : Span,
 ) -> Result[Int32, ParseError] {
-  let mut val = 0
+  let mut val : Int64 = 0L
   for i = 0; i < digits; i = i + 1 {
     match self.advance() {
       Some(c) =>
         match hex_value(c) {
-          Some(d) => val = val * 16 + d
+          Some(d) => val = val * 16L + d.to_int64()
           None =>
             return Err({
               message: "Invalid hex digit '\{c}' in escape sequence",
@@ -153,7 +163,13 @@ fn Lexer::read_hex(
         })
     }
   }
-  Ok(val)
+  if val < 0L || val > 0x10FFFFL || !is_valid_gbnf_scalar(val.to_int()) {
+    return Err({
+      message: "Invalid Unicode scalar value U+\{val} in escape sequence (surrogates and values > U+10FFFF are forbidden)",
+      span: err_span,
+    })
+  }
+  Ok(val.to_int())
 }
 
 ///|
@@ -278,23 +294,42 @@ fn Lexer::read_char_class(
 }
 
 ///|
-fn Lexer::read_uint(self : Lexer) -> Int32? {
+fn Lexer::read_uint(
+  self : Lexer,
+  start_span : Span,
+) -> Result[Int32?, ParseError] {
   let mut has_digit = false
-  let mut val = 0
+  let mut val : Int64 = 0L
+  let limit = max_gbnf_quantifier.to_int64()
   while true {
     match self.peek() {
       Some(c) if c >= '0' && c <= '9' => {
         has_digit = true
-        val = val * 10 + (c.to_int() - '0'.to_int())
+        val = val * 10L + (c.to_int() - '0'.to_int()).to_int64()
         let _ = self.advance()
+        if val > limit {
+          // Consume remaining digits so error position is clear
+          while true {
+            match self.peek() {
+              Some(d) if d >= '0' && d <= '9' => {
+                let _ = self.advance()
+              }
+              _ => break
+            }
+          }
+          return Err({
+            message: "Repetition quantifier exceeds maximum supported bound (\{max_gbnf_quantifier})",
+            span: start_span,
+          })
+        }
       }
       _ => break
     }
   }
   if has_digit {
-    Some(val)
+    Ok(Some(val.to_int()))
   } else {
-    None
+    Ok(None)
   }
 }
 
@@ -304,13 +339,14 @@ fn Lexer::read_quantifier(
   start_span : Span,
 ) -> Result[Token, ParseError] {
   let _ = self.advance() // consume '{'
-  let min_val = match self.read_uint() {
-    Some(n) => n
-    None =>
+  let min_val = match self.read_uint(start_span) {
+    Ok(Some(n)) => n
+    Ok(None) =>
       return Err({
         message: "Expected non-negative integer in repetition quantifier",
         span: start_span,
       })
+    Err(e) => return Err(e)
   }
   match self.peek() {
     Some('}') => {
@@ -325,8 +361,8 @@ fn Lexer::read_quantifier(
           Ok({ kind: Quant(min_val, None), span: start_span, })
         }
         _ =>
-          match self.read_uint() {
-            Some(max_val) => {
+          match self.read_uint(start_span) {
+            Ok(Some(max_val)) => {
               if max_val < min_val {
                 return Err({
                   message: "Repetition max cannot be smaller than min",
@@ -345,11 +381,12 @@ fn Lexer::read_quantifier(
                   })
               }
             }
-            None =>
+            Ok(None) =>
               Err({
                 message: "Expected integer or '}' after ',' in quantifier",
                 span: start_span,
               })
+            Err(e) => Err(e)
           }
       }
     }

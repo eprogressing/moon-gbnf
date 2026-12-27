@@ -25,7 +25,7 @@ test "draft2020_validator: boolean schemas and basic API" {
   assert_eq(one_shot_fail.valid, false)
 
   let v_int = @moon-gbnf.Draft202012Validator::new("{\"type\":\"integer\"}").unwrap()
-  let exact_val = @moon-gbnf.parse_json_exact("1e3").unwrap()
+  let exact_val = @json.parse("1e3", preserve_number_repr=true)
   assert_eq(v_int.validate_json(exact_val).unwrap().valid, true)
 }
 
@@ -56,9 +56,9 @@ test "draft2020_validator: error variants and diagnostics" {
   }
   let v_cycle = @moon-gbnf.Draft202012Validator::new("{\"$ref\":\"#\"}").unwrap()
   match v_cycle.validate("1") {
-    Err(@moon-gbnf.Draft202012Error::InvalidSchema(msg)) =>
+    Err(@moon-gbnf.Draft202012Error::EvaluationLimit(msg)) =>
       assert_true(msg.contains("depth"))
-    _ => fail("expected depth InvalidSchema")
+    _ => fail("expected depth EvaluationLimit")
   }
   assert_true(
     Show::to_string(@moon-gbnf.Draft202012Error::InvalidJson("x")).contains(

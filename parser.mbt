@@ -1,13 +1,18 @@
 ///|
+/// Maximum group nesting depth permitted by the GBNF parser to prevent stack overflow.
+let max_parse_depth : Int32 = 256
+
+///|
 /// Recursive-descent parser for GBNF grammars.
 priv struct Parser {
   tokens : Array[Token]
   mut pos : Int32
+  mut depth : Int32
 }
 
 ///|
 fn Parser::new(tokens : Array[Token]) -> Parser {
-  { tokens, pos: 0, }
+  { tokens, pos: 0, depth: 0, }
 }
 
 ///|
@@ -222,21 +227,51 @@ fn Parser::parse_quantified(self : Parser) -> Result[Expr, ParseError] {
     Ok(e) => e
     Err(e) => return Err(e)
   }
+  let mut postfix_depth : Int32 = 0
   while true {
-    match self.peek().kind {
+    let tok = self.peek()
+    match tok.kind {
       Star => {
+        postfix_depth += 1
+        if self.depth + postfix_depth > max_parse_depth {
+          return Err({
+            message: "Maximum expression nesting depth (\{max_parse_depth}) exceeded",
+            span: tok.span,
+          })
+        }
         let _ = self.advance()
         expr = Repeat(expr, 0, None)
       }
       Plus => {
+        postfix_depth += 1
+        if self.depth + postfix_depth > max_parse_depth {
+          return Err({
+            message: "Maximum expression nesting depth (\{max_parse_depth}) exceeded",
+            span: tok.span,
+          })
+        }
         let _ = self.advance()
         expr = Repeat(expr, 1, None)
       }
       Question => {
+        postfix_depth += 1
+        if self.depth + postfix_depth > max_parse_depth {
+          return Err({
+            message: "Maximum expression nesting depth (\{max_parse_depth}) exceeded",
+            span: tok.span,
+          })
+        }
         let _ = self.advance()
         expr = Repeat(expr, 0, Some(1))
       }
       Quant(min_v, max_v) => {
+        postfix_depth += 1
+        if self.depth + postfix_depth > max_parse_depth {
+          return Err({
+            message: "Maximum expression nesting depth (\{max_parse_depth}) exceeded",
+            span: tok.span,
+          })
+        }
         let _ = self.advance()
         expr = Repeat(expr, min_v, max_v)
       }
@@ -267,11 +302,24 @@ fn Parser::parse_atom(self : Parser) -> Result[Expr, ParseError] {
       Ok(AnyChar)
     }
     LParen => {
+      if self.depth >= max_parse_depth {
+        return Err({
+          message: "Maximum group nesting depth (\{max_parse_depth}) exceeded",
+          span: tok.span,
+        })
+      }
       let _ = self.advance()
+      self.depth += 1
       self.skip_newlines()
       let inner = match self.parse_alt(true) {
-        Ok(e) => e
-        Err(e) => return Err(e)
+        Ok(e) => {
+          self.depth -= 1
+          e
+        }
+        Err(e) => {
+          self.depth -= 1
+          return Err(e)
+        }
       }
       self.skip_newlines()
       match self.peek().kind {

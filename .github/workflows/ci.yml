@@ -7,7 +7,38 @@ on:
     branches: [ main ]
 
 jobs:
-  test:
+  check-and-test:
+    name: check & test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install MoonBit toolchain (moonc >= 1.0.0-rc3)
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
+
+      - name: Print MoonBit Version
+        run: moon version --all
+
+      - name: Format, Static Check & Interface Parity
+        run: |
+          moon fmt --check
+          moon check --target all --warn-list "+missing_doc" --deny-warn
+          moon info
+          git diff --exit-code -- '*.mbti'
+
+      - name: Run Multi-Target Unit & Doc Tests (Debug)
+        run: moon test --target all
+
+      - name: Run Multi-Target Unit & Doc Tests (Release)
+        run: moon test --target all --release
+
+  conformance-e2e-and-playground:
+    name: conformance, E2E, Playground & packaging (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -18,49 +49,55 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Install MoonBit
-        run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
-          echo "$HOME/.moon/bin" >> $GITHUB_PATH
+      - name: Install MoonBit toolchain (moonc >= 1.0.0-rc3)
+        uses: moonbit-community/setup-moonbit@04293a8a813bfd4b6c2fce22701b52ae1050d100
 
-      - name: Format & Static Check
-        run: |
-          moon version
-          moon fmt --check
-          moon check --target all --warn-list "+missing_doc" --deny-warn
+      - name: Print MoonBit Version
+        run: moon version --all
 
-      - name: Run Multi-Target Tests
-        run: |
-          moon test --target wasm-gc
-          moon test --target native
-          moon test --target js
-
-      - name: Run Official JSON-Schema-Test-Suite (Draft 2020-12)
+      - name: Run Official JSON-Schema-Test-Suite (Draft 2020-12 — All 4 Backends × 3 Paths)
         run: |
           cd e2e
+          moon check --target all --deny-warn
+          moon info
+          git diff --exit-code -- '*.mbti'
+          moon test draft2020_12 --target wasm
           moon test draft2020_12 --target wasm-gc
           moon test draft2020_12 --target native
           moon test draft2020_12 --target js
 
-      - name: Build JS Target & Verify Playground
+      - name: Run Full E2E Package & 161-Case Opaque-Box Suite
         run: |
-          moon build --target js
+          cd e2e
+          moon test core platform scenarios harness --target wasm-gc
+          moon test core platform scenarios harness --target native
+          cd ..
+          node e2e/run_e2e.mjs --target native
+
+      - name: Build All Targets & Verify Playground (5 Suites incl. Mandatory Chromium CDP)
+        run: |
+          moon build --target all
           moon build --target js --release
           node web/build.mjs --no-build --stage _build/pages
-          node web/verify_playground.mjs
+          node web/verify_playground.mjs --require-browser
 
-      - name: Run CLI & Benchmark Suite
+      - name: Run CLI Examples & Benchmark Suite
         run: |
           moon run cmd
           moon run cmd -- --help
-          moon run cmd -- validate 'root ::= "ok" [0-9]+'
-          moon run cmd -- schema '{"type":"object","properties":{"n":{"type":"integer","minimum":1,"maximum":9}},"required":["n"],"additionalProperties":false}'
-          moon run cmd -- validate-json '{"type":"array","uniqueItems":true}' '[1,2,3]'
-          moon run cmd -- decode 'root ::= "{\"ok\":" ("true" | "false") "}"' '{"ok":true}'
-          moon run cmd -- decode --schema '{"type":"array","uniqueItems":true}' '[1,2,3]'
-          moon run cmd -- mask 'root ::= "ab"' "a" '["<eos>","a","b"]'
-          moon run cmd -- mask --schema '{"type":"array","uniqueItems":true}' '[1,' '["<eos>","1]","2]"]'
+          moon run cmd -- validate "$(cat examples/grammar.gbnf)"
+          moon run cmd -- schema "$(cat examples/tool_calling.schema.json)"
+          moon run cmd -- validate-json "$(cat examples/draft2020_unique_array.schema.json)" '[0.25,0.5,1.25]'
+          moon run cmd -- decode --schema "$(cat examples/tool_calling.schema.json)" '{"query":"moonbit","tool":"search"}'
+          moon run cmd -- mask --schema "$(cat examples/draft2020_unique_array.schema.json)" '[0.25,' '["<eos>","0.25]","0.3]","0.5]","1.25]"]' --eos 0
           moon run bench --target native --release
 
-      - name: Check Package Listing
-        run: moon package --list
+      - name: Check Package Archive Hygiene
+        run: |
+          pkg_list=$(moon package --list)
+          echo "$pkg_list"
+          if echo "$pkg_list" | grep -E '^(e2e/|web/|bench/|playground_bridge/|RELEASE\.md)'; then
+            echo "ERROR: excluded files leaked into moon package archive!"
+            exit 1
+          fi
+          moon package

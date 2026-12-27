@@ -352,6 +352,7 @@ test "E3-F7-T1-01 repeated multi-rule GBNF and complex JSON Schema compilation d
     #|      "required": ["score"]
     #|    }
     #|  ],
+    #|  "properties": { "code": true, "score": true },
     #|  "additionalProperties": false
     #|}
   let valid_gbnf = "{\"op\": \"add\", \"args\": [1, -2, 30]}"

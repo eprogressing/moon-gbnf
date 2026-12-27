@@ -7,21 +7,90 @@ let ecma_max_steps : Int32 = 200_000
 let ecma_max_depth : Int32 = 128
 
 ///|
+/// Maximum live runtime call frames allowed during complex regex backtracking (prevents JS/WASM stack overflow).
+let ecma_max_live_frames : Int32 = 280
+
+///|
 priv enum EcmaUnicodeProp {
   Letter
+  CasedLetter
   UppercaseLetter
   LowercaseLetter
-  DecimalDigit
-  Number
+  TitlecaseLetter
+  ModifierLetter
+  OtherLetter
   Mark
+  NonspacingMark
+  SpacingMark
+  EnclosingMark
+  Number
+  DecimalDigit
+  LetterNumber
+  OtherNumber
   Punctuation
+  ConnectorPunctuation
+  DashPunctuation
+  OpenPunctuation
+  ClosePunctuation
+  InitialPunctuation
+  FinalPunctuation
+  OtherPunctuation
   Symbol
+  MathSymbol
+  CurrencySymbol
+  ModifierSymbol
+  OtherSymbol
   Separator
+  SpaceSeparator
+  LineSeparator
+  ParagraphSeparator
   Other
+  Control
+  Format
+  PrivateUse
+  Unassigned
   Ascii
   AsciiHexDigit
   WhiteSpace
   Alphabetic
+  IdStart
+  IdContinue
+  HexDigit
+  Lowercase
+  Uppercase
+  DefaultIgnorable
+  Dash
+  QuotationMark
+  Math
+  Emoji
+  EmojiPresentation
+  ExtendedPictographic
+  ScriptLatin
+  ScriptGreek
+  ScriptCyrillic
+  ScriptHan
+  ScriptHiragana
+  ScriptKatakana
+  ScriptArabic
+  ScriptHebrew
+  ScriptDevanagari
+  ScriptHangul
+  ScriptThai
+  ScriptCommon
+  ScriptInherited
+  ScriptExtLatin
+  ScriptExtGreek
+  ScriptExtCyrillic
+  ScriptExtHan
+  ScriptExtHiragana
+  ScriptExtKatakana
+  ScriptExtArabic
+  ScriptExtHebrew
+  ScriptExtDevanagari
+  ScriptExtHangul
+  ScriptExtThai
+  ScriptExtCommon
+  ScriptExtInherited
 }
 
 ///|
@@ -195,257 +264,169 @@ fn ecma_is_space(cp : Int32) -> Bool {
 }
 
 ///|
-fn ecma_is_unicode_nd(cp : Int32) -> Bool {
-  (cp >= 0x0030 && cp <= 0x0039) ||
-  (cp >= 0x0660 && cp <= 0x0669) ||
-  (cp >= 0x06F0 && cp <= 0x06F9) ||
-  (cp >= 0x07C0 && cp <= 0x07C9) ||
-  (cp >= 0x0966 && cp <= 0x096F) ||
-  (cp >= 0x09E6 && cp <= 0x09EF) ||
-  (cp >= 0x0A66 && cp <= 0x0A6F) ||
-  (cp >= 0x0AE6 && cp <= 0x0AEF) ||
-  (cp >= 0x0B66 && cp <= 0x0B6F) ||
-  (cp >= 0x0BE6 && cp <= 0x0BEF) ||
-  (cp >= 0x0C66 && cp <= 0x0C6F) ||
-  (cp >= 0x0CE6 && cp <= 0x0CEF) ||
-  (cp >= 0x0D66 && cp <= 0x0D6F) ||
-  (cp >= 0x0DE6 && cp <= 0x0DEF) ||
-  (cp >= 0x0E50 && cp <= 0x0E59) ||
-  (cp >= 0x0ED0 && cp <= 0x0ED9) ||
-  (cp >= 0x0F20 && cp <= 0x0F29) ||
-  (cp >= 0x1040 && cp <= 0x1049) ||
-  (cp >= 0x1090 && cp <= 0x1099) ||
-  (cp >= 0x17E0 && cp <= 0x17E9) ||
-  (cp >= 0x1810 && cp <= 0x1819) ||
-  (cp >= 0x1946 && cp <= 0x194F) ||
-  (cp >= 0x19D0 && cp <= 0x19D9) ||
-  (cp >= 0x1A80 && cp <= 0x1A89) ||
-  (cp >= 0x1A90 && cp <= 0x1A99) ||
-  (cp >= 0x1B50 && cp <= 0x1B59) ||
-  (cp >= 0x1BB0 && cp <= 0x1BB9) ||
-  (cp >= 0x1C40 && cp <= 0x1C49) ||
-  (cp >= 0x1C50 && cp <= 0x1C59) ||
-  (cp >= 0xA620 && cp <= 0xA629) ||
-  (cp >= 0xA8D0 && cp <= 0xA8D9) ||
-  (cp >= 0xA900 && cp <= 0xA909) ||
-  (cp >= 0xA9D0 && cp <= 0xA9D9) ||
-  (cp >= 0xA9F0 && cp <= 0xA9F9) ||
-  (cp >= 0xAA50 && cp <= 0xAA59) ||
-  (cp >= 0xABF0 && cp <= 0xABF9) ||
-  (cp >= 0xFF10 && cp <= 0xFF19) ||
-  (cp >= 0x104A0 && cp <= 0x104A9) ||
-  (cp >= 0x11066 && cp <= 0x1106F) ||
-  (cp >= 0x1D7CE && cp <= 0x1D7FF)
-}
-
-///|
-fn ecma_is_unicode_upper(cp : Int32) -> Bool {
-  (cp >= 0x0041 && cp <= 0x005A) ||
-  (cp >= 0x00C0 && cp <= 0x00D6) ||
-  (cp >= 0x00D8 && cp <= 0x00DE) ||
-  (cp >= 0x0391 && cp <= 0x03A1) ||
-  (cp >= 0x03A3 && cp <= 0x03AB) ||
-  (cp >= 0x0400 && cp <= 0x042F) ||
-  (cp >= 0xFF21 && cp <= 0xFF3A)
-}
-
-///|
-fn ecma_is_unicode_lower(cp : Int32) -> Bool {
-  (cp >= 0x0061 && cp <= 0x007A) ||
-  cp == 0x00B5 ||
-  (cp >= 0x00DF && cp <= 0x00F6) ||
-  (cp >= 0x00F8 && cp <= 0x00FF) ||
-  (cp >= 0x03B1 && cp <= 0x03C9) ||
-  (cp >= 0x0430 && cp <= 0x045F) ||
-  (cp >= 0xFF41 && cp <= 0xFF5A)
-}
-
-///|
-fn ecma_is_unicode_letter(cp : Int32) -> Bool {
-  (cp >= 0x0041 && cp <= 0x005A) ||
-  (cp >= 0x0061 && cp <= 0x007A) ||
-  cp == 0x00AA ||
-  cp == 0x00B5 ||
-  cp == 0x00BA ||
-  (cp >= 0x00C0 && cp <= 0x00D6) ||
-  (cp >= 0x00D8 && cp <= 0x00F6) ||
-  (cp >= 0x00F8 && cp <= 0x02C1) ||
-  (cp >= 0x02C6 && cp <= 0x02D1) ||
-  (cp >= 0x02E0 && cp <= 0x02E4) ||
-  cp == 0x02EC ||
-  cp == 0x02EE ||
-  (cp >= 0x0370 && cp <= 0x0374) ||
-  (cp >= 0x0376 && cp <= 0x0377) ||
-  (cp >= 0x037A && cp <= 0x037D) ||
-  cp == 0x037F ||
-  cp == 0x0386 ||
-  (cp >= 0x0388 && cp <= 0x038A) ||
-  cp == 0x038C ||
-  (cp >= 0x038E && cp <= 0x03A1) ||
-  (cp >= 0x03A3 && cp <= 0x03F5) ||
-  (cp >= 0x03F7 && cp <= 0x0481) ||
-  (cp >= 0x048A && cp <= 0x052F) ||
-  (cp >= 0x0531 && cp <= 0x0556) ||
-  cp == 0x0559 ||
-  (cp >= 0x0560 && cp <= 0x0588) ||
-  (cp >= 0x05D0 && cp <= 0x05EA) ||
-  (cp >= 0x05EF && cp <= 0x05F2) ||
-  (cp >= 0x0620 && cp <= 0x064A) ||
-  (cp >= 0x066E && cp <= 0x066F) ||
-  (cp >= 0x0671 && cp <= 0x06D3) ||
-  cp == 0x06D5 ||
-  (cp >= 0x06E5 && cp <= 0x06E6) ||
-  (cp >= 0x06EE && cp <= 0x06EF) ||
-  (cp >= 0x06FA && cp <= 0x06FC) ||
-  cp == 0x06FF ||
-  (cp >= 0x0710 && cp <= 0x072F) ||
-  (cp >= 0x074D && cp <= 0x07A5) ||
-  (cp >= 0x07CA && cp <= 0x07EA) ||
-  (cp >= 0x0904 && cp <= 0x0939) ||
-  (cp >= 0x0958 && cp <= 0x0961) ||
-  (cp >= 0x0985 && cp <= 0x09B9) ||
-  (cp >= 0x0E01 && cp <= 0x0E30) ||
-  (cp >= 0x0E81 && cp <= 0x0EAE) ||
-  (cp >= 0x10A0 && cp <= 0x10FF) ||
-  (cp >= 0x1100 && cp <= 0x1248) ||
-  (cp >= 0x1E00 && cp <= 0x1EFF) ||
-  (cp >= 0x1F00 && cp <= 0x1FFF) ||
-  (cp >= 0x3041 && cp <= 0x3096) ||
-  (cp >= 0x309D && cp <= 0x309F) ||
-  (cp >= 0x30A1 && cp <= 0x30FA) ||
-  (cp >= 0x30FC && cp <= 0x30FF) ||
-  (cp >= 0x3105 && cp <= 0x312F) ||
-  (cp >= 0x3131 && cp <= 0x318E) ||
-  (cp >= 0x3400 && cp <= 0x4DBF) ||
-  (cp >= 0x4E00 && cp <= 0x9FFF) ||
-  (cp >= 0xAC00 && cp <= 0xD7A3) ||
-  (cp >= 0xF900 && cp <= 0xFAFF) ||
-  (cp >= 0xFF21 && cp <= 0xFF3A) ||
-  (cp >= 0xFF41 && cp <= 0xFF5A) ||
-  (cp >= 0xFF66 && cp <= 0xFFBE) ||
-  (cp >= 0x10000 && cp <= 0x103FF) ||
-  (cp >= 0x20000 && cp <= 0x2EBEF)
-}
-
-///|
-fn ecma_is_unicode_mark(cp : Int32) -> Bool {
-  (cp >= 0x0300 && cp <= 0x036F) ||
-  (cp >= 0x0483 && cp <= 0x0489) ||
-  (cp >= 0x0591 && cp <= 0x05BD) ||
-  (cp >= 0x064B && cp <= 0x065F) ||
-  (cp >= 0x0900 && cp <= 0x0903) ||
-  (cp >= 0x093A && cp <= 0x094F) ||
-  (cp >= 0x1AB0 && cp <= 0x1AFF) ||
-  (cp >= 0x1DC0 && cp <= 0x1DFF) ||
-  (cp >= 0x20D0 && cp <= 0x20FF) ||
-  (cp >= 0x302A && cp <= 0x302F) ||
-  (cp >= 0xFE00 && cp <= 0xFE0F) ||
-  (cp >= 0xFE20 && cp <= 0xFE2F)
-}
-
-///|
-fn ecma_is_unicode_punct(cp : Int32) -> Bool {
-  (cp >= 0x21 && cp <= 0x23) ||
-  (cp >= 0x25 && cp <= 0x2A) ||
-  (cp >= 0x2C && cp <= 0x2F) ||
-  (cp >= 0x3A && cp <= 0x3B) ||
-  (cp >= 0x3F && cp <= 0x40) ||
-  (cp >= 0x5B && cp <= 0x5D) ||
-  cp == 0x5F ||
-  cp == 0x7B ||
-  cp == 0x7D ||
-  cp == 0xA1 ||
-  cp == 0xA7 ||
-  cp == 0xAB ||
-  cp == 0xB6 ||
-  cp == 0xB7 ||
-  cp == 0xBB ||
-  cp == 0xBF ||
-  (cp >= 0x2010 && cp <= 0x2027) ||
-  (cp >= 0x2030 && cp <= 0x205E) ||
-  (cp >= 0x3001 && cp <= 0x3003) ||
-  (cp >= 0x3008 && cp <= 0x3011) ||
-  (cp >= 0x3014 && cp <= 0x301F) ||
-  cp == 0x30FB
-}
-
-///|
-fn ecma_is_unicode_symbol(cp : Int32) -> Bool {
-  cp == 0x24 ||
-  cp == 0x2B ||
-  (cp >= 0x3C && cp <= 0x3E) ||
-  cp == 0x5E ||
-  cp == 0x60 ||
-  cp == 0x7C ||
-  cp == 0x7E ||
-  (cp >= 0xA2 && cp <= 0xA6) ||
-  (cp >= 0xA8 && cp <= 0xA9) ||
-  cp == 0xAC ||
-  (cp >= 0xAE && cp <= 0xB1) ||
-  cp == 0xB4 ||
-  cp == 0xB8 ||
-  cp == 0xD7 ||
-  cp == 0xF7 ||
-  (cp >= 0x2190 && cp <= 0x27BF) ||
-  (cp >= 0x1F300 && cp <= 0x1FAFF)
-}
-
-///|
-fn ecma_is_unicode_sep(cp : Int32) -> Bool {
-  cp == 0x20 ||
-  cp == 0xA0 ||
-  cp == 0x1680 ||
-  (cp >= 0x2000 && cp <= 0x200A) ||
-  cp == 0x2028 ||
-  cp == 0x2029 ||
-  cp == 0x202F ||
-  cp == 0x205F ||
-  cp == 0x3000
-}
-
-///|
-fn ecma_is_unicode_other(cp : Int32) -> Bool {
-  (cp >= 0x00 && cp <= 0x1F) ||
-  (cp >= 0x7F && cp <= 0x9F) ||
-  cp == 0xAD ||
-  (cp >= 0x200B && cp <= 0x200F) ||
-  (cp >= 0x202A && cp <= 0x202E) ||
-  (cp >= 0x2060 && cp <= 0x206F) ||
-  cp == 0xFEFF ||
-  (cp >= 0xE000 && cp <= 0xF8FF) ||
-  (cp >= 0xF0000 && cp <= 0x10FFFF)
-}
-
-///|
 fn ecma_match_unicode_prop(prop : EcmaUnicodeProp, cp : Int32) -> Bool {
   match prop {
-    Letter => ecma_is_unicode_letter(cp)
-    UppercaseLetter => ecma_is_unicode_upper(cp)
-    LowercaseLetter => ecma_is_unicode_lower(cp)
-    DecimalDigit => ecma_is_unicode_nd(cp)
+    Letter =>
+      unicode_ranges_contains(ucd_gc_lu, cp) ||
+      unicode_ranges_contains(ucd_gc_ll, cp) ||
+      unicode_ranges_contains(ucd_gc_lt, cp) ||
+      unicode_ranges_contains(ucd_gc_lm, cp) ||
+      unicode_ranges_contains(ucd_gc_lo, cp)
+    CasedLetter =>
+      unicode_ranges_contains(ucd_gc_lu, cp) ||
+      unicode_ranges_contains(ucd_gc_ll, cp) ||
+      unicode_ranges_contains(ucd_gc_lt, cp)
+    UppercaseLetter => unicode_ranges_contains(ucd_gc_lu, cp)
+    LowercaseLetter => unicode_ranges_contains(ucd_gc_ll, cp)
+    TitlecaseLetter => unicode_ranges_contains(ucd_gc_lt, cp)
+    ModifierLetter => unicode_ranges_contains(ucd_gc_lm, cp)
+    OtherLetter => unicode_ranges_contains(ucd_gc_lo, cp)
+    Mark =>
+      unicode_ranges_contains(ucd_gc_mn, cp) ||
+      unicode_ranges_contains(ucd_gc_mc, cp) ||
+      unicode_ranges_contains(ucd_gc_me, cp)
+    NonspacingMark => unicode_ranges_contains(ucd_gc_mn, cp)
+    SpacingMark => unicode_ranges_contains(ucd_gc_mc, cp)
+    EnclosingMark => unicode_ranges_contains(ucd_gc_me, cp)
     Number =>
-      ecma_is_unicode_nd(cp) ||
-      (cp >= 0xB2 && cp <= 0xB3) ||
-      cp == 0xB9 ||
-      (cp >= 0xBC && cp <= 0xBE) ||
-      (cp >= 0x2150 && cp <= 0x2189)
-    Mark => ecma_is_unicode_mark(cp)
-    Punctuation => ecma_is_unicode_punct(cp)
-    Symbol => ecma_is_unicode_symbol(cp)
-    Separator => ecma_is_unicode_sep(cp)
-    Other => ecma_is_unicode_other(cp)
+      unicode_ranges_contains(ucd_gc_nd, cp) ||
+      unicode_ranges_contains(ucd_gc_nl, cp) ||
+      unicode_ranges_contains(ucd_gc_no, cp)
+    DecimalDigit => unicode_ranges_contains(ucd_gc_nd, cp)
+    LetterNumber => unicode_ranges_contains(ucd_gc_nl, cp)
+    OtherNumber => unicode_ranges_contains(ucd_gc_no, cp)
+    Punctuation =>
+      unicode_ranges_contains(ucd_gc_pc, cp) ||
+      unicode_ranges_contains(ucd_gc_pd, cp) ||
+      unicode_ranges_contains(ucd_gc_ps, cp) ||
+      unicode_ranges_contains(ucd_gc_pe, cp) ||
+      unicode_ranges_contains(ucd_gc_pi, cp) ||
+      unicode_ranges_contains(ucd_gc_pf, cp) ||
+      unicode_ranges_contains(ucd_gc_po, cp)
+    ConnectorPunctuation => unicode_ranges_contains(ucd_gc_pc, cp)
+    DashPunctuation => unicode_ranges_contains(ucd_gc_pd, cp)
+    OpenPunctuation => unicode_ranges_contains(ucd_gc_ps, cp)
+    ClosePunctuation => unicode_ranges_contains(ucd_gc_pe, cp)
+    InitialPunctuation => unicode_ranges_contains(ucd_gc_pi, cp)
+    FinalPunctuation => unicode_ranges_contains(ucd_gc_pf, cp)
+    OtherPunctuation => unicode_ranges_contains(ucd_gc_po, cp)
+    Symbol =>
+      unicode_ranges_contains(ucd_gc_sm, cp) ||
+      unicode_ranges_contains(ucd_gc_sc, cp) ||
+      unicode_ranges_contains(ucd_gc_sk, cp) ||
+      unicode_ranges_contains(ucd_gc_so, cp)
+    MathSymbol => unicode_ranges_contains(ucd_gc_sm, cp)
+    CurrencySymbol => unicode_ranges_contains(ucd_gc_sc, cp)
+    ModifierSymbol => unicode_ranges_contains(ucd_gc_sk, cp)
+    OtherSymbol => unicode_ranges_contains(ucd_gc_so, cp)
+    Separator =>
+      unicode_ranges_contains(ucd_gc_zs, cp) ||
+      unicode_ranges_contains(ucd_gc_zl, cp) ||
+      unicode_ranges_contains(ucd_gc_zp, cp)
+    SpaceSeparator => unicode_ranges_contains(ucd_gc_zs, cp)
+    LineSeparator => unicode_ranges_contains(ucd_gc_zl, cp)
+    ParagraphSeparator => unicode_ranges_contains(ucd_gc_zp, cp)
+    Other =>
+      unicode_ranges_contains(ucd_gc_cc, cp) ||
+      unicode_ranges_contains(ucd_gc_cf, cp) ||
+      unicode_ranges_contains(ucd_gc_co, cp) ||
+      unicode_ranges_contains(ucd_gc_cn, cp)
+    Control => unicode_ranges_contains(ucd_gc_cc, cp)
+    Format => unicode_ranges_contains(ucd_gc_cf, cp)
+    PrivateUse => unicode_ranges_contains(ucd_gc_co, cp)
+    Unassigned => unicode_ranges_contains(ucd_gc_cn, cp)
     Ascii => cp >= 0 && cp <= 0x7F
     AsciiHexDigit =>
       (cp >= 0x30 && cp <= 0x39) ||
       (cp >= 0x41 && cp <= 0x46) ||
       (cp >= 0x61 && cp <= 0x66)
-    WhiteSpace => ecma_is_space(cp) || cp == 0x85
-    Alphabetic => ecma_is_unicode_letter(cp)
+    WhiteSpace => unicode_ranges_contains(ucd_bin_white_space, cp)
+    Alphabetic => unicode_ranges_contains(ucd_bin_alphabetic, cp)
+    IdStart => unicode_ranges_contains(ucd_bin_id_start, cp)
+    IdContinue => unicode_ranges_contains(ucd_bin_id_continue, cp)
+    HexDigit => unicode_ranges_contains(ucd_bin_hex_digit, cp)
+    Lowercase => unicode_ranges_contains(ucd_bin_lowercase, cp)
+    Uppercase => unicode_ranges_contains(ucd_bin_uppercase, cp)
+    DefaultIgnorable => unicode_ranges_contains(ucd_bin_default_ignorable, cp)
+    Dash => unicode_ranges_contains(ucd_bin_dash, cp)
+    QuotationMark => unicode_ranges_contains(ucd_bin_quotation_mark, cp)
+    Math => unicode_ranges_contains(ucd_bin_math, cp)
+    Emoji => unicode_ranges_contains(ucd_bin_emoji, cp)
+    EmojiPresentation => unicode_ranges_contains(ucd_bin_emoji_presentation, cp)
+    ExtendedPictographic =>
+      unicode_ranges_contains(ucd_bin_extended_pictographic, cp)
+    ScriptLatin => unicode_ranges_contains(ucd_sc_latin, cp)
+    ScriptGreek => unicode_ranges_contains(ucd_sc_greek, cp)
+    ScriptCyrillic => unicode_ranges_contains(ucd_sc_cyrillic, cp)
+    ScriptHan => unicode_ranges_contains(ucd_sc_han, cp)
+    ScriptHiragana => unicode_ranges_contains(ucd_sc_hiragana, cp)
+    ScriptKatakana => unicode_ranges_contains(ucd_sc_katakana, cp)
+    ScriptArabic => unicode_ranges_contains(ucd_sc_arabic, cp)
+    ScriptHebrew => unicode_ranges_contains(ucd_sc_hebrew, cp)
+    ScriptDevanagari => unicode_ranges_contains(ucd_sc_devanagari, cp)
+    ScriptHangul => unicode_ranges_contains(ucd_sc_hangul, cp)
+    ScriptThai => unicode_ranges_contains(ucd_sc_thai, cp)
+    ScriptCommon => unicode_ranges_contains(ucd_sc_common, cp)
+    ScriptInherited => unicode_ranges_contains(ucd_sc_inherited, cp)
+    ScriptExtLatin => unicode_ranges_contains(ucd_scx_latin, cp)
+    ScriptExtGreek => unicode_ranges_contains(ucd_scx_greek, cp)
+    ScriptExtCyrillic => unicode_ranges_contains(ucd_scx_cyrillic, cp)
+    ScriptExtHan => unicode_ranges_contains(ucd_scx_han, cp)
+    ScriptExtHiragana => unicode_ranges_contains(ucd_scx_hiragana, cp)
+    ScriptExtKatakana => unicode_ranges_contains(ucd_scx_katakana, cp)
+    ScriptExtArabic => unicode_ranges_contains(ucd_scx_arabic, cp)
+    ScriptExtHebrew => unicode_ranges_contains(ucd_scx_hebrew, cp)
+    ScriptExtDevanagari => unicode_ranges_contains(ucd_scx_devanagari, cp)
+    ScriptExtHangul => unicode_ranges_contains(ucd_scx_hangul, cp)
+    ScriptExtThai => unicode_ranges_contains(ucd_scx_thai, cp)
+    ScriptExtCommon => unicode_ranges_contains(ucd_scx_common, cp)
+    ScriptExtInherited => unicode_ranges_contains(ucd_scx_inherited, cp)
   }
 }
 
 ///|
 fn ecma_parse_prop_name(raw : String) -> EcmaUnicodeProp? {
+  // Handle Script= / sc= separately from Script_Extensions= / scx=
+  if raw.has_prefix("Script=") || raw.has_prefix("sc=") {
+    let eq_idx = if raw.has_prefix("Script=") { 7 } else { 3 }
+    let sc = raw.unsafe_substring(start=eq_idx, end=raw.length())
+    return match sc {
+      "Latin" | "Latn" => Some(ScriptLatin)
+      "Greek" | "Grek" => Some(ScriptGreek)
+      "Cyrillic" | "Cyrl" => Some(ScriptCyrillic)
+      "Han" | "Hani" => Some(ScriptHan)
+      "Hiragana" | "Hira" => Some(ScriptHiragana)
+      "Katakana" | "Kana" => Some(ScriptKatakana)
+      "Arabic" | "Arab" => Some(ScriptArabic)
+      "Hebrew" | "Hebr" => Some(ScriptHebrew)
+      "Devanagari" | "Deva" => Some(ScriptDevanagari)
+      "Hangul" | "Hang" => Some(ScriptHangul)
+      "Thai" => Some(ScriptThai)
+      "Common" | "Zyyy" => Some(ScriptCommon)
+      "Inherited" | "Zinh" | "Qaai" => Some(ScriptInherited)
+      _ => None
+    }
+  }
+  if raw.has_prefix("Script_Extensions=") || raw.has_prefix("scx=") {
+    let eq_idx = if raw.has_prefix("Script_Extensions=") { 18 } else { 4 }
+    let sc = raw.unsafe_substring(start=eq_idx, end=raw.length())
+    return match sc {
+      "Latin" | "Latn" => Some(ScriptExtLatin)
+      "Greek" | "Grek" => Some(ScriptExtGreek)
+      "Cyrillic" | "Cyrl" => Some(ScriptExtCyrillic)
+      "Han" | "Hani" => Some(ScriptExtHan)
+      "Hiragana" | "Hira" => Some(ScriptExtHiragana)
+      "Katakana" | "Kana" => Some(ScriptExtKatakana)
+      "Arabic" | "Arab" => Some(ScriptExtArabic)
+      "Hebrew" | "Hebr" => Some(ScriptExtHebrew)
+      "Devanagari" | "Deva" => Some(ScriptExtDevanagari)
+      "Hangul" | "Hang" => Some(ScriptExtHangul)
+      "Thai" => Some(ScriptExtThai)
+      "Common" | "Zyyy" => Some(ScriptExtCommon)
+      "Inherited" | "Zinh" | "Qaai" => Some(ScriptExtInherited)
+      _ => None
+    }
+  }
   // Strip optional "General_Category=" or "gc=" prefix
   let name = if raw.has_prefix("General_Category=") {
     raw.unsafe_substring(start=17, end=raw.length())
@@ -456,19 +437,58 @@ fn ecma_parse_prop_name(raw : String) -> EcmaUnicodeProp? {
   }
   match name {
     "L" | "Letter" => Some(Letter)
+    "LC" | "Cased_Letter" => Some(CasedLetter)
     "Lu" | "Uppercase_Letter" => Some(UppercaseLetter)
     "Ll" | "Lowercase_Letter" => Some(LowercaseLetter)
-    "Nd" | "Decimal_Number" | "digit" => Some(DecimalDigit)
+    "Lt" | "Titlecase_Letter" => Some(TitlecaseLetter)
+    "Lm" | "Modifier_Letter" => Some(ModifierLetter)
+    "Lo" | "Other_Letter" => Some(OtherLetter)
+    "M" | "Mark" | "Combining_Mark" => Some(Mark)
+    "Mn" | "Nonspacing_Mark" => Some(NonspacingMark)
+    "Mc" | "Spacing_Mark" => Some(SpacingMark)
+    "Me" | "Enclosing_Mark" => Some(EnclosingMark)
     "N" | "Number" => Some(Number)
-    "M" | "Mark" => Some(Mark)
-    "P" | "Punctuation" => Some(Punctuation)
+    "Nd" | "Decimal_Number" | "digit" => Some(DecimalDigit)
+    "Nl" | "Letter_Number" => Some(LetterNumber)
+    "No" | "Other_Number" => Some(OtherNumber)
+    "P" | "Punctuation" | "punct" => Some(Punctuation)
+    "Pc" | "Connector_Punctuation" => Some(ConnectorPunctuation)
+    "Pd" | "Dash_Punctuation" => Some(DashPunctuation)
+    "Ps" | "Open_Punctuation" => Some(OpenPunctuation)
+    "Pe" | "Close_Punctuation" => Some(ClosePunctuation)
+    "Pi" | "Initial_Punctuation" => Some(InitialPunctuation)
+    "Pf" | "Final_Punctuation" => Some(FinalPunctuation)
+    "Po" | "Other_Punctuation" => Some(OtherPunctuation)
     "S" | "Symbol" => Some(Symbol)
+    "Sm" | "Math_Symbol" => Some(MathSymbol)
+    "Sc" | "Currency_Symbol" => Some(CurrencySymbol)
+    "Sk" | "Modifier_Symbol" => Some(ModifierSymbol)
+    "So" | "Other_Symbol" => Some(OtherSymbol)
     "Z" | "Separator" => Some(Separator)
+    "Zs" | "Space_Separator" => Some(SpaceSeparator)
+    "Zl" | "Line_Separator" => Some(LineSeparator)
+    "Zp" | "Paragraph_Separator" => Some(ParagraphSeparator)
     "C" | "Other" => Some(Other)
+    "Cc" | "Control" | "cntrl" => Some(Control)
+    "Cf" | "Format" => Some(Format)
+    "Co" | "Private_Use" => Some(PrivateUse)
+    "Cn" | "Unassigned" => Some(Unassigned)
     "ASCII" => Some(Ascii)
     "ASCII_Hex_Digit" | "AHex" => Some(AsciiHexDigit)
-    "White_Space" | "WSpace" => Some(WhiteSpace)
+    "White_Space" | "WSpace" | "space" => Some(WhiteSpace)
     "Alphabetic" | "Alpha" => Some(Alphabetic)
+    "ID_Start" | "IDS" => Some(IdStart)
+    "ID_Continue" | "IDC" => Some(IdContinue)
+    "Hex_Digit" | "Hex" => Some(HexDigit)
+    "Lowercase" | "Lower" => Some(Lowercase)
+    "Uppercase" | "Upper" => Some(Uppercase)
+    "Default_Ignorable_Code_Point" | "DI" => Some(DefaultIgnorable)
+    "Dash" => Some(Dash)
+    "Quotation_Mark" | "QMark" => Some(QuotationMark)
+    "Math" => Some(Math)
+    "Emoji" => Some(Emoji)
+    "Emoji_Presentation" | "EPres" => Some(EmojiPresentation)
+    "Extended_Pictographic" | "ExtPict" => Some(ExtendedPictographic)
     _ => None
   }
 }
@@ -1268,6 +1288,149 @@ fn ecma_restore_caps(
 }
 
 ///|
+
+///|
+/// Fast single-codepoint matcher for simple non-capturing atoms so repetitions
+/// like `^a+$`, `\d+`, `.*`, `[a-z]*`, `\p{L}+` run iteratively in O(1) call stack.
+fn ecma_match_single_atom(
+  node : EcmaNode,
+  text : Array[Char],
+  pos : Int32,
+  dir : Int32,
+) -> Bool? {
+  match node {
+    ELit(cp) =>
+      if dir == 1 {
+        Some(pos < text.length() && text[pos].to_int() == cp)
+      } else {
+        Some(pos > 0 && text[pos - 1].to_int() == cp)
+      }
+    EDot =>
+      if dir == 1 {
+        Some(
+          pos < text.length() && !ecma_is_line_terminator(text[pos].to_int()),
+        )
+      } else {
+        Some(pos > 0 && !ecma_is_line_terminator(text[pos - 1].to_int()))
+      }
+    ECharClass(negated, items) =>
+      if dir == 1 {
+        Some(
+          pos < text.length() &&
+          ecma_match_class(negated, items, text[pos].to_int()),
+        )
+      } else {
+        Some(
+          pos > 0 && ecma_match_class(negated, items, text[pos - 1].to_int()),
+        )
+      }
+    EUnicodeProp(negated, prop) =>
+      if dir == 1 {
+        if pos < text.length() {
+          let m = ecma_match_unicode_prop(prop, text[pos].to_int())
+          Some(if negated { !m } else { m })
+        } else {
+          Some(false)
+        }
+      } else if pos > 0 {
+        let m = ecma_match_unicode_prop(prop, text[pos - 1].to_int())
+        Some(if negated { !m } else { m })
+      } else {
+        Some(false)
+      }
+    EGroup(0, inner) => ecma_match_single_atom(inner, text, pos, dir)
+    _ => None
+  }
+}
+
+///|
+/// Check whether `node` is a single-codepoint non-capturing atom (eligible for flat scanning).
+fn ecma_is_single_atom(node : EcmaNode) -> Bool {
+  match node {
+    ELit(_) | EDot | ECharClass(_, _) | EUnicodeProp(_, _) => true
+    EGroup(0, inner) => ecma_is_single_atom(inner)
+    _ => false
+  }
+}
+
+///|
+/// Extract a non-empty fixed sequence of single-codepoint atoms plus any outer
+/// capturing group IDs wrapping the whole sequence (e.g. `a`, `(a)`, `(?:ab)`, `((((ab))))`).
+fn ecma_extract_fixed_atom_seq(
+  node : EcmaNode,
+  gids : Array[Int32],
+) -> Array[EcmaNode]? {
+  match node {
+    EGroup(gid, inner) => {
+      if gid > 0 {
+        gids.push(gid)
+      }
+      ecma_extract_fixed_atom_seq(inner, gids)
+    }
+    ESeq(items) => {
+      if items.length() == 0 {
+        return None
+      }
+      for item in items {
+        if !ecma_is_single_atom(item) {
+          return None
+        }
+      }
+      Some(items)
+    }
+    _ => if ecma_is_single_atom(node) { Some([node]) } else { None }
+  }
+}
+
+///|
+/// Match a fixed sequence of single-codepoint atoms at `pos` in direction `dir`,
+/// charging every character comparison against `steps`.
+fn ecma_match_fixed_atoms_at(
+  atoms : Array[EcmaNode],
+  text : Array[Char],
+  pos : Int32,
+  dir : Int32,
+  steps : Ref[Int32],
+  budget_exceeded : Ref[Bool],
+) -> Bool {
+  let n = atoms.length()
+  if dir == 1 {
+    if pos + n > text.length() {
+      return false
+    }
+    for i = 0; i < n; i = i + 1 {
+      steps.val += 1
+      if steps.val > ecma_max_steps {
+        budget_exceeded.val = true
+        return false
+      }
+      match ecma_match_single_atom(atoms[i], text, pos + i, 1) {
+        Some(true) => ()
+        _ => return false
+      }
+    }
+    true
+  } else {
+    if pos - n < 0 {
+      return false
+    }
+    for i = 0; i < n; i = i + 1 {
+      steps.val += 1
+      if steps.val > ecma_max_steps {
+        budget_exceeded.val = true
+        return false
+      }
+      let atom_idx = n - 1 - i
+      match ecma_match_single_atom(atoms[atom_idx], text, pos - i, -1) {
+        Some(true) => ()
+        _ => return false
+      }
+    }
+    true
+  }
+}
+
+///|
 fn ecma_match_seq_from(
   items : Array[EcmaNode],
   idx : Int32,
@@ -1276,23 +1439,134 @@ fn ecma_match_seq_from(
   dir : Int32,
   caps : Array[(Int32, Int32)?],
   steps : Ref[Int32],
+  budget_exceeded : Ref[Bool],
+  live_frames : Ref[Int32],
   cont : (Int32, Array[(Int32, Int32)?]) -> Bool,
 ) -> Bool {
-  if dir == 1 {
-    if idx >= items.length() {
-      return cont(pos, caps)
-    }
-    ecma_match_node(items[idx], text, pos, 1, caps, steps, fn(next_pos, c2) {
-      ecma_match_seq_from(items, idx + 1, text, next_pos, 1, c2, steps, cont)
-    })
-  } else {
-    if idx < 0 {
-      return cont(pos, caps)
-    }
-    ecma_match_node(items[idx], text, pos, -1, caps, steps, fn(next_pos, c2) {
-      ecma_match_seq_from(items, idx - 1, text, next_pos, -1, c2, steps, cont)
-    })
+  if budget_exceeded.val {
+    return false
   }
+  live_frames.val += 1
+  if live_frames.val > ecma_max_live_frames {
+    live_frames.val -= 1
+    budget_exceeded.val = true
+    return false
+  }
+  let res = if dir == 1 {
+    let mut cur_idx = idx
+    let mut cur_pos = pos
+    let mut done = false
+    let mut out = false
+    while !done && cur_idx < items.length() {
+      steps.val += 1
+      if steps.val > ecma_max_steps {
+        budget_exceeded.val = true
+        done = true
+        out = false
+        break
+      }
+      match ecma_match_single_atom(items[cur_idx], text, cur_pos, 1) {
+        Some(true) => {
+          cur_pos += 1
+          cur_idx += 1
+        }
+        Some(false) => {
+          done = true
+          out = false
+        }
+        None => {
+          done = true
+          out = ecma_match_node(
+            items[cur_idx],
+            text,
+            cur_pos,
+            1,
+            caps,
+            steps,
+            budget_exceeded,
+            live_frames,
+            fn(next_pos, c2) {
+              ecma_match_seq_from(
+                items,
+                cur_idx + 1,
+                text,
+                next_pos,
+                1,
+                c2,
+                steps,
+                budget_exceeded,
+                live_frames,
+                cont,
+              )
+            },
+          )
+        }
+      }
+    }
+    if done {
+      out
+    } else {
+      cont(cur_pos, caps)
+    }
+  } else {
+    let mut cur_idx = idx
+    let mut cur_pos = pos
+    let mut done = false
+    let mut out = false
+    while !done && cur_idx >= 0 {
+      steps.val += 1
+      if steps.val > ecma_max_steps {
+        budget_exceeded.val = true
+        done = true
+        out = false
+        break
+      }
+      match ecma_match_single_atom(items[cur_idx], text, cur_pos, -1) {
+        Some(true) => {
+          cur_pos -= 1
+          cur_idx -= 1
+        }
+        Some(false) => {
+          done = true
+          out = false
+        }
+        None => {
+          done = true
+          out = ecma_match_node(
+            items[cur_idx],
+            text,
+            cur_pos,
+            -1,
+            caps,
+            steps,
+            budget_exceeded,
+            live_frames,
+            fn(next_pos, c2) {
+              ecma_match_seq_from(
+                items,
+                cur_idx - 1,
+                text,
+                next_pos,
+                -1,
+                c2,
+                steps,
+                budget_exceeded,
+                live_frames,
+                cont,
+              )
+            },
+          )
+        }
+      }
+    }
+    if done {
+      out
+    } else {
+      cont(cur_pos, caps)
+    }
+  }
+  live_frames.val -= 1
+  res
 }
 
 ///|
@@ -1309,11 +1583,123 @@ fn ecma_match_repeat(
   dir : Int32,
   caps : Array[(Int32, Int32)?],
   steps : Ref[Int32],
+  budget_exceeded : Ref[Bool],
+  live_frames : Ref[Int32],
   cont : (Int32, Array[(Int32, Int32)?]) -> Bool,
 ) -> Bool {
+  if budget_exceeded.val {
+    return false
+  }
   steps.val += 1
   if steps.val > ecma_max_steps {
+    budget_exceeded.val = true
     return false
+  }
+  live_frames.val += 1
+  if live_frames.val > ecma_max_live_frames {
+    live_frames.val -= 1
+    budget_exceeded.val = true
+    return false
+  }
+  // Iterative O(1)-stack fast path for any fixed sequence of single-codepoint atoms
+  // (including non-capturing and nested whole-sequence capturing groups like `(a)+`, `(?:ab)+`).
+  if count == 0 {
+    let outer_gids : Array[Int32] = []
+    match ecma_extract_fixed_atom_seq(body, outer_gids) {
+      Some(atoms) => {
+        let stride = atoms.length()
+        let mut matched_k = 0
+        let mut cur_pos = pos
+        while true {
+          match max_v {
+            Some(m) if matched_k >= m => break
+            _ => ()
+          }
+          if ecma_match_fixed_atoms_at(
+              atoms, text, cur_pos, dir, steps, budget_exceeded,
+            ) {
+            cur_pos += dir * stride
+            matched_k += 1
+          } else {
+            break
+          }
+        }
+        if budget_exceeded.val || matched_k < min_v {
+          live_frames.val -= 1
+          return false
+        }
+        let has_caps = outer_gids.length() > 0
+        let saved = if has_caps { Some(ecma_clone_caps(caps)) } else { None }
+        let try_k = fn(k : Int32) -> Bool {
+          let end_pos = pos + dir * (k * stride)
+          if has_caps {
+            if k == 0 {
+              match saved {
+                Some(s) => ecma_restore_caps(caps, s)
+                None => ()
+              }
+            } else {
+              let last_start = pos + dir * ((k - 1) * stride)
+              let lo = if dir == 1 { last_start } else { end_pos }
+              let hi = if dir == 1 { end_pos } else { last_start }
+              for gid in outer_gids {
+                caps[gid - 1] = Some((lo, hi))
+              }
+            }
+          }
+          if cont(end_pos, caps) {
+            true
+          } else {
+            if has_caps {
+              match saved {
+                Some(s) => ecma_restore_caps(caps, s)
+                None => ()
+              }
+            }
+            false
+          }
+        }
+        let mut ok = false
+        if greedy {
+          let mut k = matched_k
+          while k >= min_v {
+            steps.val += 1
+            if steps.val > ecma_max_steps {
+              budget_exceeded.val = true
+              break
+            }
+            if try_k(k) {
+              ok = true
+              break
+            }
+            if budget_exceeded.val {
+              break
+            }
+            k -= 1
+          }
+        } else {
+          let mut k = min_v
+          while k <= matched_k {
+            steps.val += 1
+            if steps.val > ecma_max_steps {
+              budget_exceeded.val = true
+              break
+            }
+            if try_k(k) {
+              ok = true
+              break
+            }
+            if budget_exceeded.val {
+              break
+            }
+            k += 1
+          }
+        }
+        live_frames.val -= 1
+        return ok
+      }
+      None => ()
+    }
   }
   let can_stop = count >= min_v
   let can_more = match max_v {
@@ -1327,30 +1713,39 @@ fn ecma_match_repeat(
         caps[g - 1] = None
       }
     }
-    let ok = ecma_match_node(body, text, pos, dir, caps, steps, fn(
-      next_pos,
-      c2,
-    ) {
-      if count >= min_v && next_pos == pos {
-        false
-      } else {
-        ecma_match_repeat(
-          body,
-          min_v,
-          max_v,
-          greedy,
-          g_lo,
-          g_hi,
-          text,
-          next_pos,
-          count + 1,
-          dir,
-          c2,
-          steps,
-          cont,
-        )
-      }
-    })
+    let ok = ecma_match_node(
+      body,
+      text,
+      pos,
+      dir,
+      caps,
+      steps,
+      budget_exceeded,
+      live_frames,
+      fn(next_pos, c2) {
+        if count >= min_v && next_pos == pos {
+          false
+        } else {
+          ecma_match_repeat(
+            body,
+            min_v,
+            max_v,
+            greedy,
+            g_lo,
+            g_hi,
+            text,
+            next_pos,
+            count + 1,
+            dir,
+            c2,
+            steps,
+            budget_exceeded,
+            live_frames,
+            cont,
+          )
+        }
+      },
+    )
     if !ok {
       match saved {
         Some(s) => ecma_restore_caps(caps, s)
@@ -1359,23 +1754,27 @@ fn ecma_match_repeat(
     }
     ok
   }
-  if greedy {
+  let res = if greedy {
     if can_more && try_more() {
-      return true
+      true
+    } else if budget_exceeded.val {
+      false
+    } else if can_stop {
+      cont(pos, caps)
+    } else {
+      false
     }
-    if can_stop {
-      return cont(pos, caps)
-    }
+  } else if can_stop && cont(pos, caps) {
+    true
+  } else if budget_exceeded.val {
     false
+  } else if can_more {
+    try_more()
   } else {
-    if can_stop && cont(pos, caps) {
-      return true
-    }
-    if can_more {
-      return try_more()
-    }
     false
   }
+  live_frames.val -= 1
+  res
 }
 
 ///|
@@ -1386,13 +1785,25 @@ fn ecma_match_node(
   dir : Int32,
   caps : Array[(Int32, Int32)?],
   steps : Ref[Int32],
+  budget_exceeded : Ref[Bool],
+  live_frames : Ref[Int32],
   cont : (Int32, Array[(Int32, Int32)?]) -> Bool,
 ) -> Bool {
-  steps.val += 1
-  if steps.val > ecma_max_steps {
+  if budget_exceeded.val {
     return false
   }
-  match node {
+  steps.val += 1
+  if steps.val > ecma_max_steps {
+    budget_exceeded.val = true
+    return false
+  }
+  live_frames.val += 1
+  if live_frames.val > ecma_max_live_frames {
+    live_frames.val -= 1
+    budget_exceeded.val = true
+    return false
+  }
+  let res = match node {
     EEmpty => cont(pos, caps)
     ELit(cp) =>
       if dir == 1 {
@@ -1468,38 +1879,58 @@ fn ecma_match_node(
     }
     ESeq(items) => {
       let start_idx = if dir == 1 { 0 } else { items.length() - 1 }
-      ecma_match_seq_from(items, start_idx, text, pos, dir, caps, steps, cont)
+      ecma_match_seq_from(
+        items, start_idx, text, pos, dir, caps, steps, budget_exceeded, live_frames,
+        cont,
+      )
     }
     EAlt(branches) => {
       let saved = ecma_clone_caps(caps)
+      let mut matched_br = false
       for br in branches {
-        if ecma_match_node(br, text, pos, dir, caps, steps, cont) {
-          return true
+        if ecma_match_node(
+            br, text, pos, dir, caps, steps, budget_exceeded, live_frames, cont,
+          ) {
+          matched_br = true
+          break
+        }
+        if budget_exceeded.val {
+          ecma_restore_caps(caps, saved)
+          break
         }
         ecma_restore_caps(caps, saved)
       }
-      false
+      matched_br
     }
     EGroup(gid, inner) =>
       if gid == 0 {
-        ecma_match_node(inner, text, pos, dir, caps, steps, cont)
+        ecma_match_node(
+          inner, text, pos, dir, caps, steps, budget_exceeded, live_frames, cont,
+        )
       } else {
         let saved_entry = caps[gid - 1]
-        let ok = ecma_match_node(inner, text, pos, dir, caps, steps, fn(
-          end_pos,
-          c2,
-        ) {
-          let lo = if dir == 1 { pos } else { end_pos }
-          let hi = if dir == 1 { end_pos } else { pos }
-          let prev = c2[gid - 1]
-          c2[gid - 1] = Some((lo, hi))
-          if cont(end_pos, c2) {
-            true
-          } else {
-            c2[gid - 1] = prev
-            false
-          }
-        })
+        let ok = ecma_match_node(
+          inner,
+          text,
+          pos,
+          dir,
+          caps,
+          steps,
+          budget_exceeded,
+          live_frames,
+          fn(end_pos, c2) {
+            let lo = if dir == 1 { pos } else { end_pos }
+            let hi = if dir == 1 { end_pos } else { pos }
+            let prev = c2[gid - 1]
+            c2[gid - 1] = Some((lo, hi))
+            if cont(end_pos, c2) {
+              true
+            } else {
+              c2[gid - 1] = prev
+              false
+            }
+          },
+        )
         if !ok {
           caps[gid - 1] = saved_entry
         }
@@ -1507,14 +1938,26 @@ fn ecma_match_node(
       }
     ERepeat(body, min_v, max_v, greedy, g_lo, g_hi) =>
       ecma_match_repeat(
-        body, min_v, max_v, greedy, g_lo, g_hi, text, pos, 0, dir, caps, steps, cont,
+        body, min_v, max_v, greedy, g_lo, g_hi, text, pos, 0, dir, caps, steps, budget_exceeded,
+        live_frames, cont,
       )
     ELookahead(positive, sub) => {
       let saved = ecma_clone_caps(caps)
-      let matched = ecma_match_node(sub, text, pos, 1, caps, steps, fn(_, _) {
-        true
-      })
-      if positive {
+      let matched = ecma_match_node(
+        sub,
+        text,
+        pos,
+        1,
+        caps,
+        steps,
+        budget_exceeded,
+        live_frames,
+        fn(_, _) { true },
+      )
+      if budget_exceeded.val {
+        ecma_restore_caps(caps, saved)
+        false
+      } else if positive {
         if !matched {
           ecma_restore_caps(caps, saved)
           false
@@ -1535,10 +1978,21 @@ fn ecma_match_node(
     }
     ELookbehind(positive, sub) => {
       let saved = ecma_clone_caps(caps)
-      let matched = ecma_match_node(sub, text, pos, -1, caps, steps, fn(_, _) {
-        true
-      })
-      if positive {
+      let matched = ecma_match_node(
+        sub,
+        text,
+        pos,
+        -1,
+        caps,
+        steps,
+        budget_exceeded,
+        live_frames,
+        fn(_, _) { true },
+      )
+      if budget_exceeded.val {
+        ecma_restore_caps(caps, saved)
+        false
+      } else if positive {
         if !matched {
           ecma_restore_caps(caps, saved)
           false
@@ -1564,29 +2018,43 @@ fn ecma_match_node(
           let slen = hi - lo
           if dir == 1 {
             if pos + slen > text.length() {
-              return false
-            }
-            for k = 0; k < slen; k = k + 1 {
-              if text[pos + k] != text[lo + k] {
-                return false
+              false
+            } else {
+              let mut eq = true
+              for k = 0; k < slen; k = k + 1 {
+                if text[pos + k] != text[lo + k] {
+                  eq = false
+                  break
+                }
+              }
+              if eq {
+                cont(pos + slen, caps)
+              } else {
+                false
               }
             }
-            cont(pos + slen, caps)
+          } else if pos - slen < 0 {
+            false
           } else {
-            if pos - slen < 0 {
-              return false
-            }
+            let mut eq = true
             for k = 0; k < slen; k = k + 1 {
               if text[pos - slen + k] != text[lo + k] {
-                return false
+                eq = false
+                break
               }
             }
-            cont(pos - slen, caps)
+            if eq {
+              cont(pos - slen, caps)
+            } else {
+              false
+            }
           }
         }
       }
     ENamedBackref(_) => false
   }
+  live_frames.val -= 1
+  res
 }
 
 ///|
@@ -1599,28 +2067,60 @@ pub fn ecma_regex_is_valid(pattern : String) -> Bool {
 }
 
 ///|
-/// Match `pattern` (ECMA-262 Unicode mode, unanchored substring search) against `text`.
-pub fn ecma_regex_matches(
-  pattern : String,
-  text : String,
-) -> Result[Bool, String] {
+/// Internal regex outcome distinguishing syntax errors from runtime resource-budget exhaustion.
+priv enum EcmaEvalOutcome {
+  EcmaMatched
+  EcmaNoMatch
+  EcmaSyntaxError(String)
+  EcmaBudgetExceeded(String)
+}
+
+///|
+fn ecma_regex_eval(pattern : String, text : String) -> EcmaEvalOutcome {
   let compiled = match ecma_compile_regex(pattern) {
     Ok(r) => r
-    Err(e) => return Err(e)
+    Err(e) => return EcmaSyntaxError(e)
   }
   let chars = text.to_array()
   let max_start = if compiled.anchored_start { 0 } else { chars.length() }
   let steps : Ref[Int32] = { val: 0, }
+  let budget_exceeded : Ref[Bool] = { val: false, }
+  let live_frames : Ref[Int32] = { val: 0, }
   for start = 0; start <= max_start; start = start + 1 {
     let caps : Array[(Int32, Int32)?] = Array::make(compiled.num_groups, None)
-    if ecma_match_node(compiled.root, chars, start, 1, caps, steps, fn(_, _) {
-        true
-      }) {
-      return Ok(true)
+    if ecma_match_node(
+        compiled.root,
+        chars,
+        start,
+        1,
+        caps,
+        steps,
+        budget_exceeded,
+        live_frames,
+        fn(_, _) { true },
+      ) {
+      return EcmaMatched
     }
-    if steps.val > ecma_max_steps {
-      return Ok(false)
+    if budget_exceeded.val {
+      return EcmaBudgetExceeded(
+        "regex evaluation step/depth limit exceeded for pattern '\{pattern}'",
+      )
     }
   }
-  Ok(false)
+  EcmaNoMatch
+}
+
+///|
+/// Match `pattern` (ECMA-262 Unicode mode, unanchored substring search) against `text`.
+/// Returns `Err(...)` if `pattern` is invalid or hits the evaluation step/depth budget.
+pub fn ecma_regex_matches(
+  pattern : String,
+  text : String,
+) -> Result[Bool, String] {
+  match ecma_regex_eval(pattern, text) {
+    EcmaMatched => Ok(true)
+    EcmaNoMatch => Ok(false)
+    EcmaSyntaxError(msg) => Err(msg)
+    EcmaBudgetExceeded(msg) => Err(msg)
+  }
 }

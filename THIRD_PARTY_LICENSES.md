@@ -97,3 +97,56 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
+
+---
+
+## `json-schema-org/json-schema-spec` Draft 2020-12 Meta-Schema Documents
+
+- **Component**: Nine official JSON Schema Draft 2020-12 standard meta-schema documents embedded verbatim for offline zero-FFI `$schema` and `$vocabulary` resolution:
+  1. `https://json-schema.org/draft/2020-12/schema`
+  2. `https://json-schema.org/draft/2020-12/meta/core`
+  3. `https://json-schema.org/draft/2020-12/meta/applicator`
+  4. `https://json-schema.org/draft/2020-12/meta/unevaluated`
+  5. `https://json-schema.org/draft/2020-12/meta/validation`
+  6. `https://json-schema.org/draft/2020-12/meta/meta-data`
+  7. `https://json-schema.org/draft/2020-12/meta/format-annotation`
+  8. `https://json-schema.org/draft/2020-12/meta/format-assertion`
+  9. `https://json-schema.org/draft/2020-12/meta/content`
+- **Upstream Repository**: <https://github.com/json-schema-org/json-schema-spec> (Draft 2020-12 published meta-schemas)
+- **License**: **BSD-3-Clause** (elected from upstream BSD-3-Clause / AFL-3.0 dual license; complete verbatim upstream `LICENSE` text distributed at [`licenses/LICENSE-json-schema-spec-BSD3.txt`](licenses/LICENSE-json-schema-spec-BSD3.txt))
+- **File in `moon-gbnf` embedding these documents**:
+  - `draft2020_uri.mbt` (`builtin_draft2020_12_metaschemas()`)
+- **Scope Note**: Only the nine embedded JSON meta-schema string literals in `draft2020_uri.mbt` originate from `json-schema-org/json-schema-spec` and are redistributed under the BSD-3-Clause license below. All surrounding MoonBit URI, JSON Pointer, and registry implementation code is original work licensed under the Apache License, Version 2.0 (`LICENSE` and `NOTICE`).
+
+### Verbatim Upstream Copyright Notice and BSD-3-Clause License Text (`json-schema-spec`)
+
+```text
+Copyright (c) 2022 JSON Schema Specification Authors
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+1. Redistributions of source code must retain the above copyright
+notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+notice, this list of conditions and the following disclaimer in the
+documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED
+TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

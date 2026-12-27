@@ -1,25 +1,25 @@
 ///|
 test "decimal_parse_and_equality" {
-  let a = @moon-gbnf.parse_dec_num("0.0001").unwrap()
-  let b = @moon-gbnf.parse_dec_num("1e-4").unwrap()
-  let c = @moon-gbnf.parse_dec_num("0.0001000").unwrap()
+  let a = parse_dec_num("0.0001").unwrap()
+  let b = parse_dec_num("1e-4").unwrap()
+  let c = parse_dec_num("0.0001000").unwrap()
   assert_true(a.eq(b))
   assert_true(a.eq(c))
   assert_eq(a.compare(b), 0)
 
-  let z1 = @moon-gbnf.parse_dec_num("0").unwrap()
-  let z2 = @moon-gbnf.parse_dec_num("-0.0").unwrap()
-  let z3 = @moon-gbnf.parse_dec_num("-0e+100").unwrap()
+  let z1 = parse_dec_num("0").unwrap()
+  let z2 = parse_dec_num("-0.0").unwrap()
+  let z3 = parse_dec_num("-0e+100").unwrap()
   assert_true(z1.eq(z2))
   assert_true(z1.eq(z3))
   assert_true(z2.is_integer())
   assert_eq(z2.to_int_exact(), Some(0))
 
   // Huge exponents and bignums
-  let big1 = @moon-gbnf.parse_dec_num(
+  let big1 = parse_dec_num(
     "12345678910111213141516171819202122232425262728293031",
   ).unwrap()
-  let big2 = @moon-gbnf.parse_dec_num(
+  let big2 = parse_dec_num(
     "12345678910111213141516171819202122232425262728293032",
   ).unwrap()
   assert_true(big1.is_integer())
@@ -29,63 +29,49 @@ test "decimal_parse_and_equality" {
 
   // Int32 boundary checks
   assert_eq(
-    @moon-gbnf.parse_dec_num("2147483647").unwrap().to_int_exact(),
+    parse_dec_num("2147483647").unwrap().to_int_exact(),
     Some(2147483647),
   )
   assert_eq(
-    @moon-gbnf.parse_dec_num("-2147483648").unwrap().to_int_exact(),
+    parse_dec_num("-2147483648").unwrap().to_int_exact(),
     Some(-2147483648),
   )
-  assert_eq(
-    @moon-gbnf.parse_dec_num("2147483648").unwrap().to_int_exact(),
-    None,
-  )
-  assert_eq(
-    @moon-gbnf.parse_dec_num("-2147483649").unwrap().to_int_exact(),
-    None,
-  )
+  assert_eq(parse_dec_num("2147483648").unwrap().to_int_exact(), None)
+  assert_eq(parse_dec_num("-2147483649").unwrap().to_int_exact(), None)
 
   // High-precision float comparison from optional/bignum.json
-  let hp_max = @moon-gbnf.parse_dec_num("972783798187987123879878123.18878137").unwrap()
-  let hp_lo = @moon-gbnf.parse_dec_num("972783798187987123879878123.188781369").unwrap()
-  let hp_hi = @moon-gbnf.parse_dec_num("972783798187987123879878123.188781371").unwrap()
+  let hp_max = parse_dec_num("972783798187987123879878123.18878137").unwrap()
+  let hp_lo = parse_dec_num("972783798187987123879878123.188781369").unwrap()
+  let hp_hi = parse_dec_num("972783798187987123879878123.188781371").unwrap()
   assert_eq(hp_lo.compare(hp_max), -1)
   assert_eq(hp_hi.compare(hp_max), 1)
   assert_false(hp_max.is_integer())
 
   // Negative high-precision comparison
-  let nhp_min = @moon-gbnf.parse_dec_num(
-    "-972783798187987123879878123.18878137",
-  ).unwrap()
-  let nhp_above = @moon-gbnf.parse_dec_num(
-    "-972783798187987123879878123.188781369",
-  ).unwrap()
-  let nhp_below = @moon-gbnf.parse_dec_num(
-    "-972783798187987123879878123.188781371",
-  ).unwrap()
+  let nhp_min = parse_dec_num("-972783798187987123879878123.18878137").unwrap()
+  let nhp_above = parse_dec_num("-972783798187987123879878123.188781369").unwrap()
+  let nhp_below = parse_dec_num("-972783798187987123879878123.188781371").unwrap()
   assert_eq(nhp_above.compare(nhp_min), 1)
   assert_eq(nhp_below.compare(nhp_min), -1)
 
   // Huge exponent difference without OOM
-  let tiny = @moon-gbnf.parse_dec_num("1e-1000000").unwrap()
-  let huge = @moon-gbnf.parse_dec_num("1e1000000").unwrap()
+  let tiny = parse_dec_num("1e-1000000").unwrap()
+  let huge = parse_dec_num("1e1000000").unwrap()
   assert_eq(tiny.compare(huge), -1)
   assert_true(huge.is_integer())
   assert_false(tiny.is_integer())
 
   // Invalid strings
-  assert_true(@moon-gbnf.parse_dec_num("") is None)
-  assert_true(@moon-gbnf.parse_dec_num("abc") is None)
-  assert_true(@moon-gbnf.parse_dec_num("1.") is None)
-  assert_true(@moon-gbnf.parse_dec_num("1e") is None)
+  assert_true(parse_dec_num("") is None)
+  assert_true(parse_dec_num("abc") is None)
+  assert_true(parse_dec_num("1.") is None)
+  assert_true(parse_dec_num("1e") is None)
 }
 
 ///|
 test "decimal_is_multiple_of_exact" {
   let check = fn(num : String, div : String) -> Bool {
-    @moon-gbnf.parse_dec_num(num)
-    .unwrap()
-    .is_multiple_of(@moon-gbnf.parse_dec_num(div).unwrap())
+    parse_dec_num(num).unwrap().is_multiple_of(parse_dec_num(div).unwrap())
   }
   assert_true(check("10", "2"))
   assert_false(check("7", "2"))
@@ -116,108 +102,104 @@ test "decimal_is_multiple_of_exact" {
 ///|
 test "decimal_parse_json_exact_and_deep_equal" {
   // Verify 1e309 and huge bignums parse with exact repr preserved
-  let j_overflow = match @moon-gbnf.parse_json_exact("1e309") {
+  let j_overflow = match parse_json_exact("1e309") {
     Ok(j) => j
     Err(e) => fail("expected 1e309 to parse: \{e}")
   }
   match j_overflow {
     Number(n, repr~) => {
-      let d = @moon-gbnf.dec_from_json_number(n, repr).unwrap()
+      let d = dec_from_json_number(n, repr).unwrap()
       assert_true(d.is_integer())
-      assert_true(d.is_multiple_of(@moon-gbnf.parse_dec_num("0.5").unwrap()))
+      assert_true(d.is_multiple_of(parse_dec_num("0.5").unwrap()))
     }
     _ => fail("expected Number")
   }
 
   let j_big = match
-    @moon-gbnf.parse_json_exact(
-      "98249283749234923498293171823948729348710298301928331",
-    ) {
+    parse_json_exact("98249283749234923498293171823948729348710298301928331") {
     Ok(j) => j
     Err(e) => fail("expected bignum to parse: \{e}")
   }
   let j_big_plus1 = match
-    @moon-gbnf.parse_json_exact(
-      "98249283749234923498293171823948729348710298301928332",
-    ) {
+    parse_json_exact("98249283749234923498293171823948729348710298301928332") {
     Ok(j) => j
     Err(e) => fail("expected bignum+1 to parse: \{e}")
   }
-  assert_false(@moon-gbnf.json_deep_equal(j_big, j_big_plus1))
+  assert_false(json_deep_equal(j_big, j_big_plus1))
 
   // High-precision decimals from optional/bignum.json
-  let hp1 = @moon-gbnf.parse_json_exact("0.123456789123456789").unwrap()
-  let hp1_tz = @moon-gbnf.parse_json_exact("0.1234567891234567890").unwrap()
-  let hp2 = @moon-gbnf.parse_json_exact("0.123456789123456790").unwrap()
-  assert_true(@moon-gbnf.json_deep_equal(hp1, hp1_tz))
-  assert_false(@moon-gbnf.json_deep_equal(hp1, hp2))
+  let hp1 = parse_json_exact("0.123456789123456789").unwrap()
+  let hp1_tz = parse_json_exact("0.1234567891234567890").unwrap()
+  let hp2 = parse_json_exact("0.123456789123456790").unwrap()
+  assert_true(json_deep_equal(hp1, hp1_tz))
+  assert_false(json_deep_equal(hp1, hp2))
 
   // Type distinctions: true != 1, false != 0, 1 == 1.0
   assert_false(
-    @moon-gbnf.json_deep_equal(
-      @moon-gbnf.parse_json_exact("true").unwrap(),
-      @moon-gbnf.parse_json_exact("1").unwrap(),
+    json_deep_equal(
+      parse_json_exact("true").unwrap(),
+      parse_json_exact("1").unwrap(),
     ),
   )
   assert_false(
-    @moon-gbnf.json_deep_equal(
-      @moon-gbnf.parse_json_exact("false").unwrap(),
-      @moon-gbnf.parse_json_exact("0").unwrap(),
+    json_deep_equal(
+      parse_json_exact("false").unwrap(),
+      parse_json_exact("0").unwrap(),
     ),
   )
   assert_true(
-    @moon-gbnf.json_deep_equal(
-      @moon-gbnf.parse_json_exact("1").unwrap(),
-      @moon-gbnf.parse_json_exact("1.0").unwrap(),
+    json_deep_equal(
+      parse_json_exact("1").unwrap(),
+      parse_json_exact("1.0").unwrap(),
     ),
   )
 
   // Object key order independence & array order dependence
-  let o1 = @moon-gbnf.parse_json_exact("{\"a\": 1, \"b\": [1.0, 2]}").unwrap()
-  let o2 = @moon-gbnf.parse_json_exact("{\"b\": [1, 2.00], \"a\": 1e0}").unwrap()
-  let o3 = @moon-gbnf.parse_json_exact("{\"b\": [2, 1], \"a\": 1}").unwrap()
-  assert_true(@moon-gbnf.json_deep_equal(o1, o2))
-  assert_false(@moon-gbnf.json_deep_equal(o1, o3))
+  let o1 = parse_json_exact("{\"a\": 1, \"b\": [1.0, 2]}").unwrap()
+  let o2 = parse_json_exact("{\"b\": [1, 2.00], \"a\": 1e0}").unwrap()
+  let o3 = parse_json_exact("{\"b\": [2, 1], \"a\": 1}").unwrap()
+  assert_true(json_deep_equal(o1, o2))
+  assert_false(json_deep_equal(o1, o3))
 }
 
 ///|
 test "ecma_regex_syntax_validation" {
   // Valid ECMA-262 patterns (format-regex.json & optional/format-regex.json)
-  assert_true(@moon-gbnf.ecma_regex_is_valid(""))
-  assert_true(@moon-gbnf.ecma_regex_is_valid("([abc])+\\s+$"))
-  assert_true(@moon-gbnf.ecma_regex_is_valid("a|b"))
-  assert_true(@moon-gbnf.ecma_regex_is_valid("a{2,3}"))
-  assert_true(@moon-gbnf.ecma_regex_is_valid("[^a-z]"))
-  assert_true(@moon-gbnf.ecma_regex_is_valid("a+?"))
-  assert_true(@moon-gbnf.ecma_regex_is_valid("(?<name>x)"))
-  assert_true(@moon-gbnf.ecma_regex_is_valid("(?<n>a)\\k<n>"))
-  assert_true(@moon-gbnf.ecma_regex_is_valid("(?<=a+)b"))
-  assert_true(@moon-gbnf.ecma_regex_is_valid("[]"))
-  assert_true(@moon-gbnf.ecma_regex_is_valid("[^]"))
-  assert_true(@moon-gbnf.ecma_regex_is_valid("\\cA"))
+  assert_true(ecma_regex_is_valid(""))
+  assert_true(ecma_regex_is_valid("([abc])+\\s+$"))
+  assert_true(ecma_regex_is_valid("a|b"))
+  assert_true(ecma_regex_is_valid("a{2,3}"))
+  assert_true(ecma_regex_is_valid("[^a-z]"))
+  assert_true(ecma_regex_is_valid("a+?"))
+  assert_true(ecma_regex_is_valid("(?<name>x)"))
+  assert_true(ecma_regex_is_valid("(?<n>a)\\k<n>"))
+  assert_true(ecma_regex_is_valid("(?<=a+)b"))
+  assert_true(ecma_regex_is_valid("[]"))
+  assert_true(ecma_regex_is_valid("[^]"))
+  assert_true(ecma_regex_is_valid("\\cA"))
 
   // Invalid ECMA-262 patterns
-  assert_false(@moon-gbnf.ecma_regex_is_valid("^(abc]"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("*a"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("[z-a]"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("\\"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("a)"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("[abc"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("\\a"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("(?P<name>x)"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("(?P<n>a)(?P=n)"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("(?#comment)a"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("(?i)abc"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("(?ims)abc"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("a{3,2}"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("a**"))
-  assert_false(@moon-gbnf.ecma_regex_is_valid("(+)"))
+  assert_false(ecma_regex_is_valid("^(abc]"))
+  assert_false(ecma_regex_is_valid("*a"))
+  assert_false(ecma_regex_is_valid("[z-a]"))
+  assert_false(ecma_regex_is_valid("\\"))
+  assert_false(ecma_regex_is_valid("a)"))
+  assert_false(ecma_regex_is_valid("[abc"))
+  assert_false(ecma_regex_is_valid("\\a"))
+  assert_false(ecma_regex_is_valid("(?P<name>x)"))
+  assert_false(ecma_regex_is_valid("(?P<n>a)(?P=n)"))
+  assert_false(ecma_regex_is_valid("(?#comment)a"))
+  assert_false(ecma_regex_is_valid("(?i)abc"))
+  assert_false(ecma_regex_is_valid("(?ims)abc"))
+  assert_false(ecma_regex_is_valid("a{3,2}"))
+  assert_false(ecma_regex_is_valid("a**"))
+  assert_false(ecma_regex_is_valid("(+)"))
 }
 
 ///|
 test "ecma_regex_matching_semantics" {
   let m = fn(pat : String, txt : String) -> Bool {
-    match @moon-gbnf.ecma_regex_matches(pat, txt) {
+    match ecma_regex_matches(pat, txt) {
       Ok(b) => b
       Err(e) => abort("regex compile failed for \{pat}: \{e}")
     }
@@ -278,25 +260,26 @@ test "ecma_regex_matching_semantics" {
   assert_true(m("^(?<w>\\w+)-\\k<w>$", "xyz-xyz"))
   assert_true(m("\\bcat\\b", "a cat!"))
   assert_false(m("\\bcat\\b", "concatenate"))
-  // Empty-matching loop and pathological backtracking terminate cleanly
+  // Empty-matching loop terminates cleanly; pathological backtracking returns explicit Err (never silent false)
   assert_true(m("(a*)*$", "aaa"))
-  assert_false(m("^(a+)+b$", "aaaaaaaaaaaaaaaaaaaaaaaaac"))
+  match ecma_regex_matches("^(a+)+b$", "aaaaaaaaaaaaaaaaaaaaaaaaac") {
+    Err(msg) => assert_true(msg.contains("limit"))
+    Ok(_) => fail("expected explicit Err on regex step budget exhaustion")
+  }
 }
 
 ///|
 test "unicode_codepoint_len_basic_and_non_bmp" {
-  assert_eq(@moon-gbnf.unicode_codepoint_len(""), 0)
-  assert_eq(@moon-gbnf.unicode_codepoint_len("abc"), 3)
-  assert_eq(@moon-gbnf.unicode_codepoint_len("💩"), 1)
-  assert_eq(@moon-gbnf.unicode_codepoint_len("🐲🐲"), 2)
-  assert_eq(@moon-gbnf.unicode_codepoint_len("a💩b"), 3)
+  assert_eq(unicode_codepoint_len(""), 0)
+  assert_eq(unicode_codepoint_len("abc"), 3)
+  assert_eq(unicode_codepoint_len("💩"), 1)
+  assert_eq(unicode_codepoint_len("🐲🐲"), 2)
+  assert_eq(unicode_codepoint_len("a💩b"), 3)
 }
 
 ///|
 test "format_date_time_and_duration" {
-  let vf = fn(f : String, s : String) -> Bool {
-    @moon-gbnf.validate_format_value(f, s)
-  }
+  let vf = fn(f : String, s : String) -> Bool { validate_format_value(f, s) }
   // date
   assert_true(vf("date", "1963-06-19"))
   assert_true(vf("date", "2020-02-29"))
@@ -351,9 +334,7 @@ test "format_date_time_and_duration" {
 
 ///|
 test "format_uuid_ip_hostname_email" {
-  let vf = fn(f : String, s : String) -> Bool {
-    @moon-gbnf.validate_format_value(f, s)
-  }
+  let vf = fn(f : String, s : String) -> Bool { validate_format_value(f, s) }
   // uuid
   assert_true(vf("uuid", "2eb8aa08-AA98-11ea-B4Aa-73B441D16380"))
   assert_false(vf("uuid", "2eb8aa08-aa98-11ea-b4ga-73b441d16380"))
@@ -431,9 +412,7 @@ test "format_uuid_ip_hostname_email" {
 
 ///|
 test "format_uri_iri_template_and_pointers" {
-  let vf = fn(f : String, s : String) -> Bool {
-    @moon-gbnf.validate_format_value(f, s)
-  }
+  let vf = fn(f : String, s : String) -> Bool { validate_format_value(f, s) }
   // uri & uri-reference
   assert_true(vf("uri", "http://foo.bar/?baz=qux#quux"))
   assert_true(vf("uri", "ldap://[2001:db8::7]/c=GB?objectClass?one"))

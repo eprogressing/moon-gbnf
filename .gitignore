@@ -1,11 +1,9 @@
 _build/
 .mooncakes/
 target/
-.DS_Store
-*.swp
-*.swo
-trace.json
-node_modules/
 .agents/
-.env
-.env.*
+.arena/
+node_modules/
+trace.json
+web/vendor/
+.DS_Store

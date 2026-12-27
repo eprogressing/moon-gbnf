@@ -26,16 +26,17 @@ pub impl Show for DecoderMode with fn output(self, logger) {
 ///|
 /// Unified dual-layer JSON Schema constrained decoder supporting zero-FFI incremental
 /// token masking, beam-search cloning, transactional rollback, and full Draft 2020-12 semantics.
-pub struct SchemaDecoder {
-  priv mode : DecoderMode
-  priv validator : Draft202012Validator
-  priv mut gbnf_state : GrammarState
-  priv mut inc_json : IncJsonState?
-  priv raw_buf : Array[Char]
-  priv has_dynamic_ref : Bool
-  priv initial_dead : Bool
-  priv mut dead : Bool
-  priv mut last_err : String?
+struct SchemaDecoder {
+  mode : DecoderMode
+  validator : Draft202012Validator
+  mut gbnf_state : GrammarState
+  mut inc_json : IncJsonState?
+  raw_buf : Array[Char]
+  domain_gbnf_text : String?
+  has_dynamic_ref : Bool
+  initial_dead : Bool
+  mut dead : Bool
+  mut last_err : String?
 }
 
 ///|
@@ -46,6 +47,7 @@ fn map_draft2020_error(e : Draft202012Error) -> SchemaError {
     InvalidSchema(msg) => SchemaError::UnsupportedSchema(msg)
     UnresolvedRef(msg) => SchemaError::InvalidRef(msg)
     InvalidRegex(msg) => SchemaError::UnsupportedSchema(msg)
+    EvaluationLimit(msg) => SchemaError::UnsupportedSchema(msg)
   }
 }
 
@@ -241,7 +243,7 @@ fn vocab_for_base_uri(
   let reg = validator.registry()
   match reg.lookup_resource(base_uri) {
     Some(res) =>
-      match resolve_resource_vocab(reg, res.schema, fmt, fallback) {
+      match resolve_schema_resource_vocab(reg, res, fmt, fallback) {
         Ok(v) => v
         Err(_) => fallback
       }
@@ -261,17 +263,180 @@ fn format_validation_failure(res : Draft202012Result) -> String {
 }
 
 ///|
+/// Check whether `node` belongs to the provably 100%-Draft-2020-12-equivalent
+/// pure CFG fragment (zero semantic gap on key order, escaped keys, integer float forms,
+/// format annotations, untyped keywords, `$id`/`$dynamicRef`, or numeric precision).
+fn is_layer1_exact_draft2020_node(node : Json, depth : Int32) -> Bool {
+  if depth > 32 {
+    return false
+  }
+  match node {
+    True => true
+    False => false
+    Object(obj) => {
+      let mut only_meta = true
+      let mut has_type = false
+      let mut type_str = ""
+      let mut ok = true
+      obj.each(fn(k, v) {
+        if !ok {
+          return
+        }
+        // Pure annotation / metadata keywords
+        if k == "$schema" ||
+          k == "$comment" ||
+          k == "title" ||
+          k == "description" ||
+          k == "default" ||
+          k == "examples" ||
+          k == "deprecated" ||
+          k == "readOnly" ||
+          k == "writeOnly" ||
+          k == "$defs" ||
+          k == "definitions" {
+          return
+        }
+        only_meta = false
+        if k == "type" {
+          match v {
+            String(t) if t == "boolean" ||
+              t == "null" ||
+              t == "string" ||
+              t == "number" ||
+              t == "array" => {
+              has_type = true
+              type_str = t
+            }
+            _ => ok = false
+          }
+        } else if k == "minLength" || k == "maxLength" {
+          // Exact ONLY when paired with explicit `"type": "string"` (verified after loop)
+          match v {
+            Number(n, repr=r) =>
+              match dec_from_json_number(n, r) {
+                Some(d) =>
+                  match d.to_int_exact() {
+                    Some(iv) if iv >= 0 && iv <= 256 => ()
+                    _ => ok = false
+                  }
+                None => ok = false
+              }
+            _ => ok = false
+          }
+        } else if k == "minItems" || k == "maxItems" {
+          match v {
+            Number(n, repr=r) =>
+              match dec_from_json_number(n, r) {
+                Some(d) =>
+                  match d.to_int_exact() {
+                    Some(iv) if iv >= 0 && iv <= 256 => ()
+                    _ => ok = false
+                  }
+                None => ok = false
+              }
+            _ => ok = false
+          }
+        } else if k == "items" {
+          if !is_layer1_exact_draft2020_node(v, depth + 1) {
+            ok = false
+          }
+        } else {
+          // Any other keyword (`properties`, `integer`, `format`, `pattern`, `const`, `enum`,
+          // `$ref`, `$id`, `$dynamicRef`, `allOf`, `anyOf`, `oneOf`, `not`, etc.) routes to Layer 2
+          // by default so `SchemaDecoder::new` guarantees 100% Draft 2020-12 equivalence.
+          ok = false
+        }
+      })
+      if !ok {
+        return false
+      }
+      if only_meta {
+        return true
+      }
+      if !has_type {
+        return false
+      }
+      if (obj.contains("minLength") || obj.contains("maxLength")) &&
+        type_str != "string" {
+        return false
+      }
+      if (
+          obj.contains("minItems") ||
+          obj.contains("maxItems") ||
+          obj.contains("items")
+        ) &&
+        type_str != "array" {
+        return false
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+///|
+/// Check whether any schema-position node inside `node` references an external or metaschema URI.
+fn schema_has_external_ref(node : Json) -> Bool {
+  let obj = match node {
+    Object(m) => m
+    _ => return false
+  }
+  match obj.get("$ref") {
+    Some(String(r)) if !r.has_prefix("#") => return true
+    _ => ()
+  }
+  let mut found = false
+  obj.each(fn(k, v) {
+    if found {
+      return
+    }
+    if is_single_subschema_keyword(k) {
+      if schema_has_external_ref(v) {
+        found = true
+      }
+    } else if is_array_subschema_keyword(k) {
+      match v {
+        Array(arr) =>
+          for item in arr {
+            if schema_has_external_ref(item) {
+              found = true
+              break
+            }
+          }
+        _ => ()
+      }
+    } else if is_map_subschema_keyword(k) {
+      match v {
+        Object(submap) =>
+          submap.each(fn(_, subv) {
+            if !found && schema_has_external_ref(subv) {
+              found = true
+            }
+          })
+        _ => ()
+      }
+    }
+  })
+  found
+}
+
+///|
 /// Construct a `SchemaDecoder` from a JSON Schema string with automatic dual-layer routing.
 ///
-/// Routes to Layer 1 (`DecoderMode::PureGbnf`) when `!force_layer2`, `remotes` is empty,
-/// strict `format_assertion` is not required on a schema containing `"format"`, no embedded
-/// `"$id"` resource exists, and Layer 1 lossless compilation succeeds. Otherwise automatically
-/// upgrades to Layer 2 (`DecoderMode::StatefulLayer2`) with full Draft 2020-12 semantics.
+/// By default (`canonical_layer1=false`), guarantees **100% Draft 2020-12 semantic equivalence**
+/// with `Draft202012Validator`: routes to Layer 1 (`DecoderMode::PureGbnf`) only on the provably
+/// exact pure-CFG fragment, and automatically uses Layer 2 (`DecoderMode::StatefulLayer2`) whenever
+/// Draft 2020-12 semantics allow arbitrary key order, escaped keys, float-form integers (`1.0`),
+/// annotation-only `format`, untyped schemas, or non-CFG keywords.
+///
+/// Pass `canonical_layer1=true` to opt into the ultra-fast canonical-JSON Layer 1 GBNF fast path
+/// (declared key order, canonical integers, inline `pattern`/`oneOf`) for LLM tool-calling generation.
 pub fn SchemaDecoder::new(
   schema_str : String,
   format_assertion~ : Bool = false,
   remotes~ : Map[String, String] = Map([]),
   force_layer2~ : Bool = false,
+  canonical_layer1~ : Bool = false,
 ) -> Result[SchemaDecoder, SchemaError] {
   let validator = match
     Draft202012Validator::new(schema_str, format_assertion~, remotes~) {
@@ -282,13 +447,20 @@ pub fn SchemaDecoder::new(
   let root_vocab = vocab_for_base_uri(validator, validator.registry().root_uri)
   let effective_format_assertion = format_assertion ||
     root_vocab.format_assertion
-  let has_fmt_assertion_keyword = effective_format_assertion &&
-    schema_contains_format(root_schema)
+  let has_standard_vocabs = root_vocab.applicator &&
+    root_vocab.validation &&
+    root_vocab.unevaluated
+  let has_fmt_keyword = schema_contains_format(root_schema)
   let has_embedded_id = schema_has_embedded_id(root_schema, true)
   let can_try_layer1 = !force_layer2 &&
     remotes.is_empty() &&
-    !has_fmt_assertion_keyword &&
-    !has_embedded_id
+    has_standard_vocabs &&
+    !has_embedded_id &&
+    (if canonical_layer1 {
+      !(effective_format_assertion && has_fmt_keyword)
+    } else {
+      !has_fmt_keyword && is_layer1_exact_draft2020_node(root_schema, 0)
+    })
 
   if can_try_layer1 {
     match compile_json_schema(schema_str) {
@@ -299,6 +471,7 @@ pub fn SchemaDecoder::new(
           gbnf_state: GrammarState::new(cg),
           inc_json: None,
           raw_buf: [],
+          domain_gbnf_text: None,
           has_dynamic_ref: false,
           initial_dead: false,
           dead: false,
@@ -309,12 +482,16 @@ pub fn SchemaDecoder::new(
     }
   }
 
-  let domain_gbnf = build_layer2_domain_gbnf(root_schema)
+  let domain_gbnf = build_layer2_domain_gbnf(
+    root_schema,
+    validation_enabled=root_vocab.validation && root_vocab.applicator,
+  )
   let domain_cg = match compile(domain_gbnf) {
     Ok(cg) => cg
     Err(e) => return Err(SchemaError::CompileFailure(e))
   }
-  let mut has_dyn = schema_uses_dynamic_scope(root_schema)
+  let mut has_dyn = schema_uses_dynamic_scope(root_schema) ||
+    schema_has_external_ref(root_schema)
   if !has_dyn {
     for _, rem_str in remotes {
       match parse_json_exact(rem_str) {
@@ -337,11 +514,19 @@ pub fn SchemaDecoder::new(
     gbnf_state: GrammarState::new(domain_cg),
     inc_json: Some(IncJsonState::new()),
     raw_buf: [],
+    domain_gbnf_text: Some(domain_gbnf),
     has_dynamic_ref: has_dyn,
     initial_dead: is_false_root,
     dead: is_false_root,
     last_err: None,
   })
+}
+
+///|
+/// Return the Layer 2 static domain GBNF text when running in `StatefulLayer2` mode,
+/// or `None` when running in `PureGbnf` mode.
+pub fn SchemaDecoder::domain_gbnf(self : SchemaDecoder) -> String? {
+  self.domain_gbnf_text
 }
 
 ///|
@@ -486,7 +671,10 @@ fn resolve_must_hold_schemas(
                         matched = true
                         next_seeds.push((pat_schema, base_uri))
                       }
-                      _ => ()
+                      Err(_) =>
+                        // Do not misclassify regex errors/exhaustion as unmatched for additionalProperties.
+                        matched = true
+                      Ok(false) => ()
                     }
                   }
                 _ => ()
@@ -590,7 +778,7 @@ fn SchemaDecoder::check_events(
               let vocab = vocab_for_base_uri(self.validator, base_uri)
               if vocab.validation {
                 match obj.get("maxProperties") {
-                  Some(max_props_json) =>
+                  Some(max_props_json) => {
                     match
                       compare_count_with_json_num(
                         existing_keys.length() + 1,
@@ -602,6 +790,41 @@ fn SchemaDecoder::check_events(
                         )
                       _ => ()
                     }
+                    // Necessary-condition pruning: if `dependentRequired[key]` requires
+                    // additional unseen keys such that total required keys > `maxProperties`,
+                    // no valid object continuation can exist.
+                    match obj.get("dependentRequired") {
+                      Some(Object(dep_map)) =>
+                        match dep_map.get(key) {
+                          Some(Array(req_deps)) => {
+                            let seen_set : Map[String, Bool] = Map([])
+                            for ek in existing_keys {
+                              seen_set[ek] = true
+                            }
+                            seen_set[key] = true
+                            for dep_item in req_deps {
+                              match dep_item {
+                                String(dk) => seen_set[dk] = true
+                                _ => ()
+                              }
+                            }
+                            match
+                              compare_count_with_json_num(
+                                seen_set.length(),
+                                max_props_json,
+                              ) {
+                              Some(cmp) if cmp > 0 =>
+                                return Err(
+                                  "[dependentRequired] key '\{key}' requires at least \{seen_set.length()} properties, exceeding maxProperties",
+                                )
+                              _ => ()
+                            }
+                          }
+                          _ => ()
+                        }
+                      _ => ()
+                    }
+                  }
                   None => ()
                 }
               }
@@ -642,8 +865,8 @@ fn SchemaDecoder::check_events(
                 match obj.get("patternProperties") {
                   Some(Object(pat_map)) =>
                     for pat, pat_schema in pat_map {
-                      match ecma_regex_matches(pat, key) {
-                        Ok(true) => {
+                      match ecma_regex_eval(pat, key) {
+                        EcmaMatched => {
                           matched = true
                           match pat_schema {
                             False =>
@@ -653,7 +876,11 @@ fn SchemaDecoder::check_events(
                             _ => ()
                           }
                         }
-                        _ => ()
+                        EcmaBudgetExceeded(msg) =>
+                          return Err("EvaluationLimit(\{msg})")
+                        EcmaSyntaxError(msg) =>
+                          return Err("InvalidRegex(\{msg})")
+                        EcmaNoMatch => ()
                       }
                     }
                   _ => ()
@@ -675,14 +902,20 @@ fn SchemaDecoder::check_events(
       }
       PropertyValueClosed(obj_path, key, val, _) =>
         if !self.has_dynamic_ref {
-          let child_path = append_path_seg(obj_path, PathSeg::Key(key))
-          let child_schemas = resolve_must_hold_schemas(
-            self.validator,
-            child_path,
-          )
-          match self.validate_must_hold(child_schemas, val) {
-            Ok(_) => ()
-            Err(reason) => return Err(reason)
+          // Container values (`Object`/`Array`) were already validated by `ObjectClosed`/`ArrayClosed`.
+          match val {
+            Object(_) | Array(_) => ()
+            _ => {
+              let child_path = append_path_seg(obj_path, PathSeg::Key(key))
+              let child_schemas = resolve_must_hold_schemas(
+                self.validator,
+                child_path,
+              )
+              match self.validate_must_hold(child_schemas, val) {
+                Ok(_) => ()
+                Err(reason) => return Err(reason)
+              }
+            }
           }
         }
       ArrayItemClosed(arr_path, idx, val, items_so_far) => {
@@ -750,14 +983,19 @@ fn SchemaDecoder::check_events(
           }
         }
         if !self.has_dynamic_ref {
-          let child_path = append_path_seg(arr_path, PathSeg::Index(idx))
-          let child_schemas = resolve_must_hold_schemas(
-            self.validator,
-            child_path,
-          )
-          match self.validate_must_hold(child_schemas, val) {
-            Ok(_) => ()
-            Err(reason) => return Err(reason)
+          match val {
+            Object(_) | Array(_) => ()
+            _ => {
+              let child_path = append_path_seg(arr_path, PathSeg::Index(idx))
+              let child_schemas = resolve_must_hold_schemas(
+                self.validator,
+                child_path,
+              )
+              match self.validate_must_hold(child_schemas, val) {
+                Ok(_) => ()
+                Err(reason) => return Err(reason)
+              }
+            }
           }
         }
       }
@@ -793,6 +1031,480 @@ fn SchemaDecoder::check_events(
 }
 
 ///|
+/// Compute the tightest `maxLength` bound active on string values at `path`, if any.
+fn SchemaDecoder::active_string_max_length(
+  self : SchemaDecoder,
+  path : Array[PathSeg],
+) -> Int32? {
+  if self.has_dynamic_ref {
+    return None
+  }
+  let schemas = resolve_must_hold_schemas(self.validator, path)
+  let mut best : Int32? = None
+  for pair in schemas {
+    let (schema, base_uri) = pair
+    match schema {
+      Object(obj) => {
+        let vocab = vocab_for_base_uri(self.validator, base_uri)
+        if vocab.validation {
+          match obj.get("maxLength") {
+            Some(Number(n, repr~)) =>
+              match dec_from_json_number(n, repr) {
+                Some(dec) =>
+                  match dec.to_int_exact() {
+                    Some(limit) if limit >= 0 =>
+                      best = match best {
+                        None => Some(limit)
+                        Some(cur) => Some(if limit < cur { limit } else { cur })
+                      }
+                    _ => ()
+                  }
+                None => ()
+              }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  best
+}
+
+///|
+/// Bitmask for the 6 JSON value start categories:
+/// bit 0 (1): object (`{`)
+/// bit 1 (2): array (`[`)
+/// bit 2 (4): string (`"`)
+/// bit 3 (8): number/integer (`-`, `0`..`9`)
+/// bit 4 (16): boolean (`t`, `f`)
+/// bit 5 (32): null (`n`)
+fn json_type_name_bit(t : String) -> Int32 {
+  match t {
+    "object" => 1
+    "array" => 2
+    "string" => 4
+    "number" | "integer" => 8
+    "boolean" => 16
+    "null" => 32
+    _ => 63
+  }
+}
+
+///|
+fn json_value_start_bit(v : Json) -> Int32 {
+  match v {
+    Object(_) => 1
+    Array(_) => 2
+    String(_) => 4
+    Number(_, ..) => 8
+    True | False => 16
+    Null => 32
+  }
+}
+
+///|
+fn char_allowed_by_value_type_mask(c : Char, mask : Int32) -> Bool {
+  if c == '{' {
+    (mask & 1) != 0
+  } else if c == '[' {
+    (mask & 2) != 0
+  } else if c == '"' {
+    (mask & 4) != 0
+  } else if c == '-' || (c >= '0' && c <= '9') {
+    (mask & 8) != 0
+  } else if c == 't' || c == 'f' {
+    (mask & 16) != 0
+  } else if c == 'n' {
+    (mask & 32) != 0
+  } else {
+    false
+  }
+}
+
+///|
+/// Compute the sound bitmask of JSON value start types permitted unconditionally at `val_path`.
+fn SchemaDecoder::allowed_value_start_type_mask(
+  self : SchemaDecoder,
+  val_path : Array[PathSeg],
+) -> Int32 {
+  let schemas = resolve_must_hold_schemas(self.validator, val_path)
+  let mut mask : Int32 = 63
+  for pair in schemas {
+    if mask == 0 {
+      return 0
+    }
+    let (schema, base_uri) = pair
+    match schema {
+      False => return 0
+      Object(obj) => {
+        let vocab = vocab_for_base_uri(self.validator, base_uri)
+        if vocab.validation {
+          match obj.get("type") {
+            Some(String(t)) => mask = mask & json_type_name_bit(t)
+            Some(Array(arr)) => {
+              let mut union_bits : Int32 = 0
+              for item in arr {
+                match item {
+                  String(t) => union_bits = union_bits | json_type_name_bit(t)
+                  _ => ()
+                }
+              }
+              mask = mask & union_bits
+            }
+            _ => ()
+          }
+          match obj.get("const") {
+            Some(cv) => mask = mask & json_value_start_bit(cv)
+            None => ()
+          }
+          match obj.get("enum") {
+            Some(Array(arr)) => {
+              let mut union_bits : Int32 = 0
+              for item in arr {
+                union_bits = union_bits | json_value_start_bit(item)
+              }
+              mask = mask & union_bits
+            }
+            _ => ()
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  mask
+}
+
+///|
+/// Filter a small set of ASCII JSON-structural `CharRange`s using predicate `keep`.
+fn filter_ascii_ranges(
+  ranges : Array[CharRange],
+  keep : (Char) -> Bool,
+) -> Array[CharRange] {
+  let out : Array[CharRange] = []
+  for r in ranges {
+    if r.end > 127 {
+      out.push(r)
+      continue
+    }
+    let mut cur_start : Int32 = -1
+    let mut cur_end : Int32 = -1
+    for cp = r.start; cp <= r.end; cp = cp + 1 {
+      let ok = match cp.to_char() {
+        Some(ch) => keep(ch)
+        None => false
+      }
+      if ok {
+        if cur_start < 0 {
+          cur_start = cp
+          cur_end = cp
+        } else {
+          cur_end = cp
+        }
+      } else if cur_start >= 0 {
+        out.push({ start: cur_start, end: cur_end, })
+        cur_start = -1
+        cur_end = -1
+      }
+    }
+    if cur_start >= 0 {
+      out.push({ start: cur_start, end: cur_end, })
+    }
+  }
+  out
+}
+
+///|
+/// Check necessary-condition mid-stream constraints on `inc` before feeding `c`:
+/// - Reject `,` when an array is already at `maxItems` or an object is at `maxProperties`.
+/// - Reject impossible first characters when expecting a JSON value whose unconditional
+///   schema restricts `type` / `const` / `enum` / `false`.
+fn SchemaDecoder::check_pre_char_pruning(
+  self : SchemaDecoder,
+  inc : IncJsonState,
+  c : Char,
+) -> Result[Unit, String] {
+  if !is_json_ws(c) {
+    match inc.active_expecting_value_info() {
+      Some((val_path, allow_close_bracket)) =>
+        if !(allow_close_bracket && c == ']') {
+          let type_mask = self.allowed_value_start_type_mask(val_path)
+          if type_mask != 63 && !char_allowed_by_value_type_mask(c, type_mask) {
+            return Err(
+              "[type] value cannot start with '\{c}' under active schema constraints",
+            )
+          }
+        }
+      None => ()
+    }
+  }
+  if c == ',' {
+    match inc.active_array_comma_info() {
+      Some((arr_path, cur_len)) => {
+        let arr_schemas = resolve_must_hold_schemas(self.validator, arr_path)
+        for pair in arr_schemas {
+          let (schema, base_uri) = pair
+          match schema {
+            Object(obj) => {
+              let vocab = vocab_for_base_uri(self.validator, base_uri)
+              if vocab.validation {
+                match obj.get("maxItems") {
+                  Some(max_items_json) =>
+                    match
+                      compare_count_with_json_num(cur_len + 1, max_items_json) {
+                      Some(cmp) if cmp > 0 =>
+                        return Err(
+                          "[maxItems] cannot start another array item; length \{cur_len} already reached maxItems",
+                        )
+                      _ => ()
+                    }
+                  None => ()
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+    match inc.active_object_comma_info() {
+      Some((obj_path, cur_len)) => {
+        let obj_schemas = resolve_must_hold_schemas(self.validator, obj_path)
+        for pair in obj_schemas {
+          let (schema, base_uri) = pair
+          match schema {
+            Object(obj) => {
+              let vocab = vocab_for_base_uri(self.validator, base_uri)
+              if vocab.validation {
+                match obj.get("maxProperties") {
+                  Some(max_props_json) =>
+                    match
+                      compare_count_with_json_num(cur_len + 1, max_props_json) {
+                      Some(cmp) if cmp > 0 =>
+                        return Err(
+                          "[maxProperties] cannot start another object property; count \{cur_len} already reached maxProperties",
+                        )
+                      _ => ()
+                    }
+                  None => ()
+                }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  Ok(())
+}
+
+///|
+/// Check necessary-condition post-char invariants on `inc` (e.g., mid-string `maxLength`).
+fn SchemaDecoder::check_post_char_pruning(
+  self : SchemaDecoder,
+  inc : IncJsonState,
+) -> Result[Unit, String] {
+  match inc.active_normal_string_info() {
+    Some((false, val_path, cur_cp_len)) =>
+      match self.active_string_max_length(val_path) {
+        Some(limit) if cur_cp_len > limit =>
+          return Err(
+            "[maxLength] string prefix length \{cur_cp_len} already exceeds maxLength \{limit}",
+          )
+        _ => ()
+      }
+    _ => ()
+  }
+  match inc.active_expecting_next_item_info() {
+    Some((false, arr_path, cur_len)) if cur_len > 0 => {
+      let arr_schemas = resolve_must_hold_schemas(self.validator, arr_path)
+      for pair in arr_schemas {
+        let (schema, base_uri) = pair
+        match schema {
+          Object(obj) => {
+            let vocab = vocab_for_base_uri(self.validator, base_uri)
+            if vocab.validation {
+              match obj.get("maxItems") {
+                Some(max_items_json) =>
+                  match
+                    compare_count_with_json_num(cur_len + 1, max_items_json) {
+                    Some(cmp) if cmp > 0 =>
+                      return Err(
+                        "[maxItems] cannot start another array item; length \{cur_len} already reached maxItems",
+                      )
+                    _ => ()
+                  }
+                None => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    Some((true, obj_path, cur_len)) if cur_len > 0 => {
+      let obj_schemas = resolve_must_hold_schemas(self.validator, obj_path)
+      for pair in obj_schemas {
+        let (schema, base_uri) = pair
+        match schema {
+          Object(obj) => {
+            let vocab = vocab_for_base_uri(self.validator, base_uri)
+            if vocab.validation {
+              match obj.get("maxProperties") {
+                Some(max_props_json) =>
+                  match
+                    compare_count_with_json_num(cur_len + 1, max_props_json) {
+                    Some(cmp) if cmp > 0 =>
+                      return Err(
+                        "[maxProperties] cannot start another object property; count \{cur_len} already reached maxProperties",
+                      )
+                    _ => ()
+                  }
+                None => ()
+              }
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+    _ => ()
+  }
+  Ok(())
+}
+
+///|
+fn hex_u16_val(u : Int32) -> Int32? {
+  if u >= 48 && u <= 57 {
+    Some(u - 48)
+  } else if u >= 65 && u <= 70 {
+    Some(u - 55)
+  } else if u >= 97 && u <= 102 {
+    Some(u - 87)
+  } else {
+    None
+  }
+}
+
+///|
+/// Scan a candidate token while inside `InString(_, StrNormal, _)`:
+/// if `s` consists strictly of complete JSON string body characters/escapes (no unescaped `"`,
+/// no raw control chars, no unterminated escape, no lone surrogate), return `Some(decoded_cp_len)`
+/// in O(len(s)) with zero heap allocations so `mask_vocab` stays fast on plain AND escaped vocabularies.
+fn scan_open_string_body_token(s : String) -> Int32? {
+  let n = s.length()
+  let mut i = 0
+  let mut cp_len = 0
+  while i < n {
+    let u = s.code_unit_at(i).to_int()
+    if u < 0x20 || u == 34 {
+      return None
+    }
+    if u != 92 {
+      // Handle raw UTF-16 surrogate pairs in MoonBit `String` as 1 Unicode scalar value
+      if u >= 0xD800 && u <= 0xDBFF {
+        if i + 1 >= n {
+          return None
+        }
+        let u2 = s.code_unit_at(i + 1).to_int()
+        if u2 < 0xDC00 || u2 > 0xDFFF {
+          return None
+        }
+        cp_len += 1
+        i += 2
+      } else if u >= 0xDC00 && u <= 0xDFFF {
+        return None
+      } else {
+        cp_len += 1
+        i += 1
+      }
+    } else {
+      if i + 1 >= n {
+        return None
+      }
+      let esc = s.code_unit_at(i + 1).to_int()
+      if esc == 34 ||
+        esc == 92 ||
+        esc == 47 ||
+        esc == 98 ||
+        esc == 102 ||
+        esc == 110 ||
+        esc == 114 ||
+        esc == 116 {
+        cp_len += 1
+        i += 2
+      } else if esc == 117 {
+        if i + 6 > n {
+          return None
+        }
+        let mut h = 0
+        for j = 0; j < 4; j = j + 1 {
+          match hex_u16_val(s.code_unit_at(i + 2 + j).to_int()) {
+            Some(d) => h = (h << 4) | d
+            None => return None
+          }
+        }
+        if h >= 0xD800 && h <= 0xDBFF {
+          // Require complete low surrogate pair inside `s` to stay on the zero-clone path.
+          if i + 12 > n ||
+            s.code_unit_at(i + 6).to_int() != 92 ||
+            s.code_unit_at(i + 7).to_int() != 117 {
+            return None
+          }
+          let mut lo = 0
+          for j = 0; j < 4; j = j + 1 {
+            match hex_u16_val(s.code_unit_at(i + 8 + j).to_int()) {
+              Some(d) => lo = (lo << 4) | d
+              None => return None
+            }
+          }
+          if lo < 0xDC00 || lo > 0xDFFF {
+            return None
+          }
+          cp_len += 1
+          i += 12
+        } else if h >= 0xDC00 && h <= 0xDFFF {
+          return None
+        } else {
+          cp_len += 1
+          i += 6
+        }
+      } else {
+        return None
+      }
+    }
+  }
+  Some(cp_len)
+}
+
+///|
+/// Return `true` iff `s` is a non-empty token containing only JSON number characters
+/// (`-`, `+`, `.`, `e`, `E`, `0`..`9`) with no structural delimiter or whitespace.
+/// Because `domain_gbnf` already validated JSON number syntax, such a token starting
+/// at `ExpectValue` stays inside `InNumber` and cannot fire any `IncJsonEvent`.
+fn is_pure_incomplete_number_token(s : String) -> Bool {
+  if s.length() == 0 {
+    return false
+  }
+  for c in s {
+    let ok = (c >= '0' && c <= '9') ||
+      c == '-' ||
+      c == '+' ||
+      c == '.' ||
+      c == 'e' ||
+      c == 'E'
+    if !ok {
+      return false
+    }
+  }
+  true
+}
+
+///|
 /// Speculatively check whether `s` passes Layer 2 incremental JSON parsing and
 /// mid-stream semantic checks without mutating `self` (assuming GBNF syntax already passed).
 fn SchemaDecoder::can_accept_str_inc_only(
@@ -804,13 +1516,22 @@ fn SchemaDecoder::can_accept_str_inc_only(
     None => return false
   }
   for c in s {
+    match self.check_pre_char_pruning(inc, c) {
+      Ok(_) => ()
+      Err(_) => return false
+    }
     match inc.accept_char(c) {
       Err(_) => return false
-      Ok(events) =>
+      Ok(events) => {
         match self.check_events(events) {
           Ok(_) => ()
           Err(_) => return false
         }
+        match self.check_post_char_pruning(inc) {
+          Ok(_) => ()
+          Err(_) => return false
+        }
+      }
     }
   }
   true
@@ -846,6 +1567,13 @@ pub fn SchemaDecoder::accept_char(self : SchemaDecoder, c : Char) -> Bool {
         Some(inc) => inc.clone()
         None => return false
       }
+      match self.check_pre_char_pruning(inc_next, c) {
+        Ok(_) => ()
+        Err(reason) => {
+          self.last_err = Some(reason)
+          return false
+        }
+      }
       match inc_next.accept_char(c) {
         Err(msg) => {
           self.last_err = Some("JSON syntax error: \{msg}")
@@ -853,12 +1581,19 @@ pub fn SchemaDecoder::accept_char(self : SchemaDecoder, c : Char) -> Bool {
         }
         Ok(events) =>
           match self.check_events(events) {
-            Ok(_) => {
-              self.gbnf_state = gbnf_next
-              self.inc_json = Some(inc_next)
-              self.last_err = None
-              true
-            }
+            Ok(_) =>
+              match self.check_post_char_pruning(inc_next) {
+                Ok(_) => {
+                  self.gbnf_state = gbnf_next
+                  self.inc_json = Some(inc_next)
+                  self.last_err = None
+                  true
+                }
+                Err(reason) => {
+                  self.last_err = Some(reason)
+                  false
+                }
+              }
             Err(reason) => {
               self.last_err = Some(reason)
               false
@@ -941,12 +1676,19 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
         None => return false
       }
       for c in s {
+        match self.check_pre_char_pruning(inc_next, c) {
+          Ok(_) => ()
+          Err(reason) => {
+            self.last_err = Some(reason)
+            return false
+          }
+        }
         match inc_next.accept_char(c) {
           Err(msg) => {
             self.last_err = Some("JSON syntax error: \{msg}")
             return false
           }
-          Ok(events) =>
+          Ok(events) => {
             match self.check_events(events) {
               Ok(_) => ()
               Err(reason) => {
@@ -954,6 +1696,14 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
                 return false
               }
             }
+            match self.check_post_char_pruning(inc_next) {
+              Ok(_) => ()
+              Err(reason) => {
+                self.last_err = Some(reason)
+                return false
+              }
+            }
+          }
         }
       }
       self.gbnf_state = gbnf_next
@@ -987,11 +1737,15 @@ pub fn SchemaDecoder::can_accept_codepoint(
         Some(st) => st.clone()
         None => return false
       }
+      match self.check_pre_char_pruning(inc, c) {
+        Ok(_) => ()
+        Err(_) => return false
+      }
       match inc.accept_char(c) {
         Err(_) => false
         Ok(events) =>
           match self.check_events(events) {
-            Ok(_) => true
+            Ok(_) => self.check_post_char_pruning(inc) is Ok(_)
             Err(_) => false
           }
       }
@@ -1050,12 +1804,37 @@ pub fn SchemaDecoder::is_complete(self : SchemaDecoder) -> Bool {
 }
 
 ///|
-/// Return the normalized union of Unicode code point ranges syntactically allowed next.
+/// Return the normalized union of Unicode code point ranges allowed next.
 pub fn SchemaDecoder::allowed_ranges(self : SchemaDecoder) -> Array[CharRange] {
   if self.dead {
-    []
-  } else {
-    self.gbnf_state.allowed_ranges()
+    return []
+  }
+  let base = self.gbnf_state.allowed_ranges()
+  match self.mode {
+    PureGbnf => base
+    StatefulLayer2 =>
+      match self.inc_json {
+        None => base
+        Some(inc) => {
+          match inc.active_expecting_value_info() {
+            Some((val_path, allow_close_bracket)) => {
+              let type_mask = self.allowed_value_start_type_mask(val_path)
+              if type_mask != 63 {
+                return filter_ascii_ranges(base, fn(ch) {
+                  is_json_ws(ch) ||
+                  (allow_close_bracket && ch == ']') ||
+                  char_allowed_by_value_type_mask(ch, type_mask)
+                })
+              }
+            }
+            None => ()
+          }
+          if self.check_pre_char_pruning(inc, ',') is Err(_) {
+            return filter_ascii_ranges(base, fn(ch) { ch != ',' })
+          }
+          base
+        }
+      }
   }
 }
 
@@ -1088,11 +1867,60 @@ pub fn SchemaDecoder::mask_vocab(
       }
       let mask = self.gbnf_state.mask_vocab(vocab, eos_token_id~)
       let complete = self.is_complete()
+      // Zero-clone fast path #1: inside a normal string body (plain OR complete escape tokens
+      // such as `\u0071123` that do not close the string cannot fire any `IncJsonEvent`).
+      let fast_str_info : (Bool, Int32, Int32?)? = match self.inc_json {
+        Some(inc) =>
+          match inc.active_normal_string_info() {
+            Some((is_key, val_path, cur_cp_len)) => {
+              let max_len = if is_key {
+                None
+              } else {
+                self.active_string_max_length(val_path)
+              }
+              Some((is_key, cur_cp_len, max_len))
+            }
+            None => None
+          }
+        None => None
+      }
+      // Zero-clone fast path #2: expecting a JSON value where numbers are allowed (`type_mask & 8 != 0`):
+      // pure incomplete number tokens (already syntax-checked by `domain_gbnf`) cannot fire any `IncJsonEvent`.
+      let fast_expect_num : Bool = match self.inc_json {
+        Some(inc) =>
+          match inc.active_expecting_value_info() {
+            Some((val_path, _)) =>
+              (self.allowed_value_start_type_mask(val_path) & 8) != 0
+            None => false
+          }
+        None => false
+      }
       for id = 0; id < n; id = id + 1 {
         if id == eos_token_id {
           mask[id] = complete
         } else if mask[id] {
-          mask[id] = self.can_accept_str_inc_only(vocab[id])
+          let tok = vocab[id]
+          match fast_str_info {
+            Some((_, cur_cp_len, max_len_opt)) =>
+              match scan_open_string_body_token(tok) {
+                Some(tok_cp) =>
+                  match max_len_opt {
+                    None => ()
+                    Some(limit) =>
+                      if cur_cp_len + tok_cp > limit {
+                        mask[id] = false
+                      }
+                  }
+                None => mask[id] = self.can_accept_str_inc_only(tok)
+              }
+            None =>
+              if fast_expect_num && is_pure_incomplete_number_token(tok) {
+                // `domain_gbnf` already validated JSON number prefix syntax and `type_mask` permits numbers.
+                ()
+              } else {
+                mask[id] = self.can_accept_str_inc_only(tok)
+              }
+          }
         }
       }
       mask
@@ -1137,6 +1965,7 @@ pub fn SchemaDecoder::clone(self : SchemaDecoder) -> SchemaDecoder {
     gbnf_state: self.gbnf_state.clone(),
     inc_json: inc_copy,
     raw_buf: self.raw_buf.copy(),
+    domain_gbnf_text: self.domain_gbnf_text,
     has_dynamic_ref: self.has_dynamic_ref,
     initial_dead: self.initial_dead,
     dead: self.dead,

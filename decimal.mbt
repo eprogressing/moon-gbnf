@@ -3,15 +3,11 @@
 /// Normalized invariant:
 /// - If `coeff.is_zero()`, then `neg == false` and `exp10 == 0L`.
 /// - Otherwise `coeff > 0` and `coeff` has no trailing base-10 zeros.
-pub struct DecNum {
+priv struct DecNum {
   neg : Bool
   coeff : @bigint.BigInt
-  exp10 : Int64
+  exp10 : @bigint.BigInt
 }
-
-///|
-/// Exponent clamp limit so `exp10` differences never overflow `Int64`.
-let dec_max_exp10 : Int64 = 1_000_000_000_000_000L
 
 ///|
 /// Build a `BigInt` from an array of ASCII digit characters in `[start, end)`.
@@ -46,7 +42,7 @@ fn dec_bigint_from_digits(
 
 ///|
 /// Parse any valid JSON decimal number string into a canonical `DecNum`.
-pub fn parse_dec_num(s : String) -> DecNum? {
+fn parse_dec_num(s : String) -> DecNum? {
   let chars = s.to_array()
   let len = chars.length()
   if len == 0 {
@@ -95,8 +91,8 @@ pub fn parse_dec_num(s : String) -> DecNum? {
       return None
     }
   }
-  // Optional exponent part
-  let mut raw_exp : Int64 = 0L
+  // Optional exponent part (arbitrary precision BigInt, zero clamping)
+  let mut raw_exp = @bigint.BigInt::from_int(0)
   if i < len && (chars[i] == 'e' || chars[i] == 'E') {
     i += 1
     let mut exp_neg = false
@@ -104,26 +100,20 @@ pub fn parse_dec_num(s : String) -> DecNum? {
       exp_neg = chars[i] == '-'
       i += 1
     }
-    let exp_start = i
-    let mut exp_abs : Int64 = 0L
+    let exp_digits : Array[Int32] = []
     while i < len {
       let c = chars[i]
       if c >= '0' && c <= '9' {
-        let d = (c.to_int() - 48).to_int64()
-        if exp_abs < dec_max_exp10 {
-          exp_abs = exp_abs * 10L + d
-          if exp_abs > dec_max_exp10 {
-            exp_abs = dec_max_exp10
-          }
-        }
+        exp_digits.push(c.to_int() - 48)
         i += 1
       } else {
         break
       }
     }
-    if i == exp_start {
+    if exp_digits.length() == 0 {
       return None
     }
+    let exp_abs = dec_bigint_from_digits(exp_digits, 0, exp_digits.length())
     raw_exp = if exp_neg { -exp_abs } else { exp_abs }
   }
   if i != len {
@@ -135,7 +125,8 @@ pub fn parse_dec_num(s : String) -> DecNum? {
     first_nz += 1
   }
   if first_nz == digits.length() {
-    return Some({ neg: false, coeff: @bigint.BigInt::from_int(0), exp10: 0L, })
+    let zero = @bigint.BigInt::from_int(0)
+    return Some({ neg: false, coeff: zero, exp10: zero, })
   }
   // Strip trailing zeros
   let mut last_nz = digits.length()
@@ -145,13 +136,15 @@ pub fn parse_dec_num(s : String) -> DecNum? {
     stripped_zeros += 1L
   }
   let coeff = dec_bigint_from_digits(digits, first_nz, last_nz)
-  let exp10 = raw_exp - frac_digits + stripped_zeros
+  let exp10 = raw_exp -
+    @bigint.BigInt::from_int64(frac_digits) +
+    @bigint.BigInt::from_int64(stripped_zeros)
   Some({ neg, coeff, exp10, })
 }
 
 ///|
 /// Construct a `DecNum` from a JSON number's `Double` value and optional exact text representation.
-pub fn dec_from_json_number(n : Double, repr : String?) -> DecNum? {
+fn dec_from_json_number(n : Double, repr : String?) -> DecNum? {
   match repr {
     Some(r) => parse_dec_num(r)
     None =>
@@ -166,7 +159,7 @@ pub fn dec_from_json_number(n : Double, repr : String?) -> DecNum? {
 ///|
 /// Exact mathematical ordering of two `DecNum` values (`-1`, `0`, `1`).
 /// Avoids huge `BigInt` shifts even when exponents differ by millions.
-pub fn DecNum::compare(self : DecNum, other : DecNum) -> Int32 {
+fn DecNum::compare(self : DecNum, other : DecNum) -> Int32 {
   let z1 = self.coeff.is_zero()
   let z2 = other.coeff.is_zero()
   if z1 && z2 {
@@ -183,8 +176,8 @@ pub fn DecNum::compare(self : DecNum, other : DecNum) -> Int32 {
   }
   let s1 = self.coeff.to_string()
   let s2 = other.coeff.to_string()
-  let mag1 = s1.length().to_int64() + self.exp10
-  let mag2 = s2.length().to_int64() + other.exp10
+  let mag1 = @bigint.BigInt::from_int(s1.length()) + self.exp10
+  let mag2 = @bigint.BigInt::from_int(s2.length()) + other.exp10
   let mag_cmp = if mag1 < mag2 {
     -1
   } else if mag1 > mag2 {
@@ -228,7 +221,7 @@ pub fn DecNum::compare(self : DecNum, other : DecNum) -> Int32 {
 
 ///|
 /// Exact numerical equality between two canonical `DecNum` values.
-pub fn DecNum::eq(self : DecNum, other : DecNum) -> Bool {
+fn DecNum::eq(self : DecNum, other : DecNum) -> Bool {
   self.neg == other.neg &&
   self.exp10 == other.exp10 &&
   self.coeff == other.coeff
@@ -236,8 +229,8 @@ pub fn DecNum::eq(self : DecNum, other : DecNum) -> Bool {
 
 ///|
 /// Return `true` iff this `DecNum` represents an exact mathematical integer.
-pub fn DecNum::is_integer(self : DecNum) -> Bool {
-  self.coeff.is_zero() || self.exp10 >= 0L
+fn DecNum::is_integer(self : DecNum) -> Bool {
+  self.coeff.is_zero() || self.exp10 >= @bigint.BigInt::from_int(0)
 }
 
 ///|
@@ -256,15 +249,16 @@ fn bigint_gcd(a : @bigint.BigInt, b : @bigint.BigInt) -> @bigint.BigInt {
 ///|
 /// Exact mathematical `multipleOf` test: `self / divisor` is an integer,
 /// with `divisor > 0`. Runs in O(log(divisor)) with zero OOM risk even for `1e308 / 0.5`.
-pub fn DecNum::is_multiple_of(self : DecNum, divisor : DecNum) -> Bool {
+fn DecNum::is_multiple_of(self : DecNum, divisor : DecNum) -> Bool {
   if divisor.neg || divisor.coeff.is_zero() {
     return false
   }
   if self.coeff.is_zero() {
     return true
   }
+  let zero = @bigint.BigInt::from_int(0)
   let diff = self.exp10 - divisor.exp10
-  if diff < 0L {
+  if diff < zero {
     return false
   }
   let g = bigint_gcd(self.coeff, divisor.coeff)
@@ -275,7 +269,7 @@ pub fn DecNum::is_multiple_of(self : DecNum, divisor : DecNum) -> Bool {
   }
   // Strip up to `diff` factors of 2
   let twos = rem.ctz()
-  if twos.to_int64() > diff {
+  if @bigint.BigInt::from_int(twos) > diff {
     return false
   }
   if twos > 0 {
@@ -286,10 +280,10 @@ pub fn DecNum::is_multiple_of(self : DecNum, divisor : DecNum) -> Bool {
   }
   // Strip up to `diff` factors of 5
   let five = @bigint.BigInt::from_int(5)
-  let mut fives : Int64 = 0L
+  let mut fives = zero
   while fives < diff && (rem % five).is_zero() {
     rem = rem / five
-    fives += 1L
+    fives = fives + one
     if rem == one {
       return true
     }
@@ -299,22 +293,22 @@ pub fn DecNum::is_multiple_of(self : DecNum, divisor : DecNum) -> Bool {
 
 ///|
 /// Convert an exact integer `DecNum` into a 32-bit signed `Int` if it fits in range.
-pub fn DecNum::to_int_exact(self : DecNum) -> Int32? {
+fn DecNum::to_int_exact(self : DecNum) -> Int32? {
   if !self.is_integer() {
     return None
   }
   if self.coeff.is_zero() {
     return Some(0)
   }
-  if self.exp10 > 10L || self.coeff.bit_length() > 35 {
+  if self.exp10 > @bigint.BigInt::from_int(10) || self.coeff.bit_length() > 35 {
     return None
   }
   let mut val = self.coeff
   let ten = @bigint.BigInt::from_int(10)
-  let mut e = self.exp10
-  while e > 0L {
+  let mut e = self.exp10.to_int()
+  while e > 0 {
     val = val * ten
-    e -= 1L
+    e -= 1
   }
   let signed = if self.neg { -val } else { val }
   let min_i32 = @bigint.BigInt::from_int(-2147483648)
@@ -327,8 +321,100 @@ pub fn DecNum::to_int_exact(self : DecNum) -> Int32? {
 }
 
 ///|
+/// Convert an arbitrary-precision `DecNum` into an exact inclusive `Int64` integer bound:
+/// - `is_lower=true, exclusive=false`: `ceil(self)`
+/// - `is_lower=true, exclusive=true`: `floor(self) + 1`
+/// - `is_lower=false, exclusive=false`: `floor(self)`
+/// - `is_lower=false, exclusive=true`: `ceil(self) - 1`
+/// Returns `None` if the exact integer bound falls outside signed `Int64` range.
+fn DecNum::to_int64_bound(
+  self : DecNum,
+  is_lower : Bool,
+  exclusive : Bool,
+) -> Int64? {
+  let zero = @bigint.BigInt::from_int(0)
+  let one = @bigint.BigInt::from_int(1)
+  let min_i64 = @bigint.BigInt::from_int64(-9223372036854775808L)
+  let max_i64 = @bigint.BigInt::from_int64(9223372036854775807L)
+
+  let bound_big : @bigint.BigInt = if self.coeff.is_zero() {
+    if exclusive {
+      if is_lower {
+        one
+      } else {
+        -one
+      }
+    } else {
+      zero
+    }
+  } else if self.exp10 >= zero {
+    // Exact integer value: reject huge exponents before expanding.
+    if self.exp10 > @bigint.BigInt::from_int(20) || self.coeff.bit_length() > 70 {
+      return None
+    }
+    let mut val = self.coeff
+    let ten = @bigint.BigInt::from_int(10)
+    let mut e = self.exp10.to_int()
+    while e > 0 {
+      val = val * ten
+      e -= 1
+    }
+    let signed = if self.neg { -val } else { val }
+    if exclusive {
+      if is_lower {
+        signed + one
+      } else {
+        signed - one
+      }
+    } else {
+      signed
+    }
+  } else {
+    // Strictly non-integer value (`exp10 < 0` and normalized `coeff` has no trailing zeros).
+    // For any non-integer x: ceil(x) == floor(x) + 1, so inclusive and exclusive bounds coincide.
+    let neg_exp = -self.exp10
+    let s = self.coeff.to_string()
+    let slen_big = @bigint.BigInt::from_int(s.length())
+    let (fl, cl) = if slen_big <= neg_exp {
+      // 0 < |x| < 1
+      if self.neg {
+        (-one, zero)
+      } else {
+        (zero, one)
+      }
+    } else {
+      let split = (slen_big - neg_exp).to_int()
+      if split > 22 {
+        return None
+      }
+      let digits : Array[Int32] = []
+      for i = 0; i < split; i = i + 1 {
+        digits.push(s.code_unit_at(i).to_int() - 48)
+      }
+      let int_part = dec_bigint_from_digits(digits, 0, split)
+      if self.neg {
+        (-(int_part + one), -int_part)
+      } else {
+        (int_part, int_part + one)
+      }
+    }
+    if is_lower {
+      cl
+    } else {
+      fl
+    }
+  }
+
+  if bound_big < min_i64 || bound_big > max_i64 {
+    None
+  } else {
+    Some(bound_big.to_int64())
+  }
+}
+
+///|
 /// Parse a JSON document preserving exact raw numeric text in `Json::Number(_, repr=Some(...))`.
-pub fn parse_json_exact(s : String) -> Result[Json, String] {
+fn parse_json_exact(s : String) -> Result[Json, String] {
   let doc = @json.parse(s, preserve_number_repr=true) catch {
     e => return Err("\{e}")
   }
@@ -338,7 +424,7 @@ pub fn parse_json_exact(s : String) -> Result[Json, String] {
 ///|
 /// JSON Schema Draft 2020-12 structural equality (`Number` compared by exact decimal value,
 /// `True != 1`, `False != 0`, `Object` key-order independent, `Array` order dependent).
-pub fn json_deep_equal(a : Json, b : Json) -> Bool {
+fn json_deep_equal(a : Json, b : Json) -> Bool {
   match (a, b) {
     (Null, Null) => true
     (True, True) => true

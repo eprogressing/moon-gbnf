@@ -210,6 +210,10 @@ test "compile_schema_playground: pattern, allOf, min/max, additionalProperties" 
     #|      "required": ["count"]
     #|    }
     #|  ],
+    #|  "properties": {
+    #|    "code": true,
+    #|    "count": true
+    #|  },
     #|  "additionalProperties": false
     #|}
   let res = parse_json_obj(@playground_bridge.compile_schema_playground(schema))
@@ -539,8 +543,8 @@ test "validate_draft2020_playground: valid, invalid details, format_assertion, a
 
 ///|
 test "compile_schema_playground: reports Layer 1 vs Layer 2 routing and invalid schemas" {
-  // Layer 1 schema -> ok: true, layer2_supported: true, decoder_mode: "layer1_pure_gbnf"
-  let l1_schema = "{\"type\":\"integer\",\"minimum\":1,\"maximum\":9}"
+  // Provably exact Draft 2020-12 CFG schema -> ok: true, layer2_supported: true, decoder_mode: "layer1_pure_gbnf"
+  let l1_schema = "{\"type\":\"string\",\"minLength\":1,\"maxLength\":16}"
   let l1 = parse_json_obj(
     @playground_bridge.compile_schema_playground(l1_schema),
   )
@@ -582,17 +586,18 @@ test "step_decode_playground: Layer 1/2 auto-routing, uniqueItems, multipleOf, o
   assert_eq(get_string(gbnf_step, "decoder_mode"), "gbnf")
   assert_eq(gbnf_step.get("layer2_error"), Some(Json::null()))
 
-  // Layer 1 schema auto-routes to layer1_pure_gbnf; schema_layer2 forces layer2_stateful
-  let l1_schema = "{\"type\":\"integer\",\"minimum\":1,\"maximum\":9}"
+  // Exact Draft 2020-12 CFG schema auto-routes to layer1_pure_gbnf; schema_layer2 forces layer2_stateful
+  let l1_exact = "{\"type\":\"string\",\"minLength\":1,\"maxLength\":9}"
   let l1_auto = parse_json_obj(
     @playground_bridge.step_decode_playground(
-      l1_schema, "schema", "5", "[\"<eos>\",\"5\"]",
+      l1_exact, "schema", "\"hi\"", "[\"<eos>\",\"a\"]",
     ),
   )
   assert_eq(get_bool(l1_auto, "ok"), true)
   assert_eq(get_bool(l1_auto, "is_complete"), true)
   assert_eq(get_string(l1_auto, "decoder_mode"), "layer1_pure_gbnf")
 
+  let l1_schema = "{\"type\":\"integer\",\"minimum\":1,\"maximum\":9}"
   let l1_forced = parse_json_obj(
     @playground_bridge.step_decode_playground(
       l1_schema, "schema_layer2", "5", "[\"<eos>\",\"5\"]",

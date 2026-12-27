@@ -367,15 +367,7 @@ pub fn compile_schema_playground(schema : String) -> String {
       let dec_mode = dec.mode()
       root["layer2_supported"] = Json::boolean(true)
       root["decoder_mode"] = Json::string(decoder_mode_name(dec_mode))
-      let domain_gbnf = match dec_mode {
-        StatefulLayer2 =>
-          match @gbnf.parse_json_exact(schema) {
-            Ok(doc) => @gbnf.build_layer2_domain_gbnf(doc)
-            Err(_) => ""
-          }
-        PureGbnf => ""
-      }
-      root["domain_gbnf"] = Json::string(domain_gbnf)
+      root["domain_gbnf"] = Json::string(dec.domain_gbnf().unwrap_or(""))
     }
     Err(_) => {
       root["layer2_supported"] = Json::boolean(false)
@@ -409,6 +401,58 @@ fn detect_eos_token_id(tokens : Array[String]) -> Int32 {
 }
 
 ///|
+
+///|
+fn parse_exact_eos_int32(n : Double, repr : String?) -> Int32? {
+  match repr {
+    Some(r) => {
+      // Reject scientific notation / fractional forms like `1e-999` or `0.0` that could underflow.
+      let chars = r.to_array()
+      if chars.length() == 0 {
+        return None
+      }
+      let mut i = 0
+      let mut neg = false
+      if chars[0] == '-' {
+        neg = true
+        i = 1
+        if i >= chars.length() {
+          return None
+        }
+      }
+      let mut acc : Int64 = 0L
+      while i < chars.length() {
+        let c = chars[i]
+        if c < '0' || c > '9' {
+          return None
+        }
+        acc = acc * 10L + (c.to_int() - 48).to_int64()
+        if acc > 2147483648L {
+          return None
+        }
+        i += 1
+      }
+      let signed = if neg { -acc } else { acc }
+      if signed < -2147483648L || signed > 2147483647L {
+        None
+      } else {
+        Some(signed.to_int())
+      }
+    }
+    None =>
+      if n.is_nan() ||
+        n.is_inf() ||
+        n.floor() != n ||
+        n < -2147483648.0 ||
+        n > 2147483647.0 {
+        None
+      } else {
+        Some(n.to_int())
+      }
+  }
+}
+
+///|
 fn parse_vocab_json(
   vocab_json : String,
 ) -> Result[(Array[String], Int32), String] {
@@ -416,7 +460,7 @@ fn parse_vocab_json(
   if trimmed.is_empty() {
     return Ok(([], -1))
   }
-  let parsed = @json.parse(trimmed) catch {
+  let parsed = @json.parse(trimmed, preserve_number_repr=true) catch {
     e => return Err("Invalid vocab_json: \{e}")
   }
   match parsed {
@@ -438,17 +482,20 @@ fn parse_vocab_json(
       let eos_id : Int32 = match obj.get("eos_token_id") {
         None => detect_eos_token_id(tokens)
         Some(Null) => -1
-        Some(Number(n, ..)) =>
-          if n.is_nan() ||
-            n.is_inf() ||
-            n.floor() != n ||
-            n < -2147483648.0 ||
-            n > 2147483647.0 {
-            return Err(
-              "vocab_json 'eos_token_id' field must be an Int32 integer",
-            )
-          } else {
-            n.to_int()
+        Some(Number(n, repr=r)) =>
+          match parse_exact_eos_int32(n, r) {
+            Some(v) =>
+              if v < -1 || v >= tokens.length() {
+                return Err(
+                  "vocab_json 'eos_token_id' (\{v}) out of range: expected -1 or 0..(\{tokens.length() - 1})",
+                )
+              } else {
+                v
+              }
+            None =>
+              return Err(
+                "vocab_json 'eos_token_id' field must be an exact Int32 integer",
+              )
           }
         Some(_) =>
           return Err("vocab_json 'eos_token_id' field must be an integer")
@@ -470,6 +517,7 @@ fn step_error_response(message : String) -> String {
   root["valid_prefix_len"] = Json::number(0.0)
   root["rejection_index"] = Json::number(-1.0)
   root["is_complete"] = Json::boolean(false)
+  root["prefix_is_complete"] = Json::boolean(false)
   root["active_stacks"] = Json::number(0.0)
   root["allowed_ranges"] = Json::array([])
   root["next_chars_preview"] = Json::string("")
@@ -489,6 +537,7 @@ fn build_step_response(
   valid_prefix_len : Int32,
   rejection_index : Int32,
   is_complete : Bool,
+  prefix_is_complete : Bool,
   active_stacks : Int32,
   ranges : Array[@gbnf.CharRange],
   vocab : Array[String],
@@ -526,6 +575,7 @@ fn build_step_response(
   root["valid_prefix_len"] = Json::number(valid_prefix_len.to_double())
   root["rejection_index"] = Json::number(rejection_index.to_double())
   root["is_complete"] = Json::boolean(is_complete)
+  root["prefix_is_complete"] = Json::boolean(prefix_is_complete)
   root["active_stacks"] = Json::number(active_stacks.to_double())
   root["allowed_ranges"] = Json::array(ranges_json)
   root["next_chars_preview"] = Json::string(next_chars_preview)
@@ -579,15 +629,21 @@ pub fn step_decode_playground(
           break
         }
       }
-      let is_complete = accepted && state.is_complete()
+      let prefix_is_complete = state.is_complete()
+      let is_complete = accepted && prefix_is_complete
       let active_stacks = state.active_stack_count()
       let ranges = state.allowed_ranges()
       let mask = state.mask_vocab(vocab, eos_token_id~)
+      // Never allow <eos> on a rejected full input; keep prefix completeness separate.
+      if !accepted && eos_token_id >= 0 && eos_token_id < mask.length() {
+        mask[eos_token_id] = false
+      }
       build_step_response(
         accepted,
         valid_prefix_len,
         rejection_index,
         is_complete,
+        prefix_is_complete,
         active_stacks,
         ranges,
         vocab,
@@ -599,11 +655,24 @@ pub fn step_decode_playground(
         step_err,
       )
     }
-    "schema" | "json_schema" | "schema_layer2" | "schema_strict_format" => {
-      let force_layer2 = mode == "schema_layer2"
-      let format_assertion = mode == "schema_strict_format"
+    "schema"
+    | "json_schema"
+    | "schema_layer2"
+    | "schema_strict_format"
+    | "schema_layer2_strict"
+    | "schema_canonical" => {
+      let force_layer2 = mode == "schema_layer2" ||
+        mode == "schema_layer2_strict"
+      let format_assertion = mode == "schema_strict_format" ||
+        mode == "schema_layer2_strict"
+      let canonical_layer1 = mode == "schema_canonical"
       let decoder = match
-        @gbnf.SchemaDecoder::new(source, format_assertion~, force_layer2~) {
+        @gbnf.SchemaDecoder::new(
+          source,
+          format_assertion~,
+          force_layer2~,
+          canonical_layer1~,
+        ) {
         Ok(d) => d
         Err(se) => return step_error_response("\{se}")
       }
@@ -646,7 +715,8 @@ pub fn step_decode_playground(
           break
         }
       }
-      let is_complete = accepted && decoder.is_complete()
+      let prefix_is_complete = decoder.is_complete()
+      let is_complete = accepted && prefix_is_complete
       let mut eos_block_reason : Json = Json::null()
       if accepted && !is_complete && is_layer2 {
         match decoder.validate_current() {
@@ -661,11 +731,16 @@ pub fn step_decode_playground(
       let active_stacks = decoder.active_stack_count()
       let ranges = decoder.allowed_ranges()
       let mask = decoder.mask_vocab(vocab, eos_token_id~)
+      // Never allow <eos> on a rejected full input; keep prefix completeness separate.
+      if !accepted && eos_token_id >= 0 && eos_token_id < mask.length() {
+        mask[eos_token_id] = false
+      }
       build_step_response(
         accepted,
         valid_prefix_len,
         rejection_index,
         is_complete,
+        prefix_is_complete,
         active_stacks,
         ranges,
         vocab,
@@ -679,7 +754,7 @@ pub fn step_decode_playground(
     }
     _ =>
       step_error_response(
-        "Unsupported mode '\{mode}': expected 'gbnf', 'schema', 'schema_layer2', or 'schema_strict_format'",
+        "Unsupported mode '\{mode}': expected 'gbnf', 'schema', 'schema_layer2', 'schema_strict_format', 'schema_layer2_strict', or 'schema_canonical'",
       )
   }
 }

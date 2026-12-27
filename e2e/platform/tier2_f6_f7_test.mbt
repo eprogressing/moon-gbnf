@@ -249,6 +249,7 @@ test "E3-F7-T2-01 complex nested schema compile step and mask on 128000 vocab" {
     #|      "required": ["meta"]
     #|    }
     #|  ],
+    #|  "properties": { "meta": true },
     #|  "additionalProperties": false
     #|}
   let cg = @harness.compile_schema_ok(schema)

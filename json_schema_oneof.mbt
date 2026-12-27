@@ -312,22 +312,27 @@ fn extract_finite_values(
           _ => ()
         }
       }
-      // Small bounded integer interval (<= 64 values)
+      // Small bounded integer interval (<= 64 values); use BigInt difference to prevent Int64 overflow.
       match extract_pure_int_interval(resolved, root_doc) {
         Ok(Some((Some(lo), Some(hi)))) =>
           if lo > hi {
             return Ok(Some([]))
-          } else if hi - lo <= 64L {
-            let out : Array[Json] = []
-            let mut v = lo
-            while v <= hi {
-              out.push(Json::number(v.to_double(), repr=v.to_string()))
-              if v == hi {
-                break
+          } else {
+            let count_big = @bigint.BigInt::from_int64(hi) -
+              @bigint.BigInt::from_int64(lo) +
+              @bigint.BigInt::from_int(1)
+            if count_big <= @bigint.BigInt::from_int(64) {
+              let out : Array[Json] = []
+              let mut v = lo
+              while v <= hi {
+                out.push(Json::number(v.to_double(), repr=v.to_string()))
+                if v == hi {
+                  break
+                }
+                v += 1L
               }
-              v += 1L
+              return Ok(Some(out))
             }
-            return Ok(Some(out))
           }
         Err(e) => return Err(e)
         _ => ()
@@ -335,86 +340,6 @@ fn extract_finite_values(
       Ok(None)
     }
     _ => Err(UnsupportedSchema("JSON Schema node must be a JSON object"))
-  }
-}
-
-///|
-/// Build a single GBNF integer expression (with trailing `ws`) for an exact `Int64` interval.
-fn SchemaCompiler::compile_int_interval_expr(
-  self : SchemaCompiler,
-  lo : Int64?,
-  hi : Int64?,
-) -> String {
-  self.need_ws()
-  match (lo, hi) {
-    (None, None) => {
-      self.need_integer()
-      return "integer"
-    }
-    _ => ()
-  }
-  let branches : Array[String] = []
-  let has_neg = match lo {
-    None => true
-    Some(v) => v < 0L
-  }
-  if has_neg {
-    let mag_hi : UInt64? = match lo {
-      Some(v) if v < 0L => Some(abs_u64(v))
-      _ => None
-    }
-    let mag_lo : UInt64 = match hi {
-      Some(v) if v < 0L => abs_u64(v)
-      _ => 1UL
-    }
-    let mag_expr = uint_range_gbnf(mag_lo, mag_hi)
-    if mag_expr.contains("|") {
-      branches.push("\"-\" (\{mag_expr})")
-    } else {
-      branches.push("\"-\" \{mag_expr}")
-    }
-  }
-  let has_zero = match (lo, hi) {
-    (Some(l), Some(h)) => l <= 0L && h >= 0L
-    (Some(l), None) => l <= 0L
-    (None, Some(h)) => h >= 0L
-    (None, None) => true
-  }
-  if has_zero {
-    branches.push("\"0\"")
-  }
-  let has_pos = match hi {
-    None => true
-    Some(h) => h > 0L
-  }
-  if has_pos {
-    let pos_lo : UInt64 = match lo {
-      Some(l) if l > 0L => l.reinterpret_as_uint64()
-      _ => 1UL
-    }
-    let pos_hi : UInt64? = match hi {
-      Some(h) if h > 0L => Some(h.reinterpret_as_uint64())
-      _ => None
-    }
-    branches.push(uint_range_gbnf(pos_lo, pos_hi))
-  }
-  if branches.length() == 1 {
-    if branches[0].contains("|") {
-      "(\{branches[0]}) ws"
-    } else {
-      "\{branches[0]} ws"
-    }
-  } else {
-    let buf = StringBuilder()
-    buf.write_char('(')
-    for i = 0; i < branches.length(); i = i + 1 {
-      if i > 0 {
-        buf.write_string(" | ")
-      }
-      buf.write_string(branches[i])
-    }
-    buf.write_string(") ws")
-    buf.to_string()
   }
 }
 
@@ -434,6 +359,9 @@ fn SchemaCompiler::try_compile_oneof_finite(
         for item in vals {
           if !json_array_contains_struct(all_cands, item) {
             all_cands.push(item)
+            if all_cands.length() > 256 {
+              return Ok(None)
+            }
           }
         }
     }
@@ -478,8 +406,8 @@ fn SchemaCompiler::try_compile_oneof_finite(
 
 ///|
 priv struct IntInterval {
-  lo : Int64?
-  hi : Int64?
+  lo : @bigint.BigInt?
+  hi : @bigint.BigInt?
 }
 
 ///|
@@ -498,7 +426,7 @@ fn interval_contains_interval(outer : IntInterval, inner : IntInterval) -> Bool 
 }
 
 ///|
-fn sort_unique_i64(xs : Array[Int64]) -> Array[Int64] {
+fn sort_unique_bigint(xs : Array[@bigint.BigInt]) -> Array[@bigint.BigInt] {
   if xs.length() <= 1 {
     return xs
   }
@@ -512,7 +440,7 @@ fn sort_unique_i64(xs : Array[Int64]) -> Array[Int64] {
     }
     arr[j + 1] = key
   }
-  let out : Array[Int64] = [arr[0]]
+  let out : Array[@bigint.BigInt] = [arr[0]]
   for i = 1; i < arr.length(); i = i + 1 {
     if arr[i] != out[out.length() - 1] {
       out.push(arr[i])
@@ -522,7 +450,149 @@ fn sort_unique_i64(xs : Array[Int64]) -> Array[Int64] {
 }
 
 ///|
-/// Strategy 2: Exact symmetric-difference (count == 1) decomposition over integer intervals.
+fn bigint_pos_range_gbnf(lo : @bigint.BigInt, hi : @bigint.BigInt?) -> String {
+  let lo_s = lo.to_string()
+  let len_lo = lo_s.length()
+  match hi {
+    None =>
+      if is_pow10_str(lo_s) {
+        if len_lo == 1 {
+          "[1-9] [0-9]*"
+        } else {
+          "[1-9] [0-9]" + format_quant(len_lo - 1, None)
+        }
+      } else {
+        let lower_part = gen_same_len_range(lo_s, repeat_char_str('9', len_lo))
+        let tail_part = "[1-9] [0-9]" + format_quant(len_lo, None)
+        "\{lower_part} | \{tail_part}"
+      }
+    Some(hi_b) => {
+      let hi_s = hi_b.to_string()
+      let len_hi = hi_s.length()
+      if len_lo == len_hi {
+        return gen_same_len_range(lo_s, hi_s)
+      }
+      let parts : Array[String] = []
+      let lo_is_pow10 = is_pow10_str(lo_s)
+      let hi_is_nines = all_digits_equal(hi_s, '9')
+      if !lo_is_pow10 {
+        parts.push(gen_same_len_range(lo_s, repeat_char_str('9', len_lo)))
+      }
+      let mid_min_len = if lo_is_pow10 { len_lo } else { len_lo + 1 }
+      let mid_max_len = if hi_is_nines { len_hi } else { len_hi - 1 }
+      if mid_min_len <= mid_max_len {
+        let min_tail = mid_min_len - 1
+        let max_tail = mid_max_len - 1
+        if max_tail == 0 {
+          parts.push("[1-9]")
+        } else {
+          parts.push("[1-9] [0-9]" + format_quant(min_tail, Some(max_tail)))
+        }
+      }
+      if !hi_is_nines {
+        parts.push(
+          gen_same_len_range("1" + repeat_char_str('0', len_hi - 1), hi_s),
+        )
+      }
+      if parts.length() == 1 {
+        parts[0]
+      } else {
+        let buf = StringBuilder()
+        for i = 0; i < parts.length(); i = i + 1 {
+          if i > 0 {
+            buf.write_string(" | ")
+          }
+          buf.write_string(parts[i])
+        }
+        buf.to_string()
+      }
+    }
+  }
+}
+
+///|
+fn SchemaCompiler::compile_bigint_interval_expr(
+  self : SchemaCompiler,
+  eff_min : @bigint.BigInt?,
+  eff_max : @bigint.BigInt?,
+) -> String {
+  self.need_ws()
+  let zero = @bigint.BigInt::from_int(0)
+  let one = @bigint.BigInt::from_int(1)
+  match (eff_min, eff_max) {
+    (None, None) => {
+      self.need_integer()
+      return "integer"
+    }
+    _ => ()
+  }
+  let branches : Array[String] = []
+  let has_neg = match eff_min {
+    None => true
+    Some(lo) => lo < zero
+  }
+  if has_neg {
+    let mag_hi : @bigint.BigInt? = match eff_min {
+      Some(lo) if lo < zero => Some(-lo)
+      _ => None
+    }
+    let mag_lo : @bigint.BigInt = match eff_max {
+      Some(hi) if hi < zero => -hi
+      _ => one
+    }
+    let mag_expr = bigint_pos_range_gbnf(mag_lo, mag_hi)
+    if mag_expr.contains("|") {
+      branches.push("\"-\" (\{mag_expr})")
+    } else {
+      branches.push("\"-\" \{mag_expr}")
+    }
+  }
+  let has_zero = match (eff_min, eff_max) {
+    (Some(lo), Some(hi)) => lo <= zero && hi >= zero
+    (Some(lo), None) => lo <= zero
+    (None, Some(hi)) => hi >= zero
+    (None, None) => true
+  }
+  if has_zero {
+    branches.push("\"0\"")
+  }
+  let has_pos = match eff_max {
+    None => true
+    Some(hi) => hi > zero
+  }
+  if has_pos {
+    let pos_lo : @bigint.BigInt = match eff_min {
+      Some(lo) if lo > zero => lo
+      _ => one
+    }
+    let pos_hi : @bigint.BigInt? = match eff_max {
+      Some(hi) if hi > zero => Some(hi)
+      _ => None
+    }
+    branches.push(bigint_pos_range_gbnf(pos_lo, pos_hi))
+  }
+  if branches.length() == 1 {
+    if branches[0].contains("|") {
+      "(\{branches[0]}) ws"
+    } else {
+      "\{branches[0]} ws"
+    }
+  } else {
+    let buf = StringBuilder()
+    buf.write_char('(')
+    for i = 0; i < branches.length(); i = i + 1 {
+      if i > 0 {
+        buf.write_string(" | ")
+      }
+      buf.write_string(branches[i])
+    }
+    buf.write_string(") ws")
+    buf.to_string()
+  }
+}
+
+///|
+/// Strategy 2: Exact symmetric-difference (count == 1) decomposition over arbitrary-precision integer intervals.
 fn SchemaCompiler::try_compile_oneof_int_intervals(
   self : SchemaCompiler,
   variants : Array[Json],
@@ -541,12 +611,21 @@ fn SchemaCompiler::try_compile_oneof_int_intervals(
     match extract_pure_int_interval(resolved, self.root_doc) {
       Err(e) => return Err(e)
       Ok(None) => return Ok(None)
-      Ok(Some((lo, hi))) =>
-        // Skip empty/unsatisfiable intervals (they match 0 integers).
-        match (lo, hi) {
-          (Some(l), Some(h)) if l > h => continue
-          _ => intervals.push({ lo, hi, })
+      Ok(Some((lo, hi))) => {
+        let lo_b = match lo {
+          Some(l) => Some(@bigint.BigInt::from_int64(l))
+          None => None
         }
+        let hi_b = match hi {
+          Some(h) => Some(@bigint.BigInt::from_int64(h))
+          None => None
+        }
+        // Skip empty/unsatisfiable intervals (they match 0 integers).
+        match (lo_b, hi_b) {
+          (Some(l), Some(h)) if l > h => continue
+          _ => intervals.push({ lo: lo_b, hi: hi_b, })
+        }
+      }
     }
   }
   if intervals.length() == 0 {
@@ -556,39 +635,29 @@ fn SchemaCompiler::try_compile_oneof_int_intervals(
       ),
     )
   }
-  // Collect finite boundary cut-points (each interval [lo, hi] splits the integer line
-  // at `lo` and `hi + 1`). Guard against Int64 overflow at MAX_VALUE.
-  let max_i64 : Int64 = 9223372036854775807L
-  let min_i64 : Int64 = -9223372036854775808L
-  let cuts_raw : Array[Int64] = []
+  // Collect finite boundary cut-points in exact BigInt (never overflows at Int64::MAX).
+  let one = @bigint.BigInt::from_int(1)
+  let cuts_raw : Array[@bigint.BigInt] = []
   for iv in intervals {
     match iv.lo {
       Some(l) => cuts_raw.push(l)
       None => ()
     }
     match iv.hi {
-      Some(h) =>
-        if h < max_i64 {
-          cuts_raw.push(h + 1L)
-        } else {
-          // Include max_i64 itself as a cut so [max_i64, max_i64] is isolated.
-          cuts_raw.push(max_i64)
-        }
+      Some(h) => cuts_raw.push(h + one)
       None => ()
     }
   }
-  let cuts = sort_unique_i64(cuts_raw)
+  let cuts = sort_unique_bigint(cuts_raw)
   // Build elementary disjoint segments partitioning (-inf, +inf).
   let segments : Array[IntInterval] = []
   if cuts.length() == 0 {
     segments.push({ lo: None, hi: None, })
   } else {
-    if cuts[0] > min_i64 {
-      segments.push({ lo: None, hi: Some(cuts[0] - 1L), })
-    }
+    segments.push({ lo: None, hi: Some(cuts[0] - one), })
     for i = 0; i < cuts.length() - 1; i = i + 1 {
       let seg_lo = cuts[i]
-      let seg_hi = cuts[i + 1] - 1L
+      let seg_hi = cuts[i + 1] - one
       if seg_lo <= seg_hi {
         segments.push({ lo: Some(seg_lo), hi: Some(seg_hi), })
       }
@@ -608,7 +677,7 @@ fn SchemaCompiler::try_compile_oneof_int_intervals(
       if survivors.length() > 0 {
         let prev = survivors[survivors.length() - 1]
         match (prev.hi, seg.lo) {
-          (Some(ph), Some(sl)) if ph < max_i64 && ph + 1L == sl => {
+          (Some(ph), Some(sl)) if ph + one == sl => {
             survivors[survivors.length() - 1] = { lo: prev.lo, hi: seg.hi, }
             continue
           }
@@ -631,7 +700,7 @@ fn SchemaCompiler::try_compile_oneof_int_intervals(
       buf.write_string(" | ")
     }
     buf.write_string(
-      self.compile_int_interval_expr(survivors[i].lo, survivors[i].hi),
+      self.compile_bigint_interval_expr(survivors[i].lo, survivors[i].hi),
     )
   }
   let rule_name = self.fresh_name(name_hint)

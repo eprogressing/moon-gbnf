@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Unique Quarter-Step Scores (Layer 2 Stateful Decoding)",
+  "type": "array",
+  "items": {
+    "type": "number",
+    "multipleOf": 0.25,
+    "minimum": 0,
+    "maximum": 10
+  },
+  "uniqueItems": true,
+  "minItems": 2,
+  "maxItems": 4
+}

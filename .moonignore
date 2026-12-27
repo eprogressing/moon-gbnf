@@ -1,0 +1,17 @@
+.DS_Store
+_build/
+target/
+target
+.mooncakes/
+.moonagent/
+.agents/
+.arena/
+node_modules/
+trace.json
+
+# Exclude E2E harness/corpora, web Playground, internal benchmarks, JS bridge, and release checklist
+e2e/
+web/
+bench/
+playground_bridge/
+RELEASE.md

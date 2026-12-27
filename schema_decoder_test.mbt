@@ -1,6 +1,16 @@
 ///|
 test "schema_decoder: dual-layer auto-routing PureGbnf vs StatefulLayer2" {
-  // 1. Pure CFG schema -> PureGbnf
+  // 1. Provably exact Draft 2020-12 CFG schema -> PureGbnf automatically
+  let exact_cfg = "{\"type\":\"string\",\"minLength\":1,\"maxLength\":16}"
+  let dec_exact = @moon-gbnf.SchemaDecoder::new(exact_cfg).unwrap()
+  assert_eq(dec_exact.mode(), @moon-gbnf.DecoderMode::PureGbnf)
+  assert_eq(Show::to_string(dec_exact.mode()), "PureGbnf")
+  assert_true(dec_exact.matches("\"alice\""))
+  assert_false(dec_exact.matches("\"\""))
+  assert_true(dec_exact.active_stack_count() > 0)
+
+  // Object schema defaults to StatefulLayer2 (preserving arbitrary key order & escaped keys),
+  // while opt-in `canonical_layer1=true` routes to PureGbnf for canonical LLM tool calling.
   let cfg_schema =
     #|{
     #|  "type": "object",
@@ -8,19 +18,24 @@ test "schema_decoder: dual-layer auto-routing PureGbnf vs StatefulLayer2" {
     #|  "required": ["name"],
     #|  "additionalProperties": false
     #|}
-  let dec_cfg = @moon-gbnf.SchemaDecoder::new(cfg_schema).unwrap()
+  let dec_default_obj = @moon-gbnf.SchemaDecoder::new(cfg_schema).unwrap()
+  assert_eq(dec_default_obj.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_true(dec_default_obj.matches("{\"name\":\"alice\"}"))
+  assert_true(dec_default_obj.matches("{\"\\u006eame\":\"alice\"}"))
+  assert_false(dec_default_obj.matches("{\"name\":123}"))
+
+  let dec_cfg = @moon-gbnf.SchemaDecoder::new(cfg_schema, canonical_layer1=true).unwrap()
   assert_eq(dec_cfg.mode(), @moon-gbnf.DecoderMode::PureGbnf)
-  assert_eq(Show::to_string(dec_cfg.mode()), "PureGbnf")
   assert_true(dec_cfg.matches("{\"name\":\"alice\"}"))
   assert_false(dec_cfg.matches("{\"name\":123}"))
   assert_true(dec_cfg.active_stack_count() > 0)
 
-  // force_layer2=true forces StatefulLayer2 even for pure CFG schema
-  let dec_forced = @moon-gbnf.SchemaDecoder::new(cfg_schema, force_layer2=true).unwrap()
+  // force_layer2=true forces StatefulLayer2 even for exact CFG schema
+  let dec_forced = @moon-gbnf.SchemaDecoder::new(exact_cfg, force_layer2=true).unwrap()
   assert_eq(dec_forced.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
   assert_eq(Show::to_string(dec_forced.mode()), "StatefulLayer2")
-  assert_true(dec_forced.matches("{\"name\":\"alice\"}"))
-  assert_false(dec_forced.matches("{\"name\":123}"))
+  assert_true(dec_forced.matches("\"alice\""))
+  assert_false(dec_forced.matches("\"\""))
 
   // 2. Non-CFG schemas automatically upgrade to StatefulLayer2
   let layer2_schemas : Array[String] = [
@@ -36,17 +51,22 @@ test "schema_decoder: dual-layer auto-routing PureGbnf vs StatefulLayer2" {
     assert_eq(dec.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
   }
 
-  // 3. format_assertion=true + format keyword routes directly to StatefulLayer2
+  // 3. Draft 2020-12 `format` is annotation-only when `format_assertion=false`
+  //    and enforced when `format_assertion=true` — both route cleanly to StatefulLayer2.
   let date_schema = "{\"type\":\"string\",\"format\":\"date\"}"
-  let dec_date_l1 = @moon-gbnf.SchemaDecoder::new(date_schema).unwrap()
-  assert_eq(dec_date_l1.mode(), @moon-gbnf.DecoderMode::PureGbnf)
+  let dec_date_annot = @moon-gbnf.SchemaDecoder::new(date_schema).unwrap()
+  assert_eq(dec_date_annot.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_true(dec_date_annot.matches("\"not-a-date\""))
   let dec_date_l2 = @moon-gbnf.SchemaDecoder::new(
     date_schema,
     format_assertion=true,
   ).unwrap()
   assert_eq(dec_date_l2.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_false(dec_date_l2.matches("\"not-a-date\""))
+  assert_true(dec_date_l2.matches("\"2024-02-29\""))
+  assert_false(dec_date_l2.matches("\"2023-02-29\""))
 
-  // 4. Property named "format" (not a schema keyword) does NOT force Layer 2
+  // 4. Property named "format" (not a schema keyword) does NOT block `canonical_layer1=true`
   let prop_named_format =
     #|{
     #|  "type": "object",
@@ -57,6 +77,7 @@ test "schema_decoder: dual-layer auto-routing PureGbnf vs StatefulLayer2" {
   let dec_prop_fmt = @moon-gbnf.SchemaDecoder::new(
     prop_named_format,
     format_assertion=true,
+    canonical_layer1=true,
   ).unwrap()
   assert_eq(dec_prop_fmt.mode(), @moon-gbnf.DecoderMode::PureGbnf)
 
@@ -111,19 +132,20 @@ test "schema_decoder: mid-stream uniqueItems pruning with exact numeric equality
 
 ///|
 test "schema_decoder: mid-stream maxProperties, propertyNames, additionalProperties, duplicate keys" {
-  // 1. maxProperties: 1
+  // 1. maxProperties: 1 — rejects `,` immediately after the first property value!
   let dec_max = @moon-gbnf.SchemaDecoder::new(
     "{\"type\":\"object\",\"maxProperties\":1}",
   ).unwrap()
   assert_eq(dec_max.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
-  assert_true(dec_max.accept_str("{\"a\":1,"))
-  // Second key rejected immediately at closing quote!
-  assert_false(dec_max.accept_str("\"b\""))
+  assert_true(dec_max.accept_str("{\"a\":1"))
+  assert_false(dec_max.accept_str(","))
   match dec_max.last_error() {
     Some(msg) => assert_true(msg.contains("maxProperties"))
     None => fail("expected maxProperties error")
   }
-  assert_false(dec_max.can_accept_str("\"c\""))
+  assert_false(dec_max.can_accept_str(",\"c\""))
+  assert_true(dec_max.accept_str("}"))
+  assert_true(dec_max.is_complete())
 
   // 2. propertyNames: pattern ^[a-z]+$
   let dec_pn = @moon-gbnf.SchemaDecoder::new(

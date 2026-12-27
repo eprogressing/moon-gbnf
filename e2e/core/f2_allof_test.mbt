@@ -218,8 +218,16 @@ test "E2-F2-T2-06 allOf shared property conflict and outer typed additionalPrope
       #|{"allOf": [{"type": "object", "properties": {"x": {"type": "integer"}}}, {"properties": {"x": {"type": "string"}}}]}
     ),
   )
+  // Draft 2020-12 §10.3.2.3: outer `additionalProperties: {"type": "string"}` without outer
+  // `properties` also applies to `"a"`, conflicting with inner `a: integer` -> unsatisfiable.
+  assert_allof_unsupported(
+    (
+      #|{"allOf": [{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}], "additionalProperties": {"type": "string"}}
+    ),
+  )
+  // Valid Draft 2020-12: declare `"a"` in sibling `properties` alongside outer `additionalProperties`.
   let schema_b =
-    #|{"allOf": [{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}], "additionalProperties": {"type": "string"}}
+    #|{"allOf": [{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}], "properties": {"a": true}, "additionalProperties": {"type": "string"}}
   @harness.assert_schema_accepts(schema_b, "{\"a\": 1}")
   @harness.assert_schema_accepts(schema_b, "{\"a\": 1, \"extra\": \"ok\"}")
   @harness.assert_schema_rejects(schema_b, "{\"a\": 1, \"extra\": 99}")

@@ -88,6 +88,11 @@ pub fn ValidationReport::warnings(
 }
 
 ///|
+fn is_valid_unicode_scalar(cp : Int32) -> Bool {
+  cp >= 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF)
+}
+
+///|
 fn collect_expr_checks(
   expr : Expr,
   rule_name : String,
@@ -117,16 +122,29 @@ fn collect_expr_checks(
         })
       }
       for r in ranges {
-        if r.start > r.end || r.start < 0 || r.end > 0x10FFFF {
+        if r.start > r.end ||
+          !is_valid_unicode_scalar(r.start) ||
+          !is_valid_unicode_scalar(r.end) {
           issues.push({
             severity: Error,
             code: InvalidCharRange,
             rule_name,
-            message: "Invalid Unicode range [\{r.start}..\{r.end}]",
+            message: "Invalid Unicode scalar range [\{r.start}..\{r.end}]",
           })
         }
       }
     }
+    Literal(codes) =>
+      for cp in codes {
+        if !is_valid_unicode_scalar(cp) {
+          issues.push({
+            severity: Error,
+            code: InvalidCharRange,
+            rule_name,
+            message: "Invalid Unicode scalar value \{cp} in string literal",
+          })
+        }
+      }
     Seq(items) =>
       for item in items {
         collect_expr_checks(item, rule_name, defined, refs, issues)
@@ -135,9 +153,29 @@ fn collect_expr_checks(
       for b in branches {
         collect_expr_checks(b, rule_name, defined, refs, issues)
       }
-    Repeat(inner, _, _) =>
+    Repeat(inner, min_v, max_v) => {
+      let max_rep = 10_000
+      if min_v < 0 || min_v > max_rep {
+        issues.push({
+          severity: Error,
+          code: InvalidCharRange,
+          rule_name,
+          message: "Repetition lower bound \{min_v} out of supported range [0..\{max_rep}]",
+        })
+      }
+      match max_v {
+        Some(hi) if hi < min_v || hi > max_rep =>
+          issues.push({
+            severity: Error,
+            code: InvalidCharRange,
+            rule_name,
+            message: "Repetition upper bound \{hi} out of supported range [\{min_v}..\{max_rep}]",
+          })
+        _ => ()
+      }
       collect_expr_checks(inner, rule_name, defined, refs, issues)
-    Literal(_) | AnyChar => ()
+    }
+    AnyChar => ()
   }
 }
 

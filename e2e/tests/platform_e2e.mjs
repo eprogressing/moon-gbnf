@@ -1456,9 +1456,9 @@ export async function test_f8_compile_schema_valid_with_m1_features(ctx, args = 
           count: { type: "integer", minimum: 1, maximum: 99 },
         },
         required: ["tag", "count"],
+        additionalProperties: false,
       },
     ],
-    additionalProperties: false,
   });
   const res = callBridgeJson(mod.compile_schema_playground, schema);
   assert.equal(res.ok, true, `Expected schema compile ok=true, got ${JSON.stringify(res)}`);

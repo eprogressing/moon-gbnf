@@ -360,8 +360,14 @@ pub fn parse_cli_args(args : Array[String]) -> Result[CliCommand, String] {
       }
     }
     match (source, text) {
-      (Some(src), Some(txt)) =>
+      (Some(src), Some(txt)) => {
+        if !is_schema && (force_layer2 || format_assertion) {
+          return Err(
+            "--layer2 and --format-assertion require --schema in decode",
+          )
+        }
         return Ok(Decode(src, txt, is_schema, force_layer2, format_assertion))
+      }
       _ =>
         return Err(
           "decode requires <grammar> and <text>.\nUsage: moon run cmd -- decode [--gbnf <gbnf> | --schema <json>] <text> [--layer2] [--format-assertion]",
@@ -460,12 +466,16 @@ pub fn parse_cli_args(args : Array[String]) -> Result[CliCommand, String] {
       }
     }
     match (source, prefix, vocab_json) {
-      (Some(src), Some(pfx), Some(vj)) =>
+      (Some(src), Some(pfx), Some(vj)) => {
+        if !is_schema && (force_layer2 || format_assertion) {
+          return Err("--layer2 and --format-assertion require --schema in mask")
+        }
         return Ok(
           Mask(
             src, pfx, vj, eos_override, is_schema, force_layer2, format_assertion,
           ),
         )
+      }
       _ =>
         return Err(
           "mask requires <grammar>, <prefix>, and <vocab_json>.\nUsage: moon run cmd -- mask [--gbnf <gbnf> | --schema <json>] <prefix> <vocab_json> [--eos <id>] [--layer2] [--format-assertion]",
@@ -647,6 +657,57 @@ fn detect_eos_token_id(tokens : Array[String]) -> Int32 {
 }
 
 ///|
+
+///|
+fn parse_exact_eos_int32(n : Double, repr : String?) -> Int32? {
+  match repr {
+    Some(r) => {
+      let chars = r.to_array()
+      if chars.length() == 0 {
+        return None
+      }
+      let mut i = 0
+      let mut neg = false
+      if chars[0] == '-' {
+        neg = true
+        i = 1
+        if i >= chars.length() {
+          return None
+        }
+      }
+      let mut acc : Int64 = 0L
+      while i < chars.length() {
+        let c = chars[i]
+        if c < '0' || c > '9' {
+          return None
+        }
+        acc = acc * 10L + (c.to_int() - 48).to_int64()
+        if acc > 2147483648L {
+          return None
+        }
+        i += 1
+      }
+      let signed = if neg { -acc } else { acc }
+      if signed < -2147483648L || signed > 2147483647L {
+        None
+      } else {
+        Some(signed.to_int())
+      }
+    }
+    None =>
+      if n.is_nan() ||
+        n.is_inf() ||
+        n.floor() != n ||
+        n < -2147483648.0 ||
+        n > 2147483647.0 {
+        None
+      } else {
+        Some(n.to_int())
+      }
+  }
+}
+
+///|
 fn parse_vocab_json(
   vocab_json : String,
 ) -> Result[(Array[String], Int32), String] {
@@ -654,7 +715,7 @@ fn parse_vocab_json(
   if trimmed.is_empty() {
     return Err("vocab_json must not be empty")
   }
-  let parsed = @json.parse(trimmed) catch {
+  let parsed = @json.parse(trimmed, preserve_number_repr=true) catch {
     e => return Err("Invalid vocab_json: \{e}")
   }
   match parsed {
@@ -676,17 +737,20 @@ fn parse_vocab_json(
       let eos_id : Int32 = match obj.get("eos_token_id") {
         None => detect_eos_token_id(tokens)
         Some(Null) => -1
-        Some(Number(n, ..)) =>
-          if n.is_nan() ||
-            n.is_inf() ||
-            n.floor() != n ||
-            n < -2147483648.0 ||
-            n > 2147483647.0 {
-            return Err(
-              "vocab_json 'eos_token_id' field must be an Int32 integer",
-            )
-          } else {
-            n.to_int()
+        Some(Number(n, repr=r)) =>
+          match parse_exact_eos_int32(n, r) {
+            Some(v) =>
+              if v < -1 || v >= tokens.length() {
+                return Err(
+                  "vocab_json 'eos_token_id' (\{v}) out of range: expected -1 or 0..(\{tokens.length() - 1})",
+                )
+              } else {
+                v
+              }
+            None =>
+              return Err(
+                "vocab_json 'eos_token_id' field must be an exact Int32 integer",
+              )
           }
         Some(_) =>
           return Err("vocab_json 'eos_token_id' field must be an integer")
@@ -1296,6 +1360,13 @@ pub fn execute_cli(cmd : CliCommand) -> CliResult {
                   Some(id) => id
                   None => detected_eos
                 }
+                if eos_id < -1 || eos_id >= vocab.length() {
+                  return {
+                    exit_code: 1,
+                    stdout: "",
+                    stderr: "Invalid --eos token ID \{eos_id}: must be -1 or in [0, \{vocab.length() - 1}]",
+                  }
+                }
                 let mode_line = decoder_mode_line(dec.mode())
                 let mut steps = 0
                 for c in prefix {
@@ -1334,6 +1405,13 @@ pub fn execute_cli(cmd : CliCommand) -> CliResult {
                 let eos_id = match eos_override {
                   Some(id) => id
                   None => detected_eos
+                }
+                if eos_id < -1 || eos_id >= vocab.length() {
+                  return {
+                    exit_code: 1,
+                    stdout: "",
+                    stderr: "Invalid --eos token ID \{eos_id}: must be -1 or in [0, \{vocab.length() - 1}]",
+                  }
                 }
                 let st = @gbnf.GrammarState::new(cg)
                 let mut steps = 0
@@ -1375,7 +1453,7 @@ fn main {
     println(res.stdout)
   }
   if res.stderr != "" {
-    println(res.stderr)
+    eprintln(res.stderr)
   }
   if res.exit_code != 0 {
     @env.exit(res.exit_code)

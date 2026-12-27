@@ -101,7 +101,27 @@ pub fn complement_ranges(ranges : Array[CharRange]) -> Array[CharRange] {
 }
 
 ///|
-/// Resolve a raw `(ranges, negated)` character class into positive normalized intervals.
+/// Exclude invalid UTF-16 surrogate code points (`U+D800..U+DFFF`) from normalized ranges.
+fn exclude_surrogates(ranges : Array[CharRange]) -> Array[CharRange] {
+  let out : Array[CharRange] = []
+  for r in ranges {
+    if r.end < surrogate_start || r.start > surrogate_end {
+      out.push(r)
+    } else {
+      if r.start < surrogate_start {
+        out.push({ start: r.start, end: surrogate_start - 1, })
+      }
+      if r.end > surrogate_end {
+        out.push({ start: surrogate_end + 1, end: r.end, })
+      }
+    }
+  }
+  out
+}
+
+///|
+/// Resolve a raw `(ranges, negated)` character class into positive normalized intervals
+/// strictly within valid Unicode scalar values (never admitting surrogates `U+D800..U+DFFF`).
 pub fn resolve_char_class(
   ranges : Array[CharRange],
   negated : Bool,
@@ -109,7 +129,7 @@ pub fn resolve_char_class(
   if negated {
     complement_ranges(ranges)
   } else {
-    normalize_ranges(ranges)
+    exclude_surrogates(normalize_ranges(ranges))
   }
 }
 

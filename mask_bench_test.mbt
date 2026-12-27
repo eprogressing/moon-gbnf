@@ -341,6 +341,12 @@ fn bench_schema_json() -> String {
     #|      "required": ["tags", "score"]
     #|    }
     #|  ],
+    #|  "properties": {
+    #|    "id": true,
+    #|    "env": true,
+    #|    "tags": true,
+    #|    "score": true
+    #|  },
     #|  "additionalProperties": false
     #|}
   src

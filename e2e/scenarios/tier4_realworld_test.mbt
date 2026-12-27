@@ -89,6 +89,15 @@ test "E4-T4-01 Scenario 1 multi-tool API function calling with allOf pattern bou
     #|      "required": ["action", "query", "limit"]
     #|    }
     #|  ],
+    #|  "properties": {
+    #|    "call_id": true,
+    #|    "timeout_ms": true,
+    #|    "retries": true,
+    #|    "action": true,
+    #|    "query": true,
+    #|    "limit": true,
+    #|    "tags": true
+    #|  },
     #|  "additionalProperties": false
     #|}
   let valid_full = "{\"call_id\": \"call_Ab12\", \"timeout_ms\": 1500, \"action\": \"search\", \"query\": \"moon gbnf 1.0\", \"limit\": 25, \"retries\": 2, \"tags\": {\"env\": \"prod-1\", \"tier\": \"api\"}}"
@@ -373,6 +382,7 @@ test "E4-T4-05 Scenario 5 high-throughput 32k 64k 128k autoregressive decoding l
     #|      "required": ["count", "status"]
     #|    }
     #|  ],
+    #|  "properties": { "tool": true, "count": true, "status": true },
     #|  "additionalProperties": false
     #|}
   let cg = @harness.compile_schema_ok(schema)

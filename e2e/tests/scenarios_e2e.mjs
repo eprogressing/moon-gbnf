@@ -465,6 +465,11 @@ const COMPOUND_M1_SCHEMA = JSON.stringify({
   $defs: {
     codeField: { type: "string", pattern: "^[A-Z]{2}-[0-9]{2}$" },
   },
+  type: "object",
+  properties: {
+    code: {},
+    priority: {},
+  },
   allOf: [
     {
       type: "object",

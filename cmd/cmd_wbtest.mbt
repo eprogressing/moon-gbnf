@@ -145,6 +145,7 @@ test "execute_cli schema raw gbnf and error cases" {
     #|    { "type": "object", "properties": { "code": { "type": "string", "pattern": "^[A-Z]{2}$" } }, "required": ["code"] },
     #|    { "type": "object", "properties": { "n": { "type": "integer", "minimum": 1, "maximum": 9 } }, "required": ["n"] }
     #|  ],
+    #|  "properties": { "code": true, "n": true },
     #|  "additionalProperties": false
     #|}
   let ok_res = execute_cli(Schema(schema))
@@ -276,7 +277,7 @@ test "parse_cli_args and execute_cli regression for -- separator and flag-like p
       let res = execute_cli(cmd)
       assert_eq(res.exit_code, 0)
       assert_true(res.stdout.contains("ACCEPT"))
-      assert_true(res.stdout.contains("MODE: Layer 1 (Pure GBNF)"))
+      assert_true(res.stdout.contains("MODE: Layer 2 (Stateful Draft 2020-12)"))
     }
     Err(_) => fail("expected Ok")
   }
@@ -646,7 +647,14 @@ test "execute_cli validate-json Draft 2020-12 valid, invalid, format-assertion, 
 
 ///|
 test "execute_cli decode --schema dual-layer routing, --layer2 key order, and --format-assertion" {
-  // 1. Simple CFG schema auto-routes to Layer 1 (Pure GBNF)
+  // 1. Exact Draft 2020-12 pure-CFG schema auto-routes to Layer 1 (Pure GBNF)
+  let exact_str = "{\"type\":\"string\",\"minLength\":1,\"maxLength\":8}"
+  let l1_exact = execute_cli(Decode(exact_str, "\"hi\"", true, false, false))
+  assert_eq(l1_exact.exit_code, 0)
+  assert_true(l1_exact.stdout.contains("MODE: Layer 1 (Pure GBNF)"))
+  assert_true(l1_exact.stdout.contains("ACCEPT"))
+
+  // Object schema defaults to Layer 2 (preserving arbitrary key order & escaped keys)
   let simple_obj =
     #|{
     #|  "type": "object",
@@ -661,7 +669,7 @@ test "execute_cli decode --schema dual-layer routing, --layer2 key order, and --
     Decode(simple_obj, "{\"a\":1,\"b\":\"hi\"}", true, false, false),
   )
   assert_eq(l1_ok.exit_code, 0)
-  assert_true(l1_ok.stdout.contains("MODE: Layer 1 (Pure GBNF)"))
+  assert_true(l1_ok.stdout.contains("MODE: Layer 2 (Stateful Draft 2020-12)"))
   assert_true(l1_ok.stdout.contains("ACCEPT"))
 
   // 2. --layer2 forces Layer 2 and allows arbitrary key order ("b" before "a")
@@ -799,15 +807,24 @@ test "execute_cli mask --schema mid-stream semantic pruning and EOS gating" {
   assert_true(m_done.stdout.contains("complete=true"))
   assert_true(m_done.stdout.contains("allowed_token_ids: [0]"))
 
-  // 4. Pure CFG schema masks in Layer 1 by default and Layer 2 with --layer2
-  let simple_schema = "{\"type\":\"integer\",\"minimum\":1,\"maximum\":9}"
+  // 4. Exact pure-CFG string schema masks in Layer 1 by default; integer bounds use Layer 2 (allowing 1.0/1e0)
+  let exact_str = "{\"type\":\"string\",\"minLength\":1,\"maxLength\":4}"
   let m_l1 = execute_cli(
-    Mask(simple_schema, "", "[\"<eos>\",\"5\",\"0\"]", None, true, false, false),
+    Mask(
+      exact_str,
+      "",
+      "[\"<eos>\",\"\\\"hi\\\"\",\"123\"]",
+      None,
+      true,
+      false,
+      false,
+    ),
   )
   assert_eq(m_l1.exit_code, 0)
   assert_true(m_l1.stdout.contains("MODE: Layer 1 (Pure GBNF)"))
   assert_true(m_l1.stdout.contains("allowed_token_ids: [1]"))
 
+  let simple_schema = "{\"type\":\"integer\",\"minimum\":1,\"maximum\":9}"
   let m_l2 = execute_cli(
     Mask(
       simple_schema,
@@ -823,4 +840,29 @@ test "execute_cli mask --schema mid-stream semantic pruning and EOS gating" {
   assert_true(m_l2.stdout.contains("MODE: Layer 2 (Stateful Draft 2020-12)"))
   assert_true(m_l2.stdout.contains("complete=true"))
   assert_true(m_l2.stdout.contains("allowed_token_ids: [0]"))
+
+  // 5. Out-of-range --eos and --layer2/--format-assertion without --schema are rejected
+  let bad_eos = execute_cli(
+    Mask(
+      "root ::= \"a\"",
+      "",
+      "[\"<eos>\",\"a\"]",
+      Some(9),
+      false,
+      false,
+      false,
+    ),
+  )
+  assert_eq(bad_eos.exit_code, 1)
+  assert_true(bad_eos.stderr.contains("Invalid --eos"))
+
+  assert_true(
+    parse_cli_args(["decode", "root ::= \"a\"", "a", "--layer2"]) is Err(_),
+  )
+  assert_true(
+    parse_cli_args([
+      "mask", "root ::= \"a\"", "", "[\"a\"]", "--format-assertion",
+    ])
+    is Err(_),
+  )
 }
