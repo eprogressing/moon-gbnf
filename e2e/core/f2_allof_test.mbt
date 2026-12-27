@@ -213,9 +213,18 @@ test "E2-F2-T2-05 allOf empty array single branch and boolean schemas" {
 
 ///|
 test "E2-F2-T2-06 allOf shared property conflict and outer typed additionalProperties" {
+  // Draft 2020-12: optional property `"x"` with unsatisfiable intersection (integer & string)
+  // forbids `"x"` while preserving satisfiable objects that omit `"x"` (e.g. `{}`, `{"y": 1}`).
+  let schema_opt_conflict =
+    #|{"allOf": [{"type": "object", "properties": {"x": {"type": "integer"}}}, {"properties": {"x": {"type": "string"}}}]}
+  @harness.assert_schema_accepts(schema_opt_conflict, "{}")
+  @harness.assert_schema_accepts(schema_opt_conflict, "{\"y\": 1}")
+  @harness.assert_schema_rejects(schema_opt_conflict, "{\"x\": 1}")
+  @harness.assert_schema_rejects(schema_opt_conflict, "{\"x\": \"s\"}")
+  // When `"x"` is required, the shared property conflict is genuinely unsatisfiable.
   assert_allof_unsupported(
     (
-      #|{"allOf": [{"type": "object", "properties": {"x": {"type": "integer"}}}, {"properties": {"x": {"type": "string"}}}]}
+      #|{"allOf": [{"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"]}, {"properties": {"x": {"type": "string"}}}]}
     ),
   )
   // Draft 2020-12 §10.3.2.3: outer `additionalProperties: {"type": "string"}` without outer

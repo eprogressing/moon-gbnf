@@ -24,19 +24,21 @@ Run every check below from the repository root with `moonc >= 1.0.0-rc3` before 
    ```bash
    cd e2e
    moon check --target all --deny-warn
+   moon test draft2020_12 --target wasm
    moon test draft2020_12 --target wasm-gc
    moon test draft2020_12 --target native
    moon test draft2020_12 --target js
    moon test core platform scenarios harness --target wasm-gc
    moon test core platform scenarios harness --target native
+   moon test core platform scenarios harness --target js
    cd ..
    node e2e/run_e2e.mjs --target native
    ```
-4. **JS/ESM Playground Build & 5-Suite Verification (including Headless Chromium CDP)**:
+4. **JS/ESM Playground Build & 5-Suite Verification (including Mandatory Headless Chromium CDP)**:
    ```bash
    moon build --target js --release
    node web/build.mjs --no-build --stage _build/pages
-   node web/verify_playground.mjs
+   node web/verify_playground.mjs --require-browser
    ```
 5. **Package Listing & Archive Integrity Verification**:
    - Inspect the exact file list included in the `mooncakes.io` archive (root `.moonignore` excludes `e2e/`, `web/`, `bench/`, `playground_bridge/`, `RELEASE.md`, `_build/`, `.arena/`, etc.):

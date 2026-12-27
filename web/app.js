@@ -329,28 +329,9 @@ export function parseVocabInput(raw) {
   }
   if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
     try {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) {
-        if (!parsed.every((item) => typeof item === "string")) {
-          return trimmed;
-        }
-        return JSON.stringify(parsed);
-      }
-      if (parsed && typeof parsed === "object" && Array.isArray(parsed.tokens)) {
-        if (!parsed.tokens.every((item) => typeof item === "string")) {
-          return trimmed;
-        }
-        if (typeof parsed.eos_token_id === "number" && !Number.isFinite(parsed.eos_token_id)) {
-          return trimmed;
-        }
-        const out = {
-          tokens: parsed.tokens,
-        };
-        if (parsed.eos_token_id !== undefined) {
-          out.eos_token_id = parsed.eos_token_id;
-        }
-        return JSON.stringify(out);
-      }
+      JSON.parse(trimmed);
+      // Preserve raw JSON lexemes verbatim so playground_bridge validates exact
+      // numeric representations (e.g., rejecting 1e-999 or 1.00000000000000001).
       return trimmed;
     } catch {
       if (trimmed.includes("\n")) {
@@ -925,8 +906,17 @@ export function initPlayground({ document, bridge }) {
       return;
     }
     const stepMode = resolveStepMode();
-    const raw = bridge.step_decode_playground(source, stepMode, text, vocabJson);
-    const parsed = JSON.parse(raw);
+    let parsed;
+    try {
+      const raw = bridge.step_decode_playground(source, stepMode, text, vocabJson);
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      parsed = {
+        ok: false,
+        accepted: false,
+        error: `Decoder runtime error: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
     if (parsed && parsed.ok && parsed.decoder_mode) {
       renderDecoderTier(parsed.decoder_mode);
       if (els.compileStatus && state.mode === "schema") {
@@ -950,11 +940,33 @@ export function initPlayground({ document, bridge }) {
   function compileAndRender() {
     if (!els.sourceInput) return;
     const source = els.sourceInput.value;
-    const raw =
-      state.mode === "schema"
-        ? bridge.compile_schema_playground(source)
-        : bridge.compile_gbnf_playground(source);
-    const result = JSON.parse(raw);
+    let result;
+    try {
+      const raw =
+        state.mode === "schema"
+          ? bridge.compile_schema_playground(source)
+          : bridge.compile_gbnf_playground(source);
+      result = JSON.parse(raw);
+    } catch (err) {
+      result = {
+        ok: false,
+        layer2_supported: false,
+        decoder_mode: "invalid",
+        errors: [
+          {
+            severity: "error",
+            code: "RuntimeError",
+            rule: "",
+            line: 0,
+            col: 0,
+            message: err instanceof Error ? err.message : String(err),
+          },
+        ],
+        rules: [],
+        gbnf: "",
+        formatted: "",
+      };
+    }
     state.lastCompile = result;
 
     const isSchemaMode = state.mode === "schema";

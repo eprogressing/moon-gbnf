@@ -1276,15 +1276,25 @@ pub fn execute_cli(cmd : CliCommand) -> CliResult {
               }
             } else if accepted {
               let preview = format_ranges_preview(dec.allowed_ranges())
-              let reason = match dec.validate_current() {
+              match dec.validate_current() {
+                Some(Err(e)) =>
+                  {
+                    exit_code: 1,
+                    stdout: mode_line,
+                    stderr: "REJECT: Draft202012Error: \{e}",
+                  }
                 Some(Ok(res)) if !res.valid && res.errors.length() > 0 =>
-                  " (\{res.errors[0].keyword}: \{res.errors[0].message})"
-                _ => ""
-              }
-              {
-                exit_code: 1,
-                stdout: mode_line,
-                stderr: "REJECT (incomplete): matched prefix of \{steps} char(s)\{reason}, expected next \{preview}",
+                  {
+                    exit_code: 1,
+                    stdout: mode_line,
+                    stderr: "REJECT (incomplete): matched prefix of \{steps} char(s) (\{res.errors[0].keyword}: \{res.errors[0].message}), expected next \{preview}",
+                  }
+                _ =>
+                  {
+                    exit_code: 1,
+                    stdout: mode_line,
+                    stderr: "REJECT (incomplete): matched prefix of \{steps} char(s), expected next \{preview}",
+                  }
               }
             } else {
               let preview = format_ranges_preview(dec.allowed_ranges())

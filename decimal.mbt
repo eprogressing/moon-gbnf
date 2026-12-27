@@ -424,40 +424,48 @@ fn parse_json_exact(s : String) -> Result[Json, String] {
 ///|
 /// JSON Schema Draft 2020-12 structural equality (`Number` compared by exact decimal value,
 /// `True != 1`, `False != 0`, `Object` key-order independent, `Array` order dependent).
+/// Uses an explicit heap pair-stack (O(1) call stack even on deeply nested JSON values).
 fn json_deep_equal(a : Json, b : Json) -> Bool {
-  match (a, b) {
-    (Null, Null) => true
-    (True, True) => true
-    (False, False) => true
-    (String(sa), String(sb)) => sa == sb
-    (Number(na, repr=ra), Number(nb, repr=rb)) =>
-      match (dec_from_json_number(na, ra), dec_from_json_number(nb, rb)) {
-        (Some(da), Some(db)) => da.eq(db)
-        _ => na == nb
-      }
-    (Array(aa), Array(ab)) => {
-      if aa.length() != ab.length() {
-        return false
-      }
-      for i = 0; i < aa.length(); i = i + 1 {
-        if !json_deep_equal(aa[i], ab[i]) {
+  let work : Array[(Json, Json)] = [(a, b)]
+  while work.length() > 0 {
+    let (lhs, rhs) = match work.pop() {
+      Some(pair) => pair
+      None => break
+    }
+    match (lhs, rhs) {
+      (Null, Null) | (True, True) | (False, False) => ()
+      (String(sa), String(sb)) => if sa != sb { return false }
+      (Number(na, repr=ra), Number(nb, repr=rb)) => {
+        let eq = match
+          (dec_from_json_number(na, ra), dec_from_json_number(nb, rb)) {
+          (Some(da), Some(db)) => da.eq(db)
+          _ => na == nb
+        }
+        if !eq {
           return false
         }
       }
-      true
-    }
-    (Object(ma), Object(mb)) => {
-      if ma.length() != mb.length() {
-        return false
-      }
-      for k, va in ma {
-        match mb.get(k) {
-          Some(vb) => if !json_deep_equal(va, vb) { return false }
-          None => return false
+      (Array(aa), Array(ab)) => {
+        if aa.length() != ab.length() {
+          return false
+        }
+        for i = 0; i < aa.length(); i = i + 1 {
+          work.push((aa[i], ab[i]))
         }
       }
-      true
+      (Object(ma), Object(mb)) => {
+        if ma.length() != mb.length() {
+          return false
+        }
+        for k, va in ma {
+          match mb.get(k) {
+            Some(vb) => work.push((va, vb))
+            None => return false
+          }
+        }
+      }
+      _ => return false
     }
-    _ => false
   }
+  true
 }

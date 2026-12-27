@@ -67,6 +67,7 @@ struct Draft202012Validator {
   root_schema : Json
   registry : SchemaRegistry
   format_assertion : Bool
+  eval_steps : Ref[Int32]
 }
 
 ///|
@@ -92,6 +93,11 @@ priv struct EvalResult {
 ///|
 /// Maximum recursive schema evaluation depth to guard against infinite `$ref` cycles.
 let draft2020_max_eval_depth : Int32 = 80
+
+///|
+/// Maximum total subschema evaluation calls per validation invocation (guards against
+/// exponential acyclic `$ref` DAG amplification below the depth limit).
+let draft2020_max_eval_steps : Int32 = 50_000
 
 ///|
 let vocab_uri_core : String = "https://json-schema.org/draft/2020-12/vocab/core"
@@ -422,7 +428,7 @@ pub fn Draft202012Validator::new(
     Err(e) => return Err(e)
     Ok(_) => ()
   }
-  Ok({ root_schema, registry, format_assertion, })
+  Ok({ root_schema, registry, format_assertion, eval_steps: { val: 0, }, })
 }
 
 ///|
@@ -536,6 +542,7 @@ fn Draft202012Validator::validate_subschema(
     Err(e) => return Err(e)
   }
   let dynamic_scope : Array[SchemaResource] = [res]
+  self.eval_steps.val = 0
   match
     self.eval_schema(
       subschema, val, "", "", res, vocab, dynamic_scope, is_res_root, 0,
@@ -578,6 +585,14 @@ fn Draft202012Validator::eval_schema(
     return Err(
       Draft202012Error::EvaluationLimit(
         "maximum schema evaluation depth (\{draft2020_max_eval_depth}) exceeded",
+      ),
+    )
+  }
+  self.eval_steps.val += 1
+  if self.eval_steps.val > draft2020_max_eval_steps {
+    return Err(
+      Draft202012Error::EvaluationLimit(
+        "maximum schema evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
       ),
     )
   }

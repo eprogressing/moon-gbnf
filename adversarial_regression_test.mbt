@@ -681,3 +681,144 @@ test "adversarial R3: cumulative GBNF AST height, deep schema indexing, Layer 1 
   assert_eq(@moon-gbnf.ecma_regex_matches("^\\p{Cs}$", "A"), Ok(false))
   assert_eq(@moon-gbnf.ecma_regex_matches("^\\P{Cs}$", "A"), Ok(true))
 }
+
+///|
+test "adversarial R4: Layer 1 depth guard, iterative json_deep_equal, optional-false allOf+anyOf, backref & lazy regex, validator DAG step budget" {
+  // 1. P0-01A / R4-01: Deeply nested Layer 1 schema returns UnsupportedSchema (no RangeError)
+  let s_open = StringBuilder()
+  let s_close = StringBuilder()
+  for i = 0; i < 2000; i = i + 1 {
+    s_open.write_string("{\"items\":")
+    s_close.write_char('}')
+  }
+  let deep_items = "\{s_open.to_string()}true\{s_close.to_string()}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(deep_items)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  // Moderate nesting (depth 50) succeeds with bounded GBNF size (no O(d^2) rule-name bloat)
+  let m_open = StringBuilder()
+  let m_close = StringBuilder()
+  for i = 0; i < 50; i = i + 1 {
+    m_open.write_string("{\"items\":")
+    m_close.write_char('}')
+  }
+  let mod_items = "\{m_open.to_string()}true\{m_close.to_string()}"
+  let mod_gbnf = @moon-gbnf.json_schema_to_gbnf(mod_items).unwrap()
+  assert_true(mod_gbnf.length() < 32768)
+
+  // 2. P0-01B / R4-02: Deeply nested annotation with $id must not overflow json_deep_equal
+  let a_open = StringBuilder()
+  let a_close = StringBuilder()
+  for i = 0; i < 5000; i = i + 1 {
+    a_open.write_char('[')
+    a_close.write_char(']')
+  }
+  let deep_annot = "{\"$id\":\"https://example.org/root\",\"default\":\{a_open.to_string()}true\{a_close.to_string()}}"
+  let v_annot = @moon-gbnf.Draft202012Validator::new(deep_annot).unwrap()
+  assert_true(v_annot.is_valid("[]"))
+  let d_annot = @moon-gbnf.SchemaDecoder::new(deep_annot).unwrap()
+  assert_true(d_annot.matches("[]"))
+
+  // 3. P1-01: Optional property with unsatisfiable value schema (`"a": false`) inside allOf+anyOf preserves `{}`
+  let s_opt_false =
+    #|{
+    #|  "allOf": [
+    #|    {"type": "object"},
+    #|    {
+    #|      "anyOf": [
+    #|        {"required": ["b"]},
+    #|        {"properties": {"a": false}, "additionalProperties": false}
+    #|      ]
+    #|    }
+    #|  ]
+    #|}
+  let cg_opt_false = @moon-gbnf.compile_json_schema(s_opt_false).unwrap()
+  assert_true(cg_opt_false.matches("{}"))
+  assert_true(cg_opt_false.matches("{\"b\":1}"))
+  assert_false(cg_opt_false.matches("{\"a\":1}"))
+  assert_false(cg_opt_false.matches("{\"x\":1}"))
+  // Required property with unsatisfiable value schema still prunes that object branch
+  let s_req_false =
+    #|{
+    #|  "allOf": [
+    #|    {"type": "object"},
+    #|    {
+    #|      "anyOf": [
+    #|        {"required": ["b"]},
+    #|        {"properties": {"a": false}, "required": ["a"], "additionalProperties": false}
+    #|      ]
+    #|    }
+    #|  ]
+    #|}
+  let cg_req_false = @moon-gbnf.compile_json_schema(s_req_false).unwrap()
+  assert_false(cg_req_false.matches("{}"))
+  assert_true(cg_req_false.matches("{\"b\":1}"))
+
+  // Unsatisfiable `items: false` with `minItems == 0` preserves `[]` inside allOf+anyOf
+  let s_arr_false =
+    #|{
+    #|  "allOf": [
+    #|    {"type": "array"},
+    #|    {"anyOf": [{"minItems": 1}, {"items": false}]}
+    #|  ]
+    #|}
+  let cg_arr_false = @moon-gbnf.compile_json_schema(s_arr_false).unwrap()
+  assert_true(cg_arr_false.matches("[]"))
+  assert_true(cg_arr_false.matches("[1]"))
+
+  // Unsatisfiable `additionalProperties` object schema preserves `{}` inside allOf+anyOf
+  let s_ap_unsat =
+    #|{
+    #|  "allOf": [
+    #|    {"type": "object"},
+    #|    {"anyOf": [{"required": ["b"]}, {"additionalProperties": {"type": "integer", "minimum": 10, "maximum": 5}}]}
+    #|  ]
+    #|}
+  let cg_ap_unsat = @moon-gbnf.compile_json_schema(s_ap_unsat).unwrap()
+  assert_true(cg_ap_unsat.matches("{}"))
+  assert_true(cg_ap_unsat.matches("{\"b\":1}"))
+  assert_false(cg_ap_unsat.matches("{\"x\":1}"))
+
+  // 4. P1-02: Backreference comparison loop charges steps budget and returns EvaluationLimit
+  let aaa = StringBuilder()
+  for i = 0; i < 4000; i = i + 1 {
+    aaa.write_char('a')
+  }
+  assert_true(
+    @moon-gbnf.ecma_regex_matches("^(a+)\\1b$", aaa.to_string()) is Err(_),
+  )
+
+  // 5. R4-03: Lazy repeated delimited group probes continuation incrementally without eager full-input scan
+  let lazy_in = StringBuilder()
+  lazy_in.write_string("a,a,")
+  for i = 0; i < 10000; i = i + 1 {
+    lazy_in.write_string("a,")
+  }
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches("^(?:[a-z]+,)+?a,", lazy_in.to_string()),
+    Ok(true),
+  )
+
+  // 6. P1-03: Exponential acyclic $ref DAG hits Draft202012Error::EvaluationLimit (step budget)
+  let defs_buf = StringBuilder()
+  defs_buf.write_string("{\"$defs\":{\"d0\":{\"type\":\"integer\"}")
+  for i = 1; i <= 17; i = i + 1 {
+    defs_buf.write_string(
+      ",\"d\{i}\":{\"allOf\":[{\"$ref\":\"#/$defs/d\{i - 1}\"},{\"$ref\":\"#/$defs/d\{i - 1}\"}]}",
+    )
+  }
+  defs_buf.write_string("},\"$ref\":\"#/$defs/d17\"}")
+  let dag_schema = defs_buf.to_string()
+  let v_dag = @moon-gbnf.Draft202012Validator::new(dag_schema).unwrap()
+  assert_true(
+    v_dag.validate("1") is Err(@moon-gbnf.Draft202012Error::EvaluationLimit(_)),
+  )
+  let d_dag = @moon-gbnf.SchemaDecoder::new(dag_schema).unwrap()
+  assert_true(d_dag.accept_str("1"))
+  assert_false(d_dag.is_complete())
+  assert_true(
+    d_dag.validate_current()
+    is Some(Err(@moon-gbnf.Draft202012Error::EvaluationLimit(_))),
+  )
+}

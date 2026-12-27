@@ -1796,26 +1796,6 @@ fn ecma_match_repeat(
     match ecma_extract_fixed_atom_seq(body, outer_gids) {
       Some(atoms) => {
         let stride = atoms.length()
-        let mut matched_k = 0
-        let mut cur_pos = pos
-        while true {
-          match max_v {
-            Some(m) if matched_k >= m => break
-            _ => ()
-          }
-          if ecma_match_fixed_atoms_at(
-              atoms, text, cur_pos, dir, steps, budget_exceeded,
-            ) {
-            cur_pos += dir * stride
-            matched_k += 1
-          } else {
-            break
-          }
-        }
-        if budget_exceeded.val || matched_k < min_v {
-          live_frames.val -= 1
-          return false
-        }
         let has_caps = outer_gids.length() > 0
         let saved = if has_caps { Some(ecma_clone_caps(caps)) } else { None }
         let try_k = fn(k : Int32) -> Bool {
@@ -1849,6 +1829,26 @@ fn ecma_match_repeat(
         }
         let mut ok = false
         if greedy {
+          let mut matched_k = 0
+          let mut cur_pos = pos
+          while true {
+            match max_v {
+              Some(m) if matched_k >= m => break
+              _ => ()
+            }
+            if ecma_match_fixed_atoms_at(
+                atoms, text, cur_pos, dir, steps, budget_exceeded,
+              ) {
+              cur_pos += dir * stride
+              matched_k += 1
+            } else {
+              break
+            }
+          }
+          if budget_exceeded.val || matched_k < min_v {
+            live_frames.val -= 1
+            return false
+          }
           let mut k = matched_k
           while k >= min_v {
             steps.val += 1
@@ -1866,21 +1866,36 @@ fn ecma_match_repeat(
             k -= 1
           }
         } else {
-          let mut k = min_v
-          while k <= matched_k {
-            steps.val += 1
-            if steps.val > ecma_max_steps {
-              budget_exceeded.val = true
+          // Lazy quantifier: test `cont` incrementally at each `k >= min_v` before scanning further
+          let mut matched_k = 0
+          let mut cur_pos = pos
+          while true {
+            if matched_k >= min_v {
+              steps.val += 1
+              if steps.val > ecma_max_steps {
+                budget_exceeded.val = true
+                break
+              }
+              if try_k(matched_k) {
+                ok = true
+                break
+              }
+              if budget_exceeded.val {
+                break
+              }
+            }
+            match max_v {
+              Some(m) if matched_k >= m => break
+              _ => ()
+            }
+            if ecma_match_fixed_atoms_at(
+                atoms, text, cur_pos, dir, steps, budget_exceeded,
+              ) {
+              cur_pos += dir * stride
+              matched_k += 1
+            } else {
               break
             }
-            if try_k(k) {
-              ok = true
-              break
-            }
-            if budget_exceeded.val {
-              break
-            }
-            k += 1
           }
         }
         live_frames.val -= 1
@@ -1897,12 +1912,84 @@ fn ecma_match_repeat(
       } else {
         None
       }
+      let work_caps = if has_inner_caps { ecma_clone_caps(caps) } else { caps }
+      if !greedy {
+        // Lazy quantifier: test `cont` incrementally at each `matched_k >= min_v`
+        let mut cur_pos = pos
+        let mut matched_k = 0
+        let mut ok = false
+        while true {
+          if matched_k >= min_v {
+            steps.val += 1
+            if steps.val > ecma_max_steps {
+              budget_exceeded.val = true
+              break
+            }
+            if has_inner_caps {
+              ecma_restore_caps(caps, work_caps)
+            }
+            if cont(cur_pos, caps) {
+              ok = true
+              break
+            }
+            if has_inner_caps {
+              match saved_caps {
+                Some(s) => ecma_restore_caps(caps, s)
+                None => ()
+              }
+            }
+            if budget_exceeded.val {
+              break
+            }
+          }
+          match max_v {
+            Some(m) if matched_k >= m => break
+            _ => ()
+          }
+          if has_inner_caps {
+            for g = g_lo; g <= g_hi; g = g + 1 {
+              work_caps[g - 1] = None
+            }
+          }
+          let next_pos_ref : Ref[Int32] = { val: -1, }
+          let step_ok = ecma_match_node(
+            body,
+            text,
+            cur_pos,
+            1,
+            work_caps,
+            steps,
+            budget_exceeded,
+            live_frames,
+            fn(np, _) {
+              next_pos_ref.val = np
+              true
+            },
+          )
+          if budget_exceeded.val || !step_ok {
+            break
+          }
+          let np = next_pos_ref.val
+          if matched_k >= min_v && np == cur_pos {
+            break
+          }
+          cur_pos = np
+          matched_k += 1
+        }
+        if !ok {
+          match saved_caps {
+            Some(s) => ecma_restore_caps(caps, s)
+            None => ()
+          }
+        }
+        live_frames.val -= 1
+        return ok
+      }
       let positions : Array[Int32] = [pos]
       let cap_snaps : Array[Array[(Int32, Int32)?]] = []
       if has_inner_caps {
         cap_snaps.push(ecma_clone_caps(caps))
       }
-      let work_caps = if has_inner_caps { ecma_clone_caps(caps) } else { caps }
       let mut cur_pos = pos
       let mut matched_k = 0
       while true {
@@ -1977,40 +2064,21 @@ fn ecma_match_repeat(
           false
         }
       }
-      if greedy {
-        let mut k = matched_k
-        while k >= min_v {
-          steps.val += 1
-          if steps.val > ecma_max_steps {
-            budget_exceeded.val = true
-            break
-          }
-          if try_idx(k) {
-            ok = true
-            break
-          }
-          if budget_exceeded.val {
-            break
-          }
-          k -= 1
+      let mut k = matched_k
+      while k >= min_v {
+        steps.val += 1
+        if steps.val > ecma_max_steps {
+          budget_exceeded.val = true
+          break
         }
-      } else {
-        let mut k = min_v
-        while k <= matched_k {
-          steps.val += 1
-          if steps.val > ecma_max_steps {
-            budget_exceeded.val = true
-            break
-          }
-          if try_idx(k) {
-            ok = true
-            break
-          }
-          if budget_exceeded.val {
-            break
-          }
-          k += 1
+        if try_idx(k) {
+          ok = true
+          break
         }
+        if budget_exceeded.val {
+          break
+        }
+        k -= 1
       }
       if !ok {
         match saved_caps {
@@ -2343,6 +2411,12 @@ fn ecma_match_node(
             } else {
               let mut eq = true
               for k = 0; k < slen; k = k + 1 {
+                steps.val += 1
+                if steps.val > ecma_max_steps {
+                  budget_exceeded.val = true
+                  eq = false
+                  break
+                }
                 if text[pos + k] != text[lo + k] {
                   eq = false
                   break
@@ -2359,6 +2433,12 @@ fn ecma_match_node(
           } else {
             let mut eq = true
             for k = 0; k < slen; k = k + 1 {
+              steps.val += 1
+              if steps.val > ecma_max_steps {
+                budget_exceeded.val = true
+                eq = false
+                break
+              }
               if text[pos - slen + k] != text[lo + k] {
                 eq = false
                 break

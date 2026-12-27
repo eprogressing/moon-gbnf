@@ -449,6 +449,38 @@ async function runSuiteA(bridge) {
   assert.equal(strictFmtBad.is_complete, false);
   assert.deepEqual(strictFmtBad.allowed_token_ids, []);
 
+  // Regression R4: Deep 2,000-level items schema must not throw RangeError in JS bridge
+  const deepItemsSchema = '{"items":'.repeat(2000) + "true" + "}".repeat(2000);
+  const deepCompile = JSON.parse(bridge.compile_schema_playground(deepItemsSchema));
+  assert.equal(deepCompile.ok, false);
+  assert.equal(deepCompile.layer2_supported, true);
+  assert.equal(deepCompile.decoder_mode, "layer2_stateful");
+  const deepStep = JSON.parse(
+    bridge.step_decode_playground(deepItemsSchema, "schema", "[]", '["<eos>"]'),
+  );
+  assert.equal(deepStep.ok, true);
+  assert.equal(deepStep.accepted, true);
+  assert.equal(deepStep.is_complete, true);
+
+  // Regression R4: Deep annotation with $id must not throw RangeError in json_deep_equal
+  const deepAnnotSchema =
+    '{"$id":"https://example.org/root","default":' +
+    "[".repeat(5000) +
+    "true" +
+    "]".repeat(5000) +
+    "}";
+  const deepAnnotVal = JSON.parse(
+    bridge.validate_draft2020_playground(deepAnnotSchema, "[]", false),
+  );
+  assert.equal(deepAnnotVal.ok, true);
+  assert.equal(deepAnnotVal.valid, true);
+  const deepAnnotStep = JSON.parse(
+    bridge.step_decode_playground(deepAnnotSchema, "schema", "[]", '["<eos>"]'),
+  );
+  assert.equal(deepAnnotStep.ok, true);
+  assert.equal(deepAnnotStep.accepted, true);
+  assert.equal(deepAnnotStep.is_complete, true);
+
   console.log("[Suite A] PASS");
 }
 
@@ -908,6 +940,8 @@ async function runSuiteB3(bridge) {
     '{"eos_token_id": 0}',
     '{"tokens": "hello"}',
     '{"tokens": ["a"], "eos_token_id": 1e309}',
+    '{"tokens": ["a"], "eos_token_id": 1e-999}',
+    '{"tokens": ["a"], "eos_token_id": 1.00000000000000001}',
     '["a", 123]',
     "[broken json",
     '["a", "b"',

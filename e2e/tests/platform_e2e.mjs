@@ -1145,6 +1145,25 @@ export async function test_f7_repo_benchmark_suite_passes(ctx, args = {}) {
     // Measure interactive timing of MoonBit E3-F7-T1-02 when e2e/platform exists
     if (fs.existsSync(path.join(rootDir, "e2e", "platform"))) {
       const e2eTmp = path.join(tmpTarget, "e2e-target");
+      // Separate cold native compilation from interactive test execution
+      const buildRes = ctx.runCmd(
+        ctx.moonBin,
+        [
+          "-C",
+          "e2e",
+          "test",
+          "--build-only",
+          "-p",
+          "eprogressing/moon-gbnf-e2e/platform",
+          "--target",
+          "native",
+          "--target-dir",
+          e2eTmp,
+        ],
+        { cwd: rootDir, timeoutMs: 180000 },
+      );
+      assert.equal(buildRes.code, 0, `E3-F7-T1-02 native build failed:\n${buildRes.stdout}\n${buildRes.stderr}`);
+
       const t0 = performance.now();
       const e2eRes = ctx.runCmd(
         ctx.moonBin,

@@ -1146,9 +1146,7 @@ fn SchemaCompiler::compile_oneof(
     }
   }
   if active.length() == 0 {
-    return Err(
-      UnsupportedSchema("oneOf is unsatisfiable: all branches are false"),
-    )
+    return self.contradiction("oneOf is unsatisfiable: all branches are false")
   }
   if active.length() == 1 {
     return self.compile_node(active[0], "\{name_hint}-v0")

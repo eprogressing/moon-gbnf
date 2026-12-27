@@ -20,11 +20,17 @@ pub impl Show for SchemaError with fn output(self, logger) {
 }
 
 ///|
+/// Maximum nesting depth allowed during Layer 1 pure-GBNF JSON Schema compilation.
+let max_schema_compile_depth : Int32 = 64
+
+///|
 priv struct SchemaCompiler {
   root_doc : Json
   rules : Map[String, String]
   rule_order : Array[String]
   mut counter : Int32
+  mut depth : Int32
+  mut last_err_unsatisfiable : Bool
   used_primitives : Map[String, Bool]
   ref_rules : Map[String, String]
   active_allof_checks : Map[String, Bool]
@@ -37,10 +43,23 @@ fn SchemaCompiler::new(root_doc : Json) -> SchemaCompiler {
     rules: Map([]),
     rule_order: [],
     counter: 0,
+    depth: 0,
+    last_err_unsatisfiable: false,
     used_primitives: Map([]),
     ref_rules: Map([]),
     active_allof_checks: Map([]),
   }
+}
+
+///|
+/// Record a mathematically provable unsatisfiable schema contradiction (empty language),
+/// distinct from unsupported Draft 2020-12 features or resource limits.
+fn SchemaCompiler::contradiction(
+  self : SchemaCompiler,
+  msg : String,
+) -> Result[String, SchemaError] {
+  self.last_err_unsatisfiable = true
+  Err(UnsupportedSchema(msg))
 }
 
 ///|
@@ -77,22 +96,30 @@ fn SchemaCompiler::fresh_name(self : SchemaCompiler, hint : String) -> String {
 fn sanitize_rule_name(raw : String) -> String {
   let buf = StringBuilder()
   let mut first = true
+  let mut emitted = 0
   for c in raw {
+    if emitted >= 48 {
+      break
+    }
     let ok_start = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
     let ok_cont = ok_start || (c >= '0' && c <= '9') || c == '-'
     if first {
       if ok_start {
         buf.write_char(c)
         first = false
+        emitted += 1
       } else if c >= '0' && c <= '9' {
         buf.write_char('r')
         buf.write_char(c)
         first = false
+        emitted += 2
       }
     } else if ok_cont {
       buf.write_char(c)
+      emitted += 1
     } else {
       buf.write_char('-')
+      emitted += 1
     }
   }
   buf.to_string()
@@ -365,10 +392,8 @@ fn SchemaCompiler::compile_datetime_with_length(
     suffixes.push("\".\" [0-9]\{q} \{dt_tz_off}")
   }
   if suffixes.length() == 0 {
-    return Err(
-      UnsupportedSchema(
-        "unsatisfiable: format 'date-time' has no valid value matching minLength/maxLength",
-      ),
+    return self.contradiction(
+      "unsatisfiable: format 'date-time' has no valid value matching minLength/maxLength",
     )
   }
   let tail = if suffixes.length() == 1 {
@@ -408,9 +433,7 @@ fn SchemaCompiler::compile_string(
   let lo = min_len.unwrap_or(0)
   match max_len {
     Some(hi) if hi < lo =>
-      return Err(
-        UnsupportedSchema("maxLength cannot be smaller than minLength"),
-      )
+      return self.contradiction("maxLength cannot be smaller than minLength")
     _ => ()
   }
   let fmt_opt : String? = match obj.get("format") {
@@ -435,10 +458,8 @@ fn SchemaCompiler::compile_string(
   match fmt_opt {
     Some("date") => {
       if !len_in_bounds(10, lo, max_len) {
-        return Err(
-          UnsupportedSchema(
-            "unsatisfiable: format 'date' has fixed length 10, incompatible with minLength/maxLength",
-          ),
+        return self.contradiction(
+          "unsatisfiable: format 'date' has fixed length 10, incompatible with minLength/maxLength",
         )
       }
       if !self.used_primitives.contains("fmt-date") {
@@ -451,10 +472,8 @@ fn SchemaCompiler::compile_string(
     }
     Some("uuid") => {
       if !len_in_bounds(36, lo, max_len) {
-        return Err(
-          UnsupportedSchema(
-            "unsatisfiable: format 'uuid' has fixed length 36, incompatible with minLength/maxLength",
-          ),
+        return self.contradiction(
+          "unsatisfiable: format 'uuid' has fixed length 36, incompatible with minLength/maxLength",
         )
       }
       if !self.used_primitives.contains("fmt-uuid") {
@@ -480,10 +499,8 @@ fn SchemaCompiler::compile_string(
     Some("email") => {
       match max_len {
         Some(hi) if hi < 6 =>
-          return Err(
-            UnsupportedSchema(
-              "unsatisfiable: format 'email' has minimum length 6, incompatible with maxLength",
-            ),
+          return self.contradiction(
+            "unsatisfiable: format 'email' has minimum length 6, incompatible with maxLength",
           )
         _ => ()
       }
@@ -936,8 +953,8 @@ fn SchemaCompiler::compile_integer(
       return Ok("integer")
     }
     (Some(lo), Some(hi)) if lo > hi =>
-      return Err(
-        UnsupportedSchema("unsatisfiable integer range: min \{lo} > max \{hi}"),
+      return self.contradiction(
+        "unsatisfiable integer range: min \{lo} > max \{hi}",
       )
     _ => ()
   }
@@ -1286,6 +1303,12 @@ fn SchemaCompiler::compile_object(
       let ap_schema = obj.get("additionalProperties").unwrap_or(Json::null())
       match self.compile_node(ap_schema, "\{name_hint}-addprop") {
         Ok(r) => WithSchema(r)
+        Err(_) if self.last_err_unsatisfiable => {
+          // An unsatisfiable `additionalProperties` subschema forbids extra keys
+          // identically to `additionalProperties: false` while preserving valid objects.
+          self.last_err_unsatisfiable = false
+          Disallow
+        }
         Err(e) => return Err(e)
       }
     }
@@ -1328,14 +1351,23 @@ fn SchemaCompiler::compile_object(
   for k in prop_keys {
     declared_keys.push(k)
     let sub_schema = props.get(k).unwrap_or(Json::null())
+    let is_req = req_set.contains(k)
     let val_expr = match self.compile_node(sub_schema, "\{name_hint}-\{k}") {
       Ok(e) => e
+      Err(_) if !is_req && self.last_err_unsatisfiable => {
+        // An optional property whose value schema is provably unsatisfiable (e.g. `"a": false`)
+        // cannot appear in any valid object, while objects omitting `k` (such as `{}`)
+        // remain completely valid. Keeping `k` in `declared_keys` prevents
+        // `additionalProperties` from re-allowing it.
+        self.last_err_unsatisfiable = false
+        continue
+      }
       Err(err) => return Err(err)
     }
     let key_lit = gbnf_quote_literal(Json::string(k).stringify())
     let kv_name = self.fresh_name("\{name_hint}-\{k}-kv")
     let _ = self.add_rule(kv_name, "\{key_lit} ws \":\" ws \{val_expr}")
-    if req_set.contains(k) {
+    if is_req {
       req_kv_rules.push(kv_name)
     } else {
       opt_kv_rules.push(kv_name)
@@ -1346,10 +1378,8 @@ fn SchemaCompiler::compile_object(
     if !props.contains(k) {
       match add_prop {
         Disallow =>
-          return Err(
-            UnsupportedSchema(
-              "required property '\{k}' cannot exist with additionalProperties: false",
-            ),
+          return self.contradiction(
+            "required property '\{k}' cannot exist with additionalProperties: false",
           )
         AllowAll => {
           declared_keys.push(k)
@@ -1459,17 +1489,6 @@ fn SchemaCompiler::compile_array(
   name_hint : String,
 ) -> Result[String, SchemaError] {
   self.need_ws()
-  let item_expr = match obj.get("items") {
-    Some(item_schema) =>
-      match self.compile_node(item_schema, "\{name_hint}-item") {
-        Ok(e) => e
-        Err(err) => return Err(err)
-      }
-    None => {
-      self.need_generic_value()
-      "value"
-    }
-  }
   let min_items = match parse_non_neg_int_opt(obj, "minItems") {
     Ok(v) => v.unwrap_or(0)
     Err(e) => return Err(e)
@@ -1480,8 +1499,32 @@ fn SchemaCompiler::compile_array(
   }
   match max_items {
     Some(hi) if hi < min_items =>
-      return Err(UnsupportedSchema("maxItems cannot be smaller than minItems"))
+      return self.contradiction("maxItems cannot be smaller than minItems")
     _ => ()
+  }
+  let item_expr = match obj.get("items") {
+    Some(item_schema) =>
+      match self.compile_node(item_schema, "\{name_hint}-item") {
+        Ok(e) => e
+        Err(_) if self.last_err_unsatisfiable => {
+          if min_items == 0 {
+            // An array with `minItems == 0` and an unsatisfiable `items` schema
+            // (e.g. `items: false`) is still satisfied by the empty array `[]`.
+            self.last_err_unsatisfiable = false
+            let rule_name = self.fresh_name(name_hint)
+            let _ = self.add_rule(rule_name, "\"[\" ws \"]\" ws")
+            return Ok(rule_name)
+          }
+          return self.contradiction(
+            "array items schema is unsatisfiable with minItems > 0",
+          )
+        }
+        Err(err) => return Err(err)
+      }
+    None => {
+      self.need_generic_value()
+      "value"
+    }
   }
   let body = match (min_items, max_items) {
     (0, Some(0)) => "\"[\" ws \"]\" ws"
@@ -1504,21 +1547,6 @@ fn SchemaCompiler::compile_array(
   let rule_name = self.fresh_name(name_hint)
   let _ = self.add_rule(rule_name, body)
   Ok(rule_name)
-}
-
-///|
-
-///|
-/// Return `true` iff `msg` represents a provable logical contradiction/unsatisfiability
-/// (safe to prune from a disjunction) rather than an unsupported Draft 2020-12 feature.
-fn is_provable_contradiction_msg(msg : String) -> Bool {
-  msg.contains("unsatisfiable") ||
-  msg.contains("conflict") ||
-  msg.contains("cannot be smaller than") ||
-  msg.contains("cannot exist with additionalProperties: false") ||
-  msg.contains("mutually exclusive") ||
-  msg.contains("empty intersection") ||
-  msg.contains("has no valid value")
 }
 
 ///|
@@ -1616,8 +1644,10 @@ fn SchemaCompiler::flatten_allof(
 ) -> Result[Unit, SchemaError] {
   match node {
     True => return Ok(())
-    False =>
+    False => {
+      self.last_err_unsatisfiable = true
       return Err(UnsupportedSchema("schema contains 'false' (unsatisfiable)"))
+    }
     Object(m) => {
       match reject_unsupported_keywords(m) {
         Ok(_) => ()
@@ -1862,42 +1892,7 @@ fn json_type_matches_mask(val : Json, mask : Int32) -> Bool {
 
 ///|
 fn json_struct_eq(a : Json, b : Json) -> Bool {
-  match (a, b) {
-    (Null, Null) | (True, True) | (False, False) => true
-    (String(sa), String(sb)) => sa == sb
-    (Number(na, repr=ra), Number(nb, repr=rb)) => {
-      let ba : NumBound = { val: na, repr: ra, excl: false, }
-      let bb : NumBound = { val: nb, repr: rb, excl: false, }
-      cmp_num_bound(ba, bb) == 0
-    }
-    (Array(aa), Array(ab)) => {
-      if aa.length() != ab.length() {
-        return false
-      }
-      for i = 0; i < aa.length(); i = i + 1 {
-        if !json_struct_eq(aa[i], ab[i]) {
-          return false
-        }
-      }
-      true
-    }
-    (Object(ma), Object(mb)) => {
-      if ma.length() != mb.length() {
-        return false
-      }
-      let mut ok = true
-      ma.each(fn(k, va) {
-        if ok {
-          match mb.get(k) {
-            Some(vb) => if !json_struct_eq(va, vb) { ok = false }
-            None => ok = false
-          }
-        }
-      })
-      ok
-    }
-    _ => false
-  }
+  json_deep_equal(a, b)
 }
 
 ///|
@@ -2448,7 +2443,7 @@ fn SchemaCompiler::compile_allof(
       None => ()
     }
     if type_mask == 0 {
-      return Err(UnsupportedSchema("allOf branches have incompatible types"))
+      return self.contradiction("allOf branches have incompatible types")
     }
     let b_props : Map[String, Bool] = Map([])
     match m.get("properties") {
@@ -2646,21 +2641,19 @@ fn SchemaCompiler::compile_allof(
     (Some(lo), Some(hi)) => {
       let cmp = cmp_num_bound(lo, hi)
       if cmp > 0 || (cmp == 0 && (lo.excl || hi.excl)) {
-        return Err(UnsupportedSchema("unsatisfiable numeric bounds in allOf"))
+        return self.contradiction("unsatisfiable numeric bounds in allOf")
       }
     }
     _ => ()
   }
   match (min_len, max_len) {
     (Some(lo), Some(hi)) if lo > hi =>
-      return Err(
-        UnsupportedSchema("maxLength cannot be smaller than minLength"),
-      )
+      return self.contradiction("maxLength cannot be smaller than minLength")
     _ => ()
   }
   match (min_items, max_items) {
     (Some(lo), Some(hi)) if lo > hi =>
-      return Err(UnsupportedSchema("maxItems cannot be smaller than minItems"))
+      return self.contradiction("maxItems cannot be smaller than minItems")
     _ => ()
   }
   // Check additionalProperties conflicts and propagate schema-valued additionalProperties
@@ -2677,10 +2670,8 @@ fn SchemaCompiler::compile_allof(
         inner_add_false = true
         for rk in req_order {
           if !b_props.contains(rk) {
-            return Err(
-              UnsupportedSchema(
-                "allOf conflict: required key '\{rk}' forbidden by additionalProperties: false",
-              ),
+            return self.contradiction(
+              "allOf conflict: required key '\{rk}' forbidden by additionalProperties: false",
             )
           }
         }
@@ -2825,7 +2816,8 @@ fn SchemaCompiler::compile_allof(
           Ok(r) => parts.push(r)
           Err(InvalidRef(msg)) => return Err(InvalidRef(msg))
           Err(UnsupportedSchema(msg)) =>
-            if is_provable_contradiction_msg(msg) {
+            if self.last_err_unsatisfiable {
+              self.last_err_unsatisfiable = false
               last_err = Some(UnsupportedSchema(msg))
             } else {
               // Fail-closed: NEVER silently drop an unsupported Draft 2020-12 branch.
@@ -2836,8 +2828,9 @@ fn SchemaCompiler::compile_allof(
       }
       if parts.length() == 0 {
         return match last_err {
+          Some(UnsupportedSchema(msg)) => self.contradiction(msg)
           Some(e) => Err(e)
-          None => Err(UnsupportedSchema("allOf/anyOf intersection is empty"))
+          None => self.contradiction("allOf/anyOf intersection is empty")
         }
       }
       if parts.length() == 1 {
@@ -2871,7 +2864,7 @@ fn SchemaCompiler::compile_allof(
       cands = filtered
     }
     if cands.length() == 0 {
-      return Err(UnsupportedSchema("const/enum intersection in allOf is empty"))
+      return self.contradiction("const/enum intersection in allOf is empty")
     }
     let merged_doc = Json::object(merged)
     let node_key = node.stringify()
@@ -2903,10 +2896,8 @@ fn SchemaCompiler::compile_allof(
       }
     }
     if valid_cands.length() == 0 {
-      return Err(
-        UnsupportedSchema(
-          "const/enum intersection with allOf constraints is empty",
-        ),
+      return self.contradiction(
+        "const/enum intersection with allOf constraints is empty",
       )
     }
     if valid_cands.length() == 1 {
@@ -2974,12 +2965,27 @@ fn SchemaCompiler::compile_union(
     return Err(UnsupportedSchema("anyOf/oneOf cannot be empty"))
   }
   let parts : Array[String] = []
+  let mut last_contra : String? = None
   for i = 0; i < variants.length(); i = i + 1 {
-    let e = match self.compile_node(variants[i], "\{name_hint}-v\{i}") {
-      Ok(expr) => expr
-      Err(err) => return Err(err)
+    match self.compile_node(variants[i], "\{name_hint}-v\{i}") {
+      Ok(expr) => parts.push(expr)
+      Err(UnsupportedSchema(msg)) if self.last_err_unsatisfiable => {
+        self.last_err_unsatisfiable = false
+        last_contra = Some(msg)
+      }
+      Err(err) => {
+        self.last_err_unsatisfiable = false
+        return Err(err)
+      }
     }
-    parts.push(e)
+  }
+  if parts.length() == 0 {
+    return self.contradiction(
+      last_contra.unwrap_or("all anyOf/oneOf branches are unsatisfiable"),
+    )
+  }
+  if parts.length() == 1 {
+    return Ok(parts[0])
   }
   let buf = StringBuilder()
   for i = 0; i < parts.length(); i = i + 1 {
@@ -3017,10 +3023,8 @@ fn SchemaCompiler::compile_object_or_type(
           ) {
           Ok(true) => ()
           Ok(false) =>
-            return Err(
-              UnsupportedSchema(
-                "const value violates sibling schema constraints",
-              ),
+            return self.contradiction(
+              "const value violates sibling schema constraints",
             )
           Err(e) => return Err(e)
         }
@@ -3059,10 +3063,8 @@ fn SchemaCompiler::compile_object_or_type(
         }
       }
       if valid_vals.length() == 0 {
-        return Err(
-          UnsupportedSchema(
-            "enum has no values satisfying sibling schema constraints",
-          ),
+        return self.contradiction(
+          "enum has no values satisfying sibling schema constraints",
         )
       }
       let buf = StringBuilder()
@@ -3106,18 +3108,36 @@ fn SchemaCompiler::compile_object_or_type(
         return Err(UnsupportedSchema("type array cannot be empty"))
       }
       let parts : Array[String] = []
+      let mut last_contra : String? = None
       for i = 0; i < types.length(); i = i + 1 {
         match types[i] {
-          String(t) =>
+          String(t) => {
+            self.last_err_unsatisfiable = false
             match self.compile_type_name(t, obj, "\{name_hint}-\{t}") {
               Ok(e) => parts.push(e)
-              Err(err) => return Err(err)
+              Err(UnsupportedSchema(msg)) if self.last_err_unsatisfiable => {
+                self.last_err_unsatisfiable = false
+                last_contra = Some(msg)
+              }
+              Err(err) => {
+                self.last_err_unsatisfiable = false
+                return Err(err)
+              }
             }
+          }
           _ =>
             return Err(
               UnsupportedSchema("entries in type array must be strings"),
             )
         }
+      }
+      if parts.length() == 0 {
+        return self.contradiction(
+          last_contra.unwrap_or("all branches of type array are unsatisfiable"),
+        )
+      }
+      if parts.length() == 1 {
+        return Ok(parts[0])
       }
       let buf = StringBuilder()
       for i = 0; i < parts.length(); i = i + 1 {
@@ -3166,13 +3186,19 @@ fn SchemaCompiler::compile_object_or_type(
         )
       }
       if has_obj {
-        return self.compile_object(obj, name_hint)
+        let r = self.compile_object(obj, name_hint)
+        self.last_err_unsatisfiable = false
+        return r
       }
       if has_arr {
-        return self.compile_array(obj, name_hint)
+        let r = self.compile_array(obj, name_hint)
+        self.last_err_unsatisfiable = false
+        return r
       }
       if has_str {
-        return self.compile_string(obj, name_hint)
+        let r = self.compile_string(obj, name_hint)
+        self.last_err_unsatisfiable = false
+        return r
       }
       if has_num {
         return Err(
@@ -3195,12 +3221,32 @@ fn SchemaCompiler::compile_node(
   node : Json,
   name_hint : String,
 ) -> Result[String, SchemaError] {
+  self.last_err_unsatisfiable = false
+  if self.depth >= max_schema_compile_depth {
+    return Err(
+      UnsupportedSchema(
+        "maximum Layer 1 schema nesting depth (\{max_schema_compile_depth}) exceeded",
+      ),
+    )
+  }
+  self.depth += 1
+  let res = self.compile_node_inner(node, name_hint)
+  self.depth -= 1
+  res
+}
+
+///|
+fn SchemaCompiler::compile_node_inner(
+  self : SchemaCompiler,
+  node : Json,
+  name_hint : String,
+) -> Result[String, SchemaError] {
   let obj = match node {
     True => {
       self.need_generic_value()
       return Ok("value")
     }
-    False => return Err(UnsupportedSchema("schema 'false' is unsatisfiable"))
+    False => return self.contradiction("schema 'false' is unsatisfiable")
     Object(m) => m
     _ => return Err(UnsupportedSchema("JSON Schema node must be a JSON object"))
   }

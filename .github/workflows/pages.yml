@@ -36,7 +36,7 @@ jobs:
           moon test --target js
           moon build --target js --release
           node web/build.mjs --no-build --stage _build/pages
-          node web/verify_playground.mjs
+          node web/verify_playground.mjs --require-browser
 
       - name: Setup Pages
         uses: actions/configure-pages@v5

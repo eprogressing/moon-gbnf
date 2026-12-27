@@ -48,10 +48,10 @@ moon run cmd
 - **双栏实时交互**：
   - **左侧面板**：GBNF / JSON Schema 实时编译、静态分析报错（左递归 `LeftRecursion`、未定义规则 `UndefinedRule` 及精确 `line:col`）、**Force Layer 2** 与 **Strict Format** 交互开关，以及 Layer 1 / Layer 2 预置案例。
   - **右侧面板**：逐字符推进（`Step +1 char`）、合法前缀与拒绝位置高亮、下一合法字符区间（`allowed_ranges`）、Layer 2 中途语义剪枝诊断、以及词表 Token 掩码与严格 `<eos>` 门控（拒绝态绝不暴露前缀 `<eos>`）。
-- **本地构建与 5 套件自动化校验（含无头 Chromium CDP）**：
+- **本地构建与 5 套件自动化校验（含强制无头 Chromium CDP）**：
   ```bash
   moon build --target js --release && node web/build.mjs --no-build --stage _build/pages
-  node web/verify_playground.mjs
+  node web/verify_playground.mjs --require-browser
   ```
 
 ---
@@ -59,8 +59,8 @@ moon run cmd
 ## 核心架构与双层语义保证
 
 ```text
-  JSON Schema ──▶ [SchemaDecoder::new() — 默认 100% Draft 2020-12 语义等价]
-                    ├── Layer 1 (PureGbnf):    可证明 100% CFG 等价子集（或显式 canonical_layer1=true）
+  JSON Schema ──▶ [SchemaDecoder::new() — 覆盖官方 67 文件 / 2,306 断言的统一双层解码器]
+                    ├── Layer 1 (PureGbnf):    可证明纯 CFG 等价子集（或显式 canonical_layer1=true）
                     │                          ──▶ [GrammarState + 128k VocabStepCache]
                     └── Layer 2 (StatefulL2):  [词表感知静态域 GBNF 过近似] + [IncJsonState 增量解析]
                                                + [中途语义剪枝 + Draft202012Validator <eos> 严格门控]
@@ -82,18 +82,19 @@ moon run cmd
 
 - **严格 Fail-Closed 与防绕过**：
   - Layer 1 `additionalProperties` 键排斥 Trie 严格封堵 `\uXXXX`、`\/` 与非 BMP 代理对转义别名（如 `{"\u0061dmin": true}`、`{"\uD83D\uDE00": true}` 无法绕过对应 `properties`）；
-  - `allOf` 严格遵循 Draft 2020-12 §10.3.2.3 作用域（每层 `additionalProperties` 仅见其同级 `properties`，禁止跨分支可选属性时剔除该属性而非误丢可满足的 `{}` 分支），`allOf` + `anyOf` 遇到不支持关键字绝不静默丢弃分支；
+  - `allOf` 严格遵循 Draft 2020-12 §10.3.2.3 作用域（每层 `additionalProperties` 仅见其同级 `properties`，可选属性若对应不可满足子 Schema 如 `"a": false` 则从生成规则剔除并保留在排除集合内，避免误丢可满足的 `{}` 分支），`allOf` + `anyOf` 遇到不支持关键字绝不静默丢弃分支；
   - `oneOf` 整数区间 XOR 与有限域判定均采用任意精度 `BigInt`（杜绝 `Int64::MAX` 边界偏差与有符号减法回绕），Layer 1 全部数值边界与常量比较均复用精确 `DecNum`（杜绝 `1.0000000000000001` / `1e-400` 浮点取整误放），Layer 2 `DecNum` 指数使用无界 `BigInt` 无饱和失真；
   - Unicode 标量值对齐 RFC 8259：允许原始 `U+007F`，UTF-16 代理对 `\uD800-\uDBFF\uDC00-\uDFFF` 原子计为 1 个码点并拒绝孤立代理，非 BMP 正则通过 UTF-16 高低代理区间分解支持任意大小区间（无 64 码点上限），正 GBNF 字符类自动排除代理区 `U+D800..U+DFFF`；
   - 统一 RFC 6901 §6 与 RFC 3986 §2.3 百分号解码（支持 `#/$defs/a~1b`、`#%2F$defs%2Fa` 以及百分号编码的 `$anchor`/`$dynamicAnchor` 如 `#%61`）；
   - 完整遵循 Draft 2020-12 §9.3.2 嵌入式 `$id` 方言继承（未声明 `$schema` 的嵌入式 `$id` 子资源自动继承父资源词表配置，静态域与中途剪枝严格受有效词表门控）；
   - 内置 69 张从 Unicode 16.0.0 自动生成的紧凑区间表（覆盖全部 30 个通用类别、关键二元属性及区分 `Script=` 与 `Script_Extensions=` 的脚本属性，未收录属性严格返回 `InvalidRegex` Fail-Closed）；严格 `date-time` 按 IERS/NIST 官方公告表校对 UTC 闰秒日期，IPv4 按 RFC 2673 拒绝前导零。
-- **资源安全与防崩溃**：
-  - ECMA-262 正则对单字符及任意固定序列分组重复（`^a+$`、`^(a)+$`、`^(?:ab)+$`、`^((((ab))))+$`）采用 `O(1)` 栈深迭代快路径并对每次字符比较严格计入 `steps` 预算，辅以全局活跃调用帧上限（`ecma_max_live_frames = 280`）杜绝 JS/WASM `RangeError` 爆栈；预算耗尽返回显式 `Draft202012Error::EvaluationLimit` 并贯穿 `not` / `(?!...)` / `patternProperties`（绝不静默反转真值或误报为 `additionalProperties`）；
-  - GBNF 词法与解析器强制校验重复量词上限（`max_gbnf_quantifier = 10_000`）、Unicode 标量值范围、括号与后缀重复联合嵌套深度上限（`max_parse_depth = 256`），以及 `GrammarState` 活跃栈上限（`max_active_stacks = 4096`，且 `mask_vocab`、`can_accept_codepoint` 与 `accept_str` 在栈上限边界完全一致）；
-  - `IncJsonState` 对所有公开事件负载（`RootClosed` / `ObjectClosed` / `ArrayClosed` / `PropertyValueClosed` / `ArrayItemClosed`）与 `clone()` / `current_root_json()` 返回隔离深拷贝快照，杜绝外部修改污染解析器内部状态。
-- **透明语义说明**：
-  - 默认 `SchemaDecoder::new(schema)` 仅对可证明纯 CFG 等价子集走 Layer 1 `PureGbnf`，其余自动使用 Layer 2 `StatefulLayer2`（接受任意键序、转义键、`1.0`/`1e2` 整数、注解态 `format`、嵌入式 `$id` 方言继承等），与 `Draft202012Validator` 在官方 2,306 条测试及对抗集上保持一致；
+- **资源安全与显式上限（防爆栈 / 防指数放大）**：
+  - **ECMA-262 正则引擎**：对单字符及固定序列分组重复（`^a+$`、`^(a)+$`、`^(?:ab)+$`、`^((((ab))))+$`）采用 `O(1)` 栈深迭代快路径（惰性量词按需增量探测续体，避免无谓全量预扫描），并对普通匹配与正向/反向回溯引用（`\1` 等）的每次字符比较统一计入 `ecma_max_steps = 200_000` 步数预算，辅以全局活跃调用帧上限（`ecma_max_live_frames = 280`）杜绝 JS/WASM `RangeError`；预算耗尽返回显式 `Draft202012Error::EvaluationLimit` 并贯穿 `not` / `(?!...)` / `patternProperties`（绝不静默反转真值或误报为 `additionalProperties`）；
+  - **Schema 编译与校验上限**：Layer 1 `SchemaCompiler` 限制嵌套编译深度（`max_schema_compile_depth = 64`，超限返回结构化 `UnsupportedSchema` 并由 `SchemaDecoder`/Playground 自动无缝降级至 Layer 2）且规则名长度封顶防止 $O(d^2)$ 输出膨胀；`Draft202012Validator` 与 `json_deep_equal` 均采用迭代栈完成深层 Schema 索引与深度相等比较，并对单次校验实施嵌套深度上限（`draft2020_max_eval_depth = 80`）与总求值节点步数上限（`draft2020_max_eval_steps = 50_000`，封堵指数级无环 `$ref` DAG），超限返回 `Draft202012Error::EvaluationLimit`；
+  - **GBNF 解析与解码上限**：GBNF 词法与解析器强制校验重复量词上限（`max_gbnf_quantifier = 10_000`）、Unicode 标量值范围、括号与后缀重复联合嵌套深度上限（`max_parse_depth = 256`），以及 `GrammarState` 活跃栈上限（`max_active_stacks = 4096`，且 `mask_vocab`、`can_accept_codepoint` 与 `accept_str` 在栈上限边界完全一致）；
+  - **快照隔离**：`IncJsonState` 对所有公开事件负载（`RootClosed` / `ObjectClosed` / `ArrayClosed` / `PropertyValueClosed` / `ArrayItemClosed`）与 `clone()` / `current_root_json()` 返回隔离深拷贝快照，杜绝外部修改污染解析器内部状态。
+- **透明语义与输入模型说明**：
+  - 默认 `SchemaDecoder::new(schema)` 仅对可证明纯 CFG 等价子集走 Layer 1 `PureGbnf`，其余自动使用 Layer 2 `StatefulLayer2`（接受任意键序、转义键、`1.0`/`1e2` 整数、注解态 `format`、嵌入式 `$id` 方言继承等），在全部内置的 67 份官方 Draft 2020-12 测试文件（2,306 条断言）及对抗回归集上与 `Draft202012Validator` 严格一致，并受上述显式资源上限保护；
   - **重复对象键策略（RFC 8259 §4 I-JSON）**：Layer 2 `IncJsonState` 为大模型结构化输出安全有意拒绝重复对象键（如 `{"a":1,"a":2}`），而纯 CFG Layer 1（`true`/`{}`/`compile_json_schema`）与独立 `Draft202012Validator` 不做对象键去重；
   - 当 LLM 仅需输出规范化 JSON（声明键序、标准整数）以获得极致 128k 词表吞吐时，可显式传入 `canonical_layer1=true` 或直接调用 Layer 1 `compile_json_schema(schema)`；
   - `allowed_ranges()` 返回下一合法字符区间（Layer 2 会结合无条件 `type`/`const`/`enum`/`maxItems`/`maxProperties` 做安全首字符收窄），最终语义与完成门控由 `mask_vocab()` / `allowed_token_ids()` / `accept_str()` 统一执行。
@@ -194,9 +195,10 @@ moon check --target all --warn-list "+missing_doc" --deny-warn
 moon test --target all
 moon test --target all --release
 
-# 官方 JSON-Schema-Test-Suite (draft2020-12) 三路径全量零 FFI 测试（67 文件 / 2,306 断言）
+# 官方 JSON-Schema-Test-Suite (draft2020-12) 三路径全量零 FFI 测试（67 文件 / 2,306 断言 × 4 后端）
 cd e2e
 moon check --target all --deny-warn
+moon test draft2020_12 --target wasm
 moon test draft2020_12 --target wasm-gc
 moon test draft2020_12 --target native
 moon test draft2020_12 --target js
@@ -205,7 +207,7 @@ moon test core platform scenarios harness --target native
 
 ### CLI 与 `examples/` 可运行示例
 
-仓库内置 [`examples/`](examples/README.md) 目录（包含 `examples/grammar.gbnf`、`examples/tool_calling.schema.json`、`examples/draft2020_unique_array.schema.json`、`examples/draft2020_conditional_unevaluated.schema.json`），所有错误诊断均输出至标准错误流 `stderr`：
+仓库内置 [`examples/`](examples/README.md) 目录（包含 `examples/grammar.gbnf`、`examples/tool_calling.schema.json`、`examples/draft2020_unique_array.schema.json`、`examples/draft2020_conditional_unevaluated.schema.json`），错误诊断通过 `eprintln` 在 `native` / `js` / `wasm` 后端输出至标准错误流 `stderr`（注：当前 `moonc 1.0.0-rc3` 标准库 `wasm-gc` 的 `eprintln` 会回退输出至 `stdout`）：
 
 ```bash
 # 1. 默认交互 Demo 与帮助
