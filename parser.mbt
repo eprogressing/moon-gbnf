@@ -122,7 +122,7 @@ fn Parser::parse_rule(self : Parser) -> Result[Rule, ParseError] {
   }
   self.skip_newlines()
   match self.parse_alt(false) {
-    Ok(expr) => Ok({ name, expr, span: name_tok.span, })
+    Ok((expr, _)) => Ok({ name, expr, span: name_tok.span, })
     Err(e) => Err(e)
   }
 }
@@ -131,10 +131,16 @@ fn Parser::parse_rule(self : Parser) -> Result[Rule, ParseError] {
 fn Parser::parse_alt(
   self : Parser,
   in_group : Bool,
-) -> Result[Expr, ParseError] {
+) -> Result[(Expr, Int32), ParseError] {
   let branches : Array[Expr] = []
+  let mut max_h : Int32 = 1
   match self.parse_seq(in_group) {
-    Ok(first) => branches.push(first)
+    Ok((first, h)) => {
+      branches.push(first)
+      if h > max_h {
+        max_h = h
+      }
+    }
     Err(e) => return Err(e)
   }
   while true {
@@ -144,7 +150,12 @@ fn Parser::parse_alt(
         let _ = self.advance()
         self.skip_newlines()
         match self.parse_seq(in_group) {
-          Ok(branch) => branches.push(branch)
+          Ok((branch, h)) => {
+            branches.push(branch)
+            if h > max_h {
+              max_h = h
+            }
+          }
           Err(e) => return Err(e)
         }
       } else {
@@ -154,7 +165,12 @@ fn Parser::parse_alt(
       let _ = self.advance()
       self.skip_newlines()
       match self.parse_seq(in_group) {
-        Ok(branch) => branches.push(branch)
+        Ok((branch, h)) => {
+          branches.push(branch)
+          if h > max_h {
+            max_h = h
+          }
+        }
         Err(e) => return Err(e)
       }
     } else if self.peek().kind == Newline && self.next_non_newline_is_pipe() {
@@ -162,7 +178,12 @@ fn Parser::parse_alt(
       let _ = self.advance() // consume '|'
       self.skip_newlines()
       match self.parse_seq(in_group) {
-        Ok(branch) => branches.push(branch)
+        Ok((branch, h)) => {
+          branches.push(branch)
+          if h > max_h {
+            max_h = h
+          }
+        }
         Err(e) => return Err(e)
       }
     } else {
@@ -170,9 +191,16 @@ fn Parser::parse_alt(
     }
   }
   if branches.length() == 1 {
-    Ok(branches[0])
+    Ok((branches[0], max_h))
   } else {
-    Ok(Alt(branches))
+    let total_h = max_h + 1
+    if self.depth + total_h > max_parse_depth {
+      return Err({
+        message: "Maximum expression nesting depth (\{max_parse_depth}) exceeded",
+        span: self.peek().span,
+      })
+    }
+    Ok((Alt(branches), total_h))
   }
 }
 
@@ -180,8 +208,9 @@ fn Parser::parse_alt(
 fn Parser::parse_seq(
   self : Parser,
   in_group : Bool,
-) -> Result[Expr, ParseError] {
+) -> Result[(Expr, Int32), ParseError] {
   let items : Array[Expr] = []
+  let mut max_h : Int32 = 1
   while true {
     if in_group {
       self.skip_newlines()
@@ -201,39 +230,57 @@ fn Parser::parse_seq(
           break
         } else {
           match self.parse_quantified() {
-            Ok(item) => items.push(item)
+            Ok((item, h)) => {
+              items.push(item)
+              if h > max_h {
+                max_h = h
+              }
+            }
             Err(e) => return Err(e)
           }
         }
       _ =>
         match self.parse_quantified() {
-          Ok(item) => items.push(item)
+          Ok((item, h)) => {
+            items.push(item)
+            if h > max_h {
+              max_h = h
+            }
+          }
           Err(e) => return Err(e)
         }
     }
   }
   if items.length() == 0 {
-    Ok(Seq([]))
+    Ok((Seq([]), 1))
   } else if items.length() == 1 {
-    Ok(items[0])
+    Ok((items[0], max_h))
   } else {
-    Ok(Seq(items))
+    let total_h = max_h + 1
+    if self.depth + total_h > max_parse_depth {
+      return Err({
+        message: "Maximum expression nesting depth (\{max_parse_depth}) exceeded",
+        span: self.peek().span,
+      })
+    }
+    Ok((Seq(items), total_h))
   }
 }
 
 ///|
-fn Parser::parse_quantified(self : Parser) -> Result[Expr, ParseError] {
-  let mut expr = match self.parse_atom() {
-    Ok(e) => e
+fn Parser::parse_quantified(self : Parser) -> Result[(Expr, Int32), ParseError] {
+  let (init_expr, init_h) = match self.parse_atom() {
+    Ok(pair) => pair
     Err(e) => return Err(e)
   }
-  let mut postfix_depth : Int32 = 0
+  let mut expr = init_expr
+  let mut ast_h = init_h
   while true {
     let tok = self.peek()
     match tok.kind {
       Star => {
-        postfix_depth += 1
-        if self.depth + postfix_depth > max_parse_depth {
+        ast_h += 1
+        if self.depth + ast_h > max_parse_depth {
           return Err({
             message: "Maximum expression nesting depth (\{max_parse_depth}) exceeded",
             span: tok.span,
@@ -243,8 +290,8 @@ fn Parser::parse_quantified(self : Parser) -> Result[Expr, ParseError] {
         expr = Repeat(expr, 0, None)
       }
       Plus => {
-        postfix_depth += 1
-        if self.depth + postfix_depth > max_parse_depth {
+        ast_h += 1
+        if self.depth + ast_h > max_parse_depth {
           return Err({
             message: "Maximum expression nesting depth (\{max_parse_depth}) exceeded",
             span: tok.span,
@@ -254,8 +301,8 @@ fn Parser::parse_quantified(self : Parser) -> Result[Expr, ParseError] {
         expr = Repeat(expr, 1, None)
       }
       Question => {
-        postfix_depth += 1
-        if self.depth + postfix_depth > max_parse_depth {
+        ast_h += 1
+        if self.depth + ast_h > max_parse_depth {
           return Err({
             message: "Maximum expression nesting depth (\{max_parse_depth}) exceeded",
             span: tok.span,
@@ -265,8 +312,8 @@ fn Parser::parse_quantified(self : Parser) -> Result[Expr, ParseError] {
         expr = Repeat(expr, 0, Some(1))
       }
       Quant(min_v, max_v) => {
-        postfix_depth += 1
-        if self.depth + postfix_depth > max_parse_depth {
+        ast_h += 1
+        if self.depth + ast_h > max_parse_depth {
           return Err({
             message: "Maximum expression nesting depth (\{max_parse_depth}) exceeded",
             span: tok.span,
@@ -278,28 +325,28 @@ fn Parser::parse_quantified(self : Parser) -> Result[Expr, ParseError] {
       _ => break
     }
   }
-  Ok(expr)
+  Ok((expr, ast_h))
 }
 
 ///|
-fn Parser::parse_atom(self : Parser) -> Result[Expr, ParseError] {
+fn Parser::parse_atom(self : Parser) -> Result[(Expr, Int32), ParseError] {
   let tok = self.peek()
   match tok.kind {
     StrLit(codes) => {
       let _ = self.advance()
-      Ok(Literal(codes))
+      Ok((Literal(codes), 1))
     }
     CharCls(ranges, negated) => {
       let _ = self.advance()
-      Ok(CharClass(ranges, negated))
+      Ok((CharClass(ranges, negated), 1))
     }
     Ident(name) => {
       let _ = self.advance()
-      Ok(RuleRef(name))
+      Ok((RuleRef(name), 1))
     }
     Dot => {
       let _ = self.advance()
-      Ok(AnyChar)
+      Ok((AnyChar, 1))
     }
     LParen => {
       if self.depth >= max_parse_depth {
@@ -311,10 +358,10 @@ fn Parser::parse_atom(self : Parser) -> Result[Expr, ParseError] {
       let _ = self.advance()
       self.depth += 1
       self.skip_newlines()
-      let inner = match self.parse_alt(true) {
-        Ok(e) => {
+      let (inner, inner_h) = match self.parse_alt(true) {
+        Ok(pair) => {
           self.depth -= 1
-          e
+          pair
         }
         Err(e) => {
           self.depth -= 1
@@ -325,7 +372,13 @@ fn Parser::parse_atom(self : Parser) -> Result[Expr, ParseError] {
       match self.peek().kind {
         RParen => {
           let _ = self.advance()
-          Ok(inner)
+          if self.depth + inner_h > max_parse_depth {
+            return Err({
+              message: "Maximum expression nesting depth (\{max_parse_depth}) exceeded",
+              span: tok.span,
+            })
+          }
+          Ok((inner, inner_h))
         }
         _ =>
           Err({

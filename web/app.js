@@ -1193,11 +1193,25 @@ export function initPlayground({ document, bridge }) {
       const stepMode = resolveStepMode();
       const candidates = [];
       const firstPick = pickNextCharFromRanges(ranges);
-      if (firstPick !== null) {
+      if (firstPick !== null && firstPick > " ") {
+        candidates.push(firstPick);
+      }
+      // Prefer printable non-whitespace ASCII structural delimiters before whitespace fallback
+      for (const r of ranges) {
+        const lo = Math.max(r.start, 0x21);
+        const hi = Math.min(r.end, 0x7e);
+        for (let cp = lo; cp <= hi && candidates.length < 32; cp += 1) {
+          const ch = String.fromCodePoint(cp);
+          if (!candidates.includes(ch)) {
+            candidates.push(ch);
+          }
+        }
+      }
+      if (firstPick !== null && !candidates.includes(firstPick)) {
         candidates.push(firstPick);
       }
       for (const r of ranges) {
-        for (let cp = r.start; cp <= r.end && candidates.length < 32; cp += 1) {
+        for (let cp = r.start; cp <= r.end && candidates.length < 40; cp += 1) {
           const ch = String.fromCodePoint(cp);
           if (!candidates.includes(ch)) {
             candidates.push(ch);

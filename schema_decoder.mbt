@@ -52,55 +52,34 @@ fn map_draft2020_error(e : Draft202012Error) -> SchemaError {
 }
 
 ///|
-/// Check whether any schema-position node inside `node` declares the `"format"` keyword.
-fn schema_contains_format(node : Json) -> Bool {
-  let obj = match node {
-    Object(m) => m
-    _ => return false
-  }
-  match obj.get("format") {
-    Some(String(_)) => return true
-    _ => ()
-  }
-  let mut found = false
+/// Push all direct schema-position child nodes of `obj` onto `work` iteratively (O(1) call stack).
+fn enqueue_schema_children(
+  obj : Map[String, Json],
+  work : Array[Json],
+  include_dependencies : Bool,
+) -> Unit {
   obj.each(fn(k, v) {
-    if found {
-      return
-    }
     if is_single_subschema_keyword(k) {
-      if schema_contains_format(v) {
-        found = true
-      }
+      work.push(v)
     } else if is_array_subschema_keyword(k) {
       match v {
         Array(arr) =>
           for item in arr {
-            if schema_contains_format(item) {
-              found = true
-              break
-            }
+            work.push(item)
           }
         _ => ()
       }
     } else if is_map_subschema_keyword(k) {
       match v {
-        Object(submap) =>
-          submap.each(fn(_, subv) {
-            if !found && schema_contains_format(subv) {
-              found = true
-            }
-          })
+        Object(submap) => submap.each(fn(_, subv) { work.push(subv) })
         _ => ()
       }
-    } else if k == "dependencies" {
+    } else if include_dependencies && k == "dependencies" {
       match v {
         Object(submap) =>
           submap.each(fn(_, subv) {
             match subv {
-              Object(_) =>
-                if !found && schema_contains_format(subv) {
-                  found = true
-                }
+              Object(_) => work.push(subv)
               _ => ()
             }
           })
@@ -108,128 +87,77 @@ fn schema_contains_format(node : Json) -> Bool {
       }
     }
   })
-  found
 }
 
 ///|
-/// Check whether any non-root schema-position node inside `node` declares an embedded `"$id"`.
-fn schema_has_embedded_id(node : Json, is_root : Bool) -> Bool {
-  let obj = match node {
-    Object(m) => m
-    _ => return false
-  }
-  if !is_root {
-    match obj.get("$id") {
-      Some(String(id_str)) if is_valid_id_value(id_str) => return true
+/// Check whether any schema-position node inside `root` declares the `"format"` keyword.
+fn schema_contains_format(root : Json) -> Bool {
+  let work : Array[Json] = [root]
+  while work.length() > 0 {
+    let node = match work.pop() {
+      Some(n) => n
+      None => break
+    }
+    let obj = match node {
+      Object(m) => m
+      _ => continue
+    }
+    match obj.get("format") {
+      Some(String(_)) => return true
       _ => ()
     }
+    enqueue_schema_children(obj, work, true)
   }
-  let mut found = false
-  obj.each(fn(k, v) {
-    if found {
-      return
-    }
-    if is_single_subschema_keyword(k) {
-      if schema_has_embedded_id(v, false) {
-        found = true
-      }
-    } else if is_array_subschema_keyword(k) {
-      match v {
-        Array(arr) =>
-          for item in arr {
-            if schema_has_embedded_id(item, false) {
-              found = true
-              break
-            }
-          }
-        _ => ()
-      }
-    } else if is_map_subschema_keyword(k) {
-      match v {
-        Object(submap) =>
-          submap.each(fn(_, subv) {
-            if !found && schema_has_embedded_id(subv, false) {
-              found = true
-            }
-          })
-        _ => ()
-      }
-    } else if k == "dependencies" {
-      match v {
-        Object(submap) =>
-          submap.each(fn(_, subv) {
-            match subv {
-              Object(_) =>
-                if !found && schema_has_embedded_id(subv, false) {
-                  found = true
-                }
-              _ => ()
-            }
-          })
-        _ => ()
-      }
-    }
-  })
-  found
+  false
 }
 
 ///|
-/// Check whether any schema-position node inside `node` uses `"$dynamicRef"` or `"$dynamicAnchor"`.
-fn schema_uses_dynamic_scope(node : Json) -> Bool {
-  let obj = match node {
-    Object(m) => m
-    _ => return false
-  }
-  if obj.contains("$dynamicRef") || obj.contains("$dynamicAnchor") {
-    return true
-  }
-  let mut found = false
-  obj.each(fn(k, v) {
-    if found {
-      return
+/// Check whether any non-root schema-position node inside `root` declares an embedded `"$id"`.
+fn schema_has_embedded_id(root : Json, is_root : Bool) -> Bool {
+  let work : Array[(Json, Bool)] = [(root, is_root)]
+  while work.length() > 0 {
+    let (node, cur_is_root) = match work.pop() {
+      Some(item) => item
+      None => break
     }
-    if is_single_subschema_keyword(k) {
-      if schema_uses_dynamic_scope(v) {
-        found = true
-      }
-    } else if is_array_subschema_keyword(k) {
-      match v {
-        Array(arr) =>
-          for item in arr {
-            if schema_uses_dynamic_scope(item) {
-              found = true
-              break
-            }
-          }
-        _ => ()
-      }
-    } else if is_map_subschema_keyword(k) {
-      match v {
-        Object(submap) =>
-          submap.each(fn(_, subv) {
-            if !found && schema_uses_dynamic_scope(subv) {
-              found = true
-            }
-          })
-        _ => ()
-      }
-    } else if k == "dependencies" {
-      match v {
-        Object(submap) =>
-          submap.each(fn(_, subv) {
-            match subv {
-              Object(_) =>
-                if !found && schema_uses_dynamic_scope(subv) {
-                  found = true
-                }
-              _ => ()
-            }
-          })
+    let obj = match node {
+      Object(m) => m
+      _ => continue
+    }
+    if !cur_is_root {
+      match obj.get("$id") {
+        Some(String(id_str)) if is_valid_id_value(id_str) => return true
         _ => ()
       }
     }
-  })
-  found
+    let children : Array[Json] = []
+    enqueue_schema_children(obj, children, true)
+    for child in children {
+      work.push((child, false))
+    }
+  }
+  false
+}
+
+///|
+/// Check whether any schema-position node inside `root` uses `"$dynamicRef"` or `"$dynamicAnchor"`.
+fn schema_uses_dynamic_scope(root : Json) -> Bool {
+  let work : Array[Json] = [root]
+  while work.length() > 0 {
+    let node = match work.pop() {
+      Some(n) => n
+      None => break
+    }
+    let obj = match node {
+      Object(m) => m
+      _ => continue
+    }
+    if obj.contains("$dynamicRef") || obj.contains("$dynamicAnchor") {
+      return true
+    }
+    enqueue_schema_children(obj, work, true)
+  }
+  false
 }
 
 ///|
@@ -375,49 +303,25 @@ fn is_layer1_exact_draft2020_node(node : Json, depth : Int32) -> Bool {
 }
 
 ///|
-/// Check whether any schema-position node inside `node` references an external or metaschema URI.
-fn schema_has_external_ref(node : Json) -> Bool {
-  let obj = match node {
-    Object(m) => m
-    _ => return false
-  }
-  match obj.get("$ref") {
-    Some(String(r)) if !r.has_prefix("#") => return true
-    _ => ()
-  }
-  let mut found = false
-  obj.each(fn(k, v) {
-    if found {
-      return
+/// Check whether any schema-position node inside `root` references an external or metaschema URI.
+fn schema_has_external_ref(root : Json) -> Bool {
+  let work : Array[Json] = [root]
+  while work.length() > 0 {
+    let node = match work.pop() {
+      Some(n) => n
+      None => break
     }
-    if is_single_subschema_keyword(k) {
-      if schema_has_external_ref(v) {
-        found = true
-      }
-    } else if is_array_subschema_keyword(k) {
-      match v {
-        Array(arr) =>
-          for item in arr {
-            if schema_has_external_ref(item) {
-              found = true
-              break
-            }
-          }
-        _ => ()
-      }
-    } else if is_map_subschema_keyword(k) {
-      match v {
-        Object(submap) =>
-          submap.each(fn(_, subv) {
-            if !found && schema_has_external_ref(subv) {
-              found = true
-            }
-          })
-        _ => ()
-      }
+    let obj = match node {
+      Object(m) => m
+      _ => continue
     }
-  })
-  found
+    match obj.get("$ref") {
+      Some(String(r)) if !r.has_prefix("#") => return true
+      _ => ()
+    }
+    enqueue_schema_children(obj, work, false)
+  }
+  false
 }
 
 ///|

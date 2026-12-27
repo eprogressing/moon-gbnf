@@ -263,18 +263,21 @@ fn parse_non_neg_int_opt(
 ) -> Result[Int32?, SchemaError] {
   match obj.get(key) {
     None => Ok(None)
-    Some(Number(n, ..)) => {
-      if !n.is_finite() || n.floor() != n {
-        return Err(UnsupportedSchema("'\{key}' must be an integer"))
+    Some(Number(n, repr=r)) =>
+      match dec_from_json_number(n, r) {
+        None => Err(UnsupportedSchema("'\{key}' must be an integer"))
+        Some(d) =>
+          if !d.is_integer() {
+            Err(UnsupportedSchema("'\{key}' must be an integer"))
+          } else if d.neg {
+            Err(UnsupportedSchema("\{key} must be non-negative"))
+          } else {
+            match d.to_int_exact() {
+              Some(v) => Ok(Some(v))
+              None => Err(UnsupportedSchema("'\{key}' exceeds Int32 range"))
+            }
+          }
       }
-      if n < 0.0 {
-        return Err(UnsupportedSchema("\{key} must be non-negative"))
-      }
-      if n > 2147483647.0 {
-        return Err(UnsupportedSchema("'\{key}' exceeds Int32 range"))
-      }
-      Ok(Some(n.to_int()))
-    }
     Some(_) => Err(UnsupportedSchema("'\{key}' must be an integer"))
   }
 }
@@ -542,59 +545,6 @@ fn SchemaCompiler::compile_string(
       let _ = self.add_rule(rule_name, "\"\\\"\" char\{q} \"\\\"\" ws")
       Ok(rule_name)
     }
-  }
-}
-
-///|
-fn parse_exact_int64_str(s : String) -> Int64? {
-  if s.length() == 0 {
-    return None
-  }
-  let mut neg = false
-  let mut idx = 0
-  let mut has_digit = false
-  let chars : Array[Char] = []
-  for c in s {
-    chars.push(c)
-  }
-  if chars[0] == '-' {
-    neg = true
-    idx = 1
-  }
-  if idx >= chars.length() {
-    return None
-  }
-  // Accumulate using negative value so Int64::min (-9223372036854775808) fits cleanly
-  let mut acc : Int64 = 0L
-  let limit : Int64 = if neg {
-    -9223372036854775808L
-  } else {
-    -9223372036854775807L
-  }
-  while idx < chars.length() {
-    let c = chars[idx]
-    if c < '0' || c > '9' {
-      return None
-    }
-    has_digit = true
-    let d = (c.to_int() - 48).to_int64()
-    if acc < limit / 10L {
-      return None
-    }
-    acc = acc * 10L
-    if acc < limit + d {
-      return None
-    }
-    acc = acc - d
-    idx += 1
-  }
-  if !has_digit {
-    return None
-  }
-  if neg {
-    Some(acc)
-  } else {
-    Some(-acc)
   }
 }
 

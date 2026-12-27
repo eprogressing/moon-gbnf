@@ -803,124 +803,131 @@ fn is_map_subschema_keyword(key : String) -> Bool {
 }
 
 ///|
-/// Index a subschema object and its known schema-position descendants.
+/// Index a subschema object and its known schema-position descendants using an
+/// explicit heap work-stack (O(1) call stack even on deeply nested schemas).
 fn index_subschema(
   resources : Map[String, SchemaResource],
-  current_res : SchemaResource,
-  node : Json,
-  pointer_path : String,
-  is_resource_root : Bool,
+  initial_res : SchemaResource,
+  initial_node : Json,
+  initial_ptr : String,
+  initial_is_root : Bool,
 ) -> Unit {
-  let obj = match node {
-    Object(m) => m
-    _ => return
-  }
-
-  // If this non-root subschema declares a valid `$id`, start a new embedded resource.
-  // Per Draft 2020-12 Core §9.3.2, an embedded resource without its own `$schema`
-  // inherits the enclosing resource's effective dialect URI.
-  let (active_res, active_ptr) = if !is_resource_root {
-    match obj.get("$id") {
-      Some(String(id_str)) if is_valid_id_value(id_str) => {
-        let new_uri = strip_empty_fragment(
-          resolve_uri_ref(current_res.canonical_uri, id_str),
-        )
-        let child_dialect = match obj.get("$schema") {
-          Some(String(s)) => Some(s)
-          _ => current_res.dialect_schema_uri
-        }
-        let new_res : SchemaResource = {
-          canonical_uri: new_uri,
-          schema: node,
-          dialect_schema_uri: child_dialect,
-          anchors: Map([]),
-          dynamic_anchors: Map([]),
-        }
-        resources[new_uri] = new_res
-        (new_res, "")
-      }
-      _ => (current_res, pointer_path)
+  let work : Array[(SchemaResource, Json, String, Bool)] = [
+    (initial_res, initial_node, initial_ptr, initial_is_root),
+  ]
+  while work.length() > 0 {
+    let (current_res, node, pointer_path, is_resource_root) = match work.pop() {
+      Some(item) => item
+      None => break
     }
-  } else {
-    (current_res, pointer_path)
-  }
+    let obj = match node {
+      Object(m) => m
+      _ => continue
+    }
 
-  // Register plain-name `$anchor` and `$dynamicAnchor` on the active resource.
-  match obj.get("$anchor") {
-    Some(String(anchor_name)) if is_valid_anchor_name(anchor_name) =>
-      active_res.anchors[anchor_name] = (node, active_ptr)
-    _ => ()
-  }
-  match obj.get("$dynamicAnchor") {
-    Some(String(dyn_name)) if is_valid_anchor_name(dyn_name) =>
-      active_res.dynamic_anchors[dyn_name] = (node, active_ptr)
-    _ => ()
-  }
-
-  // Recurse strictly into schema-position children (never const/enum/unknown keywords).
-  obj.each(fn(k, v) {
-    if is_single_subschema_keyword(k) {
-      index_subschema(
-        resources,
-        active_res,
-        v,
-        append_pointer_segment(active_ptr, k),
-        false,
-      )
-    } else if is_array_subschema_keyword(k) {
-      match v {
-        Array(arr) => {
-          let base_ptr = append_pointer_segment(active_ptr, k)
-          for i = 0; i < arr.length(); i = i + 1 {
-            index_subschema(
-              resources,
-              active_res,
-              arr[i],
-              append_pointer_segment(base_ptr, i.to_string()),
-              false,
-            )
+    // If this non-root subschema declares a valid `$id`, start a new embedded resource.
+    // Per Draft 2020-12 Core §9.3.2, an embedded resource without its own `$schema`
+    // inherits the enclosing resource's effective dialect URI.
+    let (active_res, active_ptr) = if !is_resource_root {
+      match obj.get("$id") {
+        Some(String(id_str)) if is_valid_id_value(id_str) => {
+          let new_uri = strip_empty_fragment(
+            resolve_uri_ref(current_res.canonical_uri, id_str),
+          )
+          let child_dialect = match obj.get("$schema") {
+            Some(String(s)) => Some(s)
+            _ => current_res.dialect_schema_uri
           }
+          let new_res : SchemaResource = {
+            canonical_uri: new_uri,
+            schema: node,
+            dialect_schema_uri: child_dialect,
+            anchors: Map([]),
+            dynamic_anchors: Map([]),
+          }
+          resources[new_uri] = new_res
+          (new_res, "")
         }
-        _ => ()
+        _ => (current_res, pointer_path)
       }
-    } else if is_map_subschema_keyword(k) {
-      match v {
-        Object(submap) => {
-          let base_ptr = append_pointer_segment(active_ptr, k)
-          submap.each(fn(subk, subv) {
-            index_subschema(
-              resources,
-              active_res,
-              subv,
-              append_pointer_segment(base_ptr, subk),
-              false,
-            )
-          })
+    } else {
+      (current_res, pointer_path)
+    }
+
+    // Register plain-name `$anchor` and `$dynamicAnchor` on the active resource.
+    match obj.get("$anchor") {
+      Some(String(anchor_name)) if is_valid_anchor_name(anchor_name) =>
+        active_res.anchors[anchor_name] = (node, active_ptr)
+      _ => ()
+    }
+    match obj.get("$dynamicAnchor") {
+      Some(String(dyn_name)) if is_valid_anchor_name(dyn_name) =>
+        active_res.dynamic_anchors[dyn_name] = (node, active_ptr)
+      _ => ()
+    }
+
+    // Enqueue schema-position children (never const/enum/unknown keywords).
+    obj.each(fn(k, v) {
+      if is_single_subschema_keyword(k) {
+        work.push((active_res, v, append_pointer_segment(active_ptr, k), false))
+      } else if is_array_subschema_keyword(k) {
+        match v {
+          Array(arr) => {
+            let base_ptr = append_pointer_segment(active_ptr, k)
+            for i = 0; i < arr.length(); i = i + 1 {
+              work.push(
+                (
+                  active_res,
+                  arr[i],
+                  append_pointer_segment(base_ptr, i.to_string()),
+                  false,
+                ),
+              )
+            }
+          }
+          _ => ()
         }
-        _ => ()
-      }
-    } else if k == "dependencies" {
-      match v {
-        Object(submap) => {
-          let base_ptr = append_pointer_segment(active_ptr, k)
-          submap.each(fn(subk, subv) {
-            match subv {
-              Object(_) =>
-                index_subschema(
-                  resources,
+      } else if is_map_subschema_keyword(k) {
+        match v {
+          Object(submap) => {
+            let base_ptr = append_pointer_segment(active_ptr, k)
+            submap.each(fn(subk, subv) {
+              work.push(
+                (
                   active_res,
                   subv,
                   append_pointer_segment(base_ptr, subk),
                   false,
-                )
-              _ => ()
-            }
-          })
+                ),
+              )
+            })
+          }
+          _ => ()
         }
-        _ => ()
+      } else if k == "dependencies" {
+        match v {
+          Object(submap) => {
+            let base_ptr = append_pointer_segment(active_ptr, k)
+            submap.each(fn(subk, subv) {
+              match subv {
+                Object(_) =>
+                  work.push(
+                    (
+                      active_res,
+                      subv,
+                      append_pointer_segment(base_ptr, subk),
+                      false,
+                    ),
+                  )
+                _ => ()
+              }
+            })
+          }
+          _ => ()
+        }
       }
-    }
-  })
+    })
+  }
 }
 
 ///|

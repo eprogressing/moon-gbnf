@@ -570,3 +570,114 @@ test "adversarial R2: allOf+anyOf optional prop, non-BMP >64 ranges, surrogates,
       fail("IncJsonState root corrupted by mutating RootClosed event payload")
   }
 }
+
+///|
+test "adversarial R3: cumulative GBNF AST height, deep schema indexing, Layer 1 DecNum length bounds, linear-time alternation regex, gc= scoping" {
+  // 1. R3-01: Cumulative parens + postfix quantifiers return structured ParseError (never JS RangeError)
+  let mut g_bomb = "\"a\""
+  for d = 20; d >= 0; d = d - 1 {
+    let qs = StringBuilder()
+    for q = 0; q < 256 - d; q = q + 1 {
+      qs.write_char('?')
+    }
+    g_bomb = "(\{g_bomb})\{qs.to_string()}"
+  }
+  assert_true(@moon-gbnf.compile("root ::= \{g_bomb}") is Err(_))
+
+  // 2. R3-02: Deeply nested schema registration succeeds with O(1) call stack (no RangeError)
+  let s_open = StringBuilder()
+  let s_close = StringBuilder()
+  for i = 0; i < 2000; i = i + 1 {
+    s_open.write_string("{\"items\":")
+    s_close.write_char('}')
+  }
+  let deep_schema = "\{s_open.to_string()}true\{s_close.to_string()}"
+  match @moon-gbnf.Draft202012Validator::new(deep_schema) {
+    Ok(v_deep) => assert_true(v_deep.is_valid("[]"))
+    Err(@moon-gbnf.Draft202012Error::InvalidJson(_)) => ()
+    Err(e) => fail("unexpected error on deep schema: \{e}")
+  }
+  match @moon-gbnf.SchemaDecoder::new(deep_schema) {
+    Ok(d_deep) => assert_true(d_deep.matches("[]"))
+    Err(@moon-gbnf.SchemaError::InvalidJson(_)) => ()
+    Err(e) => fail("unexpected decoder error on deep schema: \{e}")
+  }
+
+  // 3. R3-03: Layer 1 parse_non_neg_int_opt uses exact DecNum (never rounds near-integers or 1e-400)
+  for
+    bad_s in [
+      "{\"type\":\"string\",\"minLength\":1.00000000000000001}", "{\"type\":\"string\",\"maxLength\":1.99999999999999999}",
+      "{\"type\":\"string\",\"minLength\":1e-400}", "{\"type\":\"array\",\"minItems\":1.00000000000000001}",
+      "{\"type\":\"array\",\"maxItems\":1.99999999999999999}",
+    ] {
+    assert_true(@moon-gbnf.compile_json_schema(bad_s) is Err(_))
+  }
+
+  // 4. R3-04: Linear-time alternation & delimited repeated regexes succeed on long inputs
+  let a200 = StringBuilder()
+  for i = 0; i < 200; i = i + 1 {
+    a200.write_char(if i % 2 == 0 { 'a' } else { 'b' })
+  }
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches("^(a|b)+$", a200.to_string()),
+    Ok(true),
+  )
+
+  let qstr = StringBuilder()
+  qstr.write_char('"')
+  for i = 0; i < 200; i = i + 1 {
+    qstr.write_string(if i % 10 == 0 { "\\\"" } else { "x" })
+  }
+  qstr.write_char('"')
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches(
+      "^\"(?:\\\\.|[^\"\\\\])*\"$",
+      qstr.to_string(),
+    ),
+    Ok(true),
+  )
+
+  let dom = StringBuilder()
+  for i = 0; i < 100; i = i + 1 {
+    dom.write_string("ab.")
+  }
+  dom.write_string("com")
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches(
+      "^(?:[a-z0-9]+\\.)+[a-z]{2,}$",
+      dom.to_string(),
+    ),
+    Ok(true),
+  )
+
+  let hex_col = StringBuilder()
+  for i = 0; i < 100; i = i + 1 {
+    hex_col.write_string("ab:")
+  }
+  hex_col.write_string("cd")
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches(
+      "^(?:[0-9a-f]{2}:)*[0-9a-f]{2}$",
+      hex_col.to_string(),
+    ),
+    Ok(true),
+  )
+
+  let csv = StringBuilder()
+  for i = 0; i < 100; i = i + 1 {
+    csv.write_string("abc,")
+  }
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches("^(?:[a-z]+,)+$", csv.to_string()),
+    Ok(true),
+  )
+
+  // 5. R3-05: General_Category= / gc= strictly scoped; Any / Assigned / Cs supported
+  assert_false(@moon-gbnf.ecma_regex_is_valid("^\\p{General_Category=ASCII}$"))
+  assert_false(@moon-gbnf.ecma_regex_is_valid("^\\p{gc=White_Space}$"))
+  assert_false(@moon-gbnf.ecma_regex_is_valid("^\\p{gc=Emoji}$"))
+  assert_eq(@moon-gbnf.ecma_regex_matches("^\\p{Any}$", "A"), Ok(true))
+  assert_eq(@moon-gbnf.ecma_regex_matches("^\\p{Assigned}$", "A"), Ok(true))
+  assert_eq(@moon-gbnf.ecma_regex_matches("^\\p{Cs}$", "A"), Ok(false))
+  assert_eq(@moon-gbnf.ecma_regex_matches("^\\P{Cs}$", "A"), Ok(true))
+}

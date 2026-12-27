@@ -795,11 +795,10 @@ fn infer_possible_type_mask(
 ///|
 fn oneof_json_int_opt(obj : Map[String, Json], key : String) -> Int32? {
   match obj.get(key) {
-    Some(Number(n, ..)) =>
-      if n.floor() == n && n >= 0.0 && n <= 2147483647.0 {
-        Some(n.to_int())
-      } else {
-        None
+    Some(Number(n, repr=r)) =>
+      match dec_from_json_number(n, r) {
+        Some(d) if !d.neg => d.to_int_exact()
+        _ => None
       }
     _ => None
   }
@@ -814,12 +813,8 @@ fn json_value_type_bit(v : Json) -> Int32 {
     Array(_) => type_bit_arr
     Object(_) => type_bit_obj
     Number(n, repr~) =>
-      match repr {
-        Some(r) =>
-          match parse_exact_int64_str(r) {
-            Some(_) => type_bit_int
-            None => if n.floor() == n { type_bit_int } else { type_bit_frac }
-          }
+      match dec_from_json_number(n, repr) {
+        Some(d) => if d.is_integer() { type_bit_int } else { type_bit_frac }
         None => if n.floor() == n { type_bit_int } else { type_bit_frac }
       }
   }

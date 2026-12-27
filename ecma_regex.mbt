@@ -47,8 +47,11 @@ priv enum EcmaUnicodeProp {
   Other
   Control
   Format
+  Surrogate
   PrivateUse
   Unassigned
+  Any
+  Assigned
   Ascii
   AsciiHexDigit
   WhiteSpace
@@ -333,8 +336,11 @@ fn ecma_match_unicode_prop(prop : EcmaUnicodeProp, cp : Int32) -> Bool {
       unicode_ranges_contains(ucd_gc_cn, cp)
     Control => unicode_ranges_contains(ucd_gc_cc, cp)
     Format => unicode_ranges_contains(ucd_gc_cf, cp)
+    Surrogate => false
     PrivateUse => unicode_ranges_contains(ucd_gc_co, cp)
     Unassigned => unicode_ranges_contains(ucd_gc_cn, cp)
+    Any => cp >= 0 && cp <= 0x10FFFF
+    Assigned => !unicode_ranges_contains(ucd_gc_cn, cp)
     Ascii => cp >= 0 && cp <= 0x7F
     AsciiHexDigit =>
       (cp >= 0x30 && cp <= 0x39) ||
@@ -385,6 +391,51 @@ fn ecma_match_unicode_prop(prop : EcmaUnicodeProp, cp : Int32) -> Bool {
 }
 
 ///|
+fn ecma_parse_gc_name(name : String) -> EcmaUnicodeProp? {
+  match name {
+    "L" | "Letter" => Some(Letter)
+    "LC" | "Cased_Letter" => Some(CasedLetter)
+    "Lu" | "Uppercase_Letter" => Some(UppercaseLetter)
+    "Ll" | "Lowercase_Letter" => Some(LowercaseLetter)
+    "Lt" | "Titlecase_Letter" => Some(TitlecaseLetter)
+    "Lm" | "Modifier_Letter" => Some(ModifierLetter)
+    "Lo" | "Other_Letter" => Some(OtherLetter)
+    "M" | "Mark" | "Combining_Mark" => Some(Mark)
+    "Mn" | "Nonspacing_Mark" => Some(NonspacingMark)
+    "Mc" | "Spacing_Mark" => Some(SpacingMark)
+    "Me" | "Enclosing_Mark" => Some(EnclosingMark)
+    "N" | "Number" => Some(Number)
+    "Nd" | "Decimal_Number" | "digit" => Some(DecimalDigit)
+    "Nl" | "Letter_Number" => Some(LetterNumber)
+    "No" | "Other_Number" => Some(OtherNumber)
+    "P" | "Punctuation" | "punct" => Some(Punctuation)
+    "Pc" | "Connector_Punctuation" => Some(ConnectorPunctuation)
+    "Pd" | "Dash_Punctuation" => Some(DashPunctuation)
+    "Ps" | "Open_Punctuation" => Some(OpenPunctuation)
+    "Pe" | "Close_Punctuation" => Some(ClosePunctuation)
+    "Pi" | "Initial_Punctuation" => Some(InitialPunctuation)
+    "Pf" | "Final_Punctuation" => Some(FinalPunctuation)
+    "Po" | "Other_Punctuation" => Some(OtherPunctuation)
+    "S" | "Symbol" => Some(Symbol)
+    "Sm" | "Math_Symbol" => Some(MathSymbol)
+    "Sc" | "Currency_Symbol" => Some(CurrencySymbol)
+    "Sk" | "Modifier_Symbol" => Some(ModifierSymbol)
+    "So" | "Other_Symbol" => Some(OtherSymbol)
+    "Z" | "Separator" => Some(Separator)
+    "Zs" | "Space_Separator" => Some(SpaceSeparator)
+    "Zl" | "Line_Separator" => Some(LineSeparator)
+    "Zp" | "Paragraph_Separator" => Some(ParagraphSeparator)
+    "C" | "Other" => Some(Other)
+    "Cc" | "Control" | "cntrl" => Some(Control)
+    "Cf" | "Format" => Some(Format)
+    "Cs" | "Surrogate" => Some(Surrogate)
+    "Co" | "Private_Use" => Some(PrivateUse)
+    "Cn" | "Unassigned" => Some(Unassigned)
+    _ => None
+  }
+}
+
+///|
 fn ecma_parse_prop_name(raw : String) -> EcmaUnicodeProp? {
   // Handle Script= / sc= separately from Script_Extensions= / scx=
   if raw.has_prefix("Script=") || raw.has_prefix("sc=") {
@@ -427,52 +478,22 @@ fn ecma_parse_prop_name(raw : String) -> EcmaUnicodeProp? {
       _ => None
     }
   }
-  // Strip optional "General_Category=" or "gc=" prefix
-  let name = if raw.has_prefix("General_Category=") {
-    raw.unsafe_substring(start=17, end=raw.length())
-  } else if raw.has_prefix("gc=") {
-    raw.unsafe_substring(start=3, end=raw.length())
-  } else {
-    raw
+  // Strictly scope `General_Category=` / `gc=` to General Category values only
+  if raw.has_prefix("General_Category=") {
+    let gc = raw.unsafe_substring(start=17, end=raw.length())
+    return ecma_parse_gc_name(gc)
   }
-  match name {
-    "L" | "Letter" => Some(Letter)
-    "LC" | "Cased_Letter" => Some(CasedLetter)
-    "Lu" | "Uppercase_Letter" => Some(UppercaseLetter)
-    "Ll" | "Lowercase_Letter" => Some(LowercaseLetter)
-    "Lt" | "Titlecase_Letter" => Some(TitlecaseLetter)
-    "Lm" | "Modifier_Letter" => Some(ModifierLetter)
-    "Lo" | "Other_Letter" => Some(OtherLetter)
-    "M" | "Mark" | "Combining_Mark" => Some(Mark)
-    "Mn" | "Nonspacing_Mark" => Some(NonspacingMark)
-    "Mc" | "Spacing_Mark" => Some(SpacingMark)
-    "Me" | "Enclosing_Mark" => Some(EnclosingMark)
-    "N" | "Number" => Some(Number)
-    "Nd" | "Decimal_Number" | "digit" => Some(DecimalDigit)
-    "Nl" | "Letter_Number" => Some(LetterNumber)
-    "No" | "Other_Number" => Some(OtherNumber)
-    "P" | "Punctuation" | "punct" => Some(Punctuation)
-    "Pc" | "Connector_Punctuation" => Some(ConnectorPunctuation)
-    "Pd" | "Dash_Punctuation" => Some(DashPunctuation)
-    "Ps" | "Open_Punctuation" => Some(OpenPunctuation)
-    "Pe" | "Close_Punctuation" => Some(ClosePunctuation)
-    "Pi" | "Initial_Punctuation" => Some(InitialPunctuation)
-    "Pf" | "Final_Punctuation" => Some(FinalPunctuation)
-    "Po" | "Other_Punctuation" => Some(OtherPunctuation)
-    "S" | "Symbol" => Some(Symbol)
-    "Sm" | "Math_Symbol" => Some(MathSymbol)
-    "Sc" | "Currency_Symbol" => Some(CurrencySymbol)
-    "Sk" | "Modifier_Symbol" => Some(ModifierSymbol)
-    "So" | "Other_Symbol" => Some(OtherSymbol)
-    "Z" | "Separator" => Some(Separator)
-    "Zs" | "Space_Separator" => Some(SpaceSeparator)
-    "Zl" | "Line_Separator" => Some(LineSeparator)
-    "Zp" | "Paragraph_Separator" => Some(ParagraphSeparator)
-    "C" | "Other" => Some(Other)
-    "Cc" | "Control" | "cntrl" => Some(Control)
-    "Cf" | "Format" => Some(Format)
-    "Co" | "Private_Use" => Some(PrivateUse)
-    "Cn" | "Unassigned" => Some(Unassigned)
+  if raw.has_prefix("gc=") {
+    let gc = raw.unsafe_substring(start=3, end=raw.length())
+    return ecma_parse_gc_name(gc)
+  }
+  match ecma_parse_gc_name(raw) {
+    Some(p) => return Some(p)
+    None => ()
+  }
+  match raw {
+    "Any" => Some(Any)
+    "Assigned" => Some(Assigned)
     "ASCII" => Some(Ascii)
     "ASCII_Hex_Digit" | "AHex" => Some(AsciiHexDigit)
     "White_Space" | "WSpace" | "space" => Some(WhiteSpace)
@@ -1339,6 +1360,20 @@ fn ecma_match_single_atom(
         Some(false)
       }
     EGroup(0, inner) => ecma_match_single_atom(inner, text, pos, dir)
+    EAlt(branches) => {
+      for br in branches {
+        if !ecma_is_single_atom(br) {
+          return None
+        }
+      }
+      for br in branches {
+        match ecma_match_single_atom(br, text, pos, dir) {
+          Some(true) => return Some(true)
+          _ => ()
+        }
+      }
+      Some(false)
+    }
     _ => None
   }
 }
@@ -1349,13 +1384,52 @@ fn ecma_is_single_atom(node : EcmaNode) -> Bool {
   match node {
     ELit(_) | EDot | ECharClass(_, _) | EUnicodeProp(_, _) => true
     EGroup(0, inner) => ecma_is_single_atom(inner)
+    EAlt(branches) => {
+      if branches.length() == 0 {
+        return false
+      }
+      for br in branches {
+        if !ecma_is_single_atom(br) {
+          return false
+        }
+      }
+      true
+    }
     _ => false
   }
 }
 
 ///|
+/// Evaluate whether a single-codepoint atom `node` matches code point `cp`.
+fn ecma_single_atom_matches_cp(node : EcmaNode, cp : Int32) -> Bool {
+  match node {
+    ELit(lit) => cp == lit
+    EDot => !ecma_is_line_terminator(cp)
+    ECharClass(negated, items) => ecma_match_class(negated, items, cp)
+    EUnicodeProp(negated, prop) => {
+      let m = ecma_match_unicode_prop(prop, cp)
+      if negated {
+        !m
+      } else {
+        m
+      }
+    }
+    EGroup(0, inner) => ecma_single_atom_matches_cp(inner, cp)
+    EAlt(branches) => {
+      for br in branches {
+        if ecma_single_atom_matches_cp(br, cp) {
+          return true
+        }
+      }
+      false
+    }
+    _ => true
+  }
+}
+
+///|
 /// Extract a non-empty fixed sequence of single-codepoint atoms plus any outer
-/// capturing group IDs wrapping the whole sequence (e.g. `a`, `(a)`, `(?:ab)`, `((((ab))))`).
+/// capturing group IDs wrapping the whole sequence (including fixed `{k}` unrolling up to 32).
 fn ecma_extract_fixed_atom_seq(
   node : EcmaNode,
   gids : Array[Int32],
@@ -1371,14 +1445,128 @@ fn ecma_extract_fixed_atom_seq(
       if items.length() == 0 {
         return None
       }
+      let out : Array[EcmaNode] = []
       for item in items {
-        if !ecma_is_single_atom(item) {
-          return None
+        if ecma_is_single_atom(item) {
+          out.push(item)
+        } else {
+          match item {
+            ERepeat(inner, min_v, Some(max_v), _, g_lo, g_hi) if min_v == max_v &&
+              min_v >= 1 &&
+              min_v <= 32 &&
+              g_lo > g_hi => {
+              let sub_gids : Array[Int32] = []
+              match ecma_extract_fixed_atom_seq(inner, sub_gids) {
+                Some(sub_atoms) if sub_gids.length() == 0 &&
+                  out.length() + sub_atoms.length() * min_v <= 64 =>
+                  for rep = 0; rep < min_v; rep = rep + 1 {
+                    for a in sub_atoms {
+                      out.push(a)
+                    }
+                  }
+                _ => return None
+              }
+            }
+            _ => return None
+          }
         }
       }
-      Some(items)
+      if out.length() > 0 {
+        Some(out)
+      } else {
+        None
+      }
     }
     _ => if ecma_is_single_atom(node) { Some([node]) } else { None }
+  }
+}
+
+///|
+/// Extract the guaranteed leading single-codepoint atom of `node`, if any.
+fn ecma_leading_atom(node : EcmaNode) -> EcmaNode? {
+  match node {
+    EGroup(_, inner) => ecma_leading_atom(inner)
+    ESeq(items) if items.length() > 0 => ecma_leading_atom(items[0])
+    _ => if ecma_is_single_atom(node) { Some(node) } else { None }
+  }
+}
+
+///|
+/// Return `true` iff two single-codepoint atoms are provably disjoint (can never both match the same char).
+fn ecma_atoms_provably_disjoint(a : EcmaNode, b : EcmaNode) -> Bool {
+  match (a, b) {
+    (ELit(cp), other) => !ecma_single_atom_matches_cp(other, cp)
+    (other, ELit(cp)) => !ecma_single_atom_matches_cp(other, cp)
+    (EGroup(0, inner), other) => ecma_atoms_provably_disjoint(inner, other)
+    (other, EGroup(0, inner)) => ecma_atoms_provably_disjoint(other, inner)
+    _ => false
+  }
+}
+
+///|
+/// Provably sound sufficient condition for a repeat body to have at most ONE valid
+/// end position at any input offset (enabling O(1)-stack iterative repeat execution
+/// without losing backtracking completeness).
+fn ecma_body_is_unique_match(node : EcmaNode) -> Bool {
+  if ecma_is_single_atom(node) {
+    return true
+  }
+  match node {
+    EGroup(_, inner) => ecma_body_is_unique_match(inner)
+    ERepeat(inner, min_v, Some(max_v), _, _, _) if min_v == max_v =>
+      ecma_body_is_unique_match(inner)
+    ESeq(items) => {
+      let n = items.length()
+      let mut i = 0
+      while i < n {
+        if ecma_body_is_unique_match(items[i]) {
+          i += 1
+        } else {
+          // Delimited greedy single-atom repeat followed by a disjoint literal separator
+          // (e.g., `[a-z0-9]+\.`, `[a-z]+,`, `[^/]+/`): stops uniquely at the first separator.
+          match items[i] {
+            ERepeat(atom, _, None, true, g_lo, g_hi) if g_lo > g_hi &&
+              ecma_is_single_atom(atom) &&
+              i + 1 < n =>
+              match ecma_leading_atom(items[i + 1]) {
+                Some(ELit(sep_cp)) if !ecma_single_atom_matches_cp(atom, sep_cp) &&
+                  ecma_body_is_unique_match(items[i + 1]) => i += 2
+                _ => return false
+              }
+            _ => return false
+          }
+        }
+      }
+      true
+    }
+    EAlt(branches) => {
+      if branches.length() == 0 {
+        return false
+      }
+      for br in branches {
+        if !ecma_body_is_unique_match(br) {
+          return false
+        }
+      }
+      // Require pairwise first-char disjointness across branches (e.g. `\\.|[^"\\]`)
+      for i = 0; i < branches.length(); i = i + 1 {
+        let li = match ecma_leading_atom(branches[i]) {
+          Some(a) => a
+          None => return false
+        }
+        for j = i + 1; j < branches.length(); j = j + 1 {
+          let lj = match ecma_leading_atom(branches[j]) {
+            Some(a) => a
+            None => return false
+          }
+          if !ecma_atoms_provably_disjoint(li, lj) {
+            return false
+          }
+        }
+      }
+      true
+    }
+    _ => false
   }
 }
 
@@ -1699,6 +1887,139 @@ fn ecma_match_repeat(
         return ok
       }
       None => ()
+    }
+    // Fast Path B: O(1)-stack iterative repeat for provably unique-match bodies
+    // (e.g., `(?:\\.|[^"\\])*`, `(?:[a-z0-9]+\.)+`, `(?:[a-z]+,)+`).
+    if dir == 1 && ecma_body_is_unique_match(body) {
+      let has_inner_caps = g_lo <= g_hi
+      let saved_caps = if has_inner_caps {
+        Some(ecma_clone_caps(caps))
+      } else {
+        None
+      }
+      let positions : Array[Int32] = [pos]
+      let cap_snaps : Array[Array[(Int32, Int32)?]] = []
+      if has_inner_caps {
+        cap_snaps.push(ecma_clone_caps(caps))
+      }
+      let work_caps = if has_inner_caps { ecma_clone_caps(caps) } else { caps }
+      let mut cur_pos = pos
+      let mut matched_k = 0
+      while true {
+        match max_v {
+          Some(m) if matched_k >= m => break
+          _ => ()
+        }
+        if has_inner_caps {
+          for g = g_lo; g <= g_hi; g = g + 1 {
+            work_caps[g - 1] = None
+          }
+        }
+        let next_pos_ref : Ref[Int32] = { val: -1, }
+        let step_ok = ecma_match_node(
+          body,
+          text,
+          cur_pos,
+          1,
+          work_caps,
+          steps,
+          budget_exceeded,
+          live_frames,
+          fn(np, _) {
+            next_pos_ref.val = np
+            true
+          },
+        )
+        if budget_exceeded.val {
+          match saved_caps {
+            Some(s) => ecma_restore_caps(caps, s)
+            None => ()
+          }
+          live_frames.val -= 1
+          return false
+        }
+        if !step_ok {
+          break
+        }
+        let np = next_pos_ref.val
+        if matched_k >= min_v && np == cur_pos {
+          break
+        }
+        cur_pos = np
+        matched_k += 1
+        positions.push(cur_pos)
+        if has_inner_caps {
+          cap_snaps.push(ecma_clone_caps(work_caps))
+        }
+      }
+      if matched_k < min_v {
+        match saved_caps {
+          Some(s) => ecma_restore_caps(caps, s)
+          None => ()
+        }
+        live_frames.val -= 1
+        return false
+      }
+      let mut ok = false
+      let try_idx = fn(k : Int32) -> Bool {
+        if has_inner_caps {
+          ecma_restore_caps(caps, cap_snaps[k])
+        }
+        if cont(positions[k], caps) {
+          true
+        } else {
+          if has_inner_caps {
+            match saved_caps {
+              Some(s) => ecma_restore_caps(caps, s)
+              None => ()
+            }
+          }
+          false
+        }
+      }
+      if greedy {
+        let mut k = matched_k
+        while k >= min_v {
+          steps.val += 1
+          if steps.val > ecma_max_steps {
+            budget_exceeded.val = true
+            break
+          }
+          if try_idx(k) {
+            ok = true
+            break
+          }
+          if budget_exceeded.val {
+            break
+          }
+          k -= 1
+        }
+      } else {
+        let mut k = min_v
+        while k <= matched_k {
+          steps.val += 1
+          if steps.val > ecma_max_steps {
+            budget_exceeded.val = true
+            break
+          }
+          if try_idx(k) {
+            ok = true
+            break
+          }
+          if budget_exceeded.val {
+            break
+          }
+          k += 1
+        }
+      }
+      if !ok {
+        match saved_caps {
+          Some(s) => ecma_restore_caps(caps, s)
+          None => ()
+        }
+      }
+      live_frames.val -= 1
+      return ok
     }
   }
   let can_stop = count >= min_v
