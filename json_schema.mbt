@@ -1907,12 +1907,46 @@ fn SchemaCompiler::flatten_allof(
 ///|
 
 ///|
-/// Validate basic JSON Schema keyword value shapes inside `allOf` branches so
-/// malformed keyword values (e.g. `{"type": 123}`) are still diagnosed even when
-/// paired with `false` under `maxItems: 0`.
-fn validate_schema_object_shape(
-  m : Map[String, Json],
+
+///|
+/// Recursively validate JSON Schema keyword value shapes and nested subschema
+/// positions (bounded by `max_schema_depth`) so malformed keyword values or nested
+/// subschemas (e.g. `{"minimum": "x"}`, `{"items": 42}`, `{"anyOf": [42]}`,
+/// `{"properties": {"x": 42}}`, `{"type": "string", "pattern": "["}`) are always
+/// diagnosed even when paired with `false` under `maxItems: 0`.
+fn validate_schema_node_shape(
+  node : Json,
+  depth : Int32,
 ) -> Result[Unit, SchemaError] {
+  if depth > max_schema_compile_depth {
+    return Err(
+      UnsupportedSchema(
+        "schema nesting exceeds maximum compilation depth (\{max_schema_compile_depth})",
+      ),
+    )
+  }
+  match node {
+    True | False => Ok(())
+    Object(m) => validate_schema_object_shape_depth(m, depth)
+    _ =>
+      Err(
+        UnsupportedSchema("JSON Schema node must be a JSON object or boolean"),
+      )
+  }
+}
+
+///|
+fn validate_schema_object_shape_depth(
+  m : Map[String, Json],
+  depth : Int32,
+) -> Result[Unit, SchemaError] {
+  if depth > max_schema_compile_depth {
+    return Err(
+      UnsupportedSchema(
+        "schema nesting exceeds maximum compilation depth (\{max_schema_compile_depth})",
+      ),
+    )
+  }
   match m.get("type") {
     Some(tv) =>
       match parse_type_mask(tv) {
@@ -1929,26 +1963,88 @@ fn validate_schema_object_shape(
     Some(_) => return Err(UnsupportedSchema("'enum' must be an array"))
     None => ()
   }
-  match m.get("anyOf") {
+  match m.get("allOf") {
     Some(Array(vals)) =>
-      if vals.length() == 0 {
-        return Err(UnsupportedSchema("anyOf cannot be empty"))
+      for sub in vals {
+        match validate_schema_node_shape(sub, depth + 1) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
       }
-    Some(_) => return Err(UnsupportedSchema("'anyOf' must be an array"))
+    Some(_) => return Err(UnsupportedSchema("'allOf' must be an array"))
     None => ()
   }
-  match m.get("oneOf") {
-    Some(Array(vals)) =>
-      if vals.length() == 0 {
-        return Err(UnsupportedSchema("oneOf cannot be empty"))
+  for kw in ["anyOf", "oneOf"] {
+    match m.get(kw) {
+      Some(Array(vals)) => {
+        if vals.length() == 0 {
+          return Err(UnsupportedSchema("\{kw} cannot be empty"))
+        }
+        for sub in vals {
+          match validate_schema_node_shape(sub, depth + 1) {
+            Ok(_) => ()
+            Err(e) => return Err(e)
+          }
+        }
       }
-    Some(_) => return Err(UnsupportedSchema("'oneOf' must be an array"))
+      Some(_) => return Err(UnsupportedSchema("'\{kw}' must be an array"))
+      None => ()
+    }
+  }
+  match m.get("prefixItems") {
+    Some(Array(vals)) =>
+      for sub in vals {
+        match validate_schema_node_shape(sub, depth + 1) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      }
+    Some(_) => return Err(UnsupportedSchema("'prefixItems' must be an array"))
     None => ()
   }
-  match m.get("properties") {
-    Some(Object(_)) | None => ()
-    Some(_) =>
-      return Err(UnsupportedSchema("'properties' must be a JSON object"))
+  for
+    kw in [
+      "items", "additionalProperties", "additionalItems", "contains", "propertyNames",
+      "not", "if", "then", "else", "unevaluatedItems", "unevaluatedProperties",
+    ] {
+    match m.get(kw) {
+      Some(sub) =>
+        match validate_schema_node_shape(sub, depth + 1) {
+          Ok(_) => ()
+          Err(e) => return Err(e)
+        }
+      None => ()
+    }
+  }
+  for
+    kw in [
+      "properties", "patternProperties", "dependentSchemas", "$defs", "definitions",
+    ] {
+    match m.get(kw) {
+      Some(Object(submap)) => {
+        let mut first_err : SchemaError? = None
+        submap.each(fn(k, sub) {
+          if first_err is None {
+            if kw == "patternProperties" && !ecma_regex_is_valid(k) {
+              first_err = Some(
+                UnsupportedSchema("invalid patternProperties regex '\{k}'"),
+              )
+            } else {
+              match validate_schema_node_shape(sub, depth + 1) {
+                Ok(_) => ()
+                Err(e) => first_err = Some(e)
+              }
+            }
+          }
+        })
+        match first_err {
+          Some(e) => return Err(e)
+          None => ()
+        }
+      }
+      Some(_) => return Err(UnsupportedSchema("'\{kw}' must be a JSON object"))
+      None => ()
+    }
   }
   match m.get("required") {
     Some(Array(arr)) =>
@@ -1962,40 +2058,98 @@ fn validate_schema_object_shape(
     Some(_) => return Err(UnsupportedSchema("'required' must be an array"))
     None => ()
   }
-  match m.get("additionalProperties") {
-    None | Some(True) | Some(False) | Some(Object(_)) => ()
+  match m.get("dependentRequired") {
+    Some(Object(dep_map)) => {
+      let mut first_err : SchemaError? = None
+      dep_map.each(fn(_, dep_val) {
+        if first_err is None {
+          match dep_val {
+            Array(arr) =>
+              for item in arr {
+                match item {
+                  String(_) => ()
+                  _ =>
+                    first_err = Some(
+                      UnsupportedSchema(
+                        "'dependentRequired' entries must be arrays of strings",
+                      ),
+                    )
+                }
+              }
+            _ =>
+              first_err = Some(
+                UnsupportedSchema(
+                  "'dependentRequired' entries must be arrays of strings",
+                ),
+              )
+          }
+        }
+      })
+      match first_err {
+        Some(e) => return Err(e)
+        None => ()
+      }
+    }
     Some(_) =>
-      return Err(
-        UnsupportedSchema(
-          "'additionalProperties' must be a boolean or schema object",
-        ),
-      )
+      return Err(UnsupportedSchema("'dependentRequired' must be a JSON object"))
+    None => ()
+  }
+  for kw in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+    match m.get(kw) {
+      Some(Number(_, ..)) | None => ()
+      Some(_) => return Err(UnsupportedSchema("'\{kw}' must be a number"))
+    }
+  }
+  match m.get("multipleOf") {
+    Some(Number(n, ..)) =>
+      if !(n > 0.0) {
+        return Err(UnsupportedSchema("'multipleOf' must be strictly positive"))
+      }
+    Some(_) => return Err(UnsupportedSchema("'multipleOf' must be a number"))
+    None => ()
+  }
+  match m.get("uniqueItems") {
+    None | Some(True) | Some(False) => ()
+    Some(_) => return Err(UnsupportedSchema("'uniqueItems' must be a boolean"))
   }
   match m.get("pattern") {
-    None | Some(String(_)) => ()
+    None => ()
+    Some(String(pat)) =>
+      match regex_to_expr(pat, json_string=true) {
+        Ok(_) => ()
+        Err(e) =>
+          return Err(
+            UnsupportedSchema("invalid/unsupported pattern '\{pat}': \{e}"),
+          )
+      }
     Some(_) => return Err(UnsupportedSchema("'pattern' must be a string"))
   }
   match m.get("format") {
     None | Some(String(_)) => ()
     Some(_) => return Err(UnsupportedSchema("'format' must be a string"))
   }
-  match parse_non_neg_int_opt(m, "minLength") {
-    Ok(_) => ()
-    Err(e) => return Err(e)
+  match m.get("$ref") {
+    None | Some(String(_)) => ()
+    Some(_) => return Err(InvalidRef("$ref must be a string"))
   }
-  match parse_non_neg_int_opt(m, "maxLength") {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
-  match parse_non_neg_int_opt(m, "minItems") {
-    Ok(_) => ()
-    Err(e) => return Err(e)
-  }
-  match parse_non_neg_int_opt(m, "maxItems") {
-    Ok(_) => ()
-    Err(e) => return Err(e)
+  for
+    kw in [
+      "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties",
+      "minContains", "maxContains",
+    ] {
+    match parse_non_neg_int_opt(m, kw) {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
   }
   Ok(())
+}
+
+///|
+fn validate_schema_object_shape(
+  m : Map[String, Json],
+) -> Result[Unit, SchemaError] {
+  validate_schema_object_shape_depth(m, 0)
 }
 
 ///|
@@ -3476,6 +3630,13 @@ fn SchemaCompiler::compile_allof(
       if parts.length() == 1 {
         return Ok(parts[0])
       }
+      if parts.length() > max_layer1_union_alts {
+        return Err(
+          UnsupportedSchema(
+            "Layer 1 allOf/anyOf exceeds maximum branch limit (\{max_layer1_union_alts})",
+          ),
+        )
+      }
       let buf = StringBuilder()
       for i = 0; i < parts.length(); i = i + 1 {
         if i > 0 {
@@ -3568,6 +3729,13 @@ fn SchemaCompiler::compile_allof(
         Err(e) => return Err(e)
       }
       return Ok("(\{lit})")
+    }
+    if valid_cands.length() > max_layer1_union_alts {
+      return Err(
+        UnsupportedSchema(
+          "Layer 1 merged enum exceeds maximum branch limit (\{max_layer1_union_alts})",
+        ),
+      )
     }
     let buf = StringBuilder()
     for i = 0; i < valid_cands.length(); i = i + 1 {
@@ -3850,6 +4018,13 @@ fn SchemaCompiler::compile_object_or_type(
       }
       if parts.length() == 1 {
         return Ok(parts[0])
+      }
+      if parts.length() > max_layer1_union_alts {
+        return Err(
+          UnsupportedSchema(
+            "Layer 1 allOf/anyOf exceeds maximum branch limit (\{max_layer1_union_alts})",
+          ),
+        )
       }
       let buf = StringBuilder()
       for i = 0; i < parts.length(); i = i + 1 {

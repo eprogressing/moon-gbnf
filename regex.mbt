@@ -1419,70 +1419,72 @@ fn nibbles_to_hex_expr(nibbles : Array[Int32]) -> Expr {
 }
 
 ///|
-fn ranges_contains_interval(
+/// Build a minimal BMP `\uXXXX` hex-nibble trie over normalized sorted disjoint
+/// `ranges[lo_idx ..< hi_idx)` using a single monotonic cursor per level (O(N)
+/// total interval visits instead of quadratic rescanning) and charging every
+/// visited trie node against `steps`.
+fn build_bmp_hex_trie_slice(
   ranges : Array[CharRange],
-  lo : Int32,
-  hi : Int32,
-) -> Bool {
-  for r in ranges {
-    if r.start <= lo && r.end >= hi {
-      return true
-    }
-    if r.start > lo {
-      return false
-    }
-  }
-  false
-}
-
-///|
-fn ranges_intersects_interval(
-  ranges : Array[CharRange],
-  lo : Int32,
-  hi : Int32,
-) -> Bool {
-  for r in ranges {
-    if r.end >= lo && r.start <= hi {
-      return true
-    }
-    if r.start > hi {
-      return false
-    }
-  }
-  false
-}
-
-///|
-fn build_bmp_hex_trie(
-  ranges : Array[CharRange],
+  lo_idx : Int32,
+  hi_idx : Int32,
   depth : Int32,
   prefix : Int32,
-) -> Expr? {
+  steps : Ref[Int32],
+) -> Result[Expr?, RegexError] {
+  if lo_idx >= hi_idx {
+    return Ok(None)
+  }
+  match check_regex_step(steps) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
   if depth == 4 {
-    return if ranges_contains(ranges, prefix) {
-      Some(Literal([]))
-    } else {
-      None
-    }
+    return Ok(Some(Literal([])))
   }
   let shift = (3 - depth) * 4
   let span = 1 << shift
   let full_hi = prefix + span * 16 - 1
-  if ranges_contains_interval(ranges, prefix, full_hi) {
-    return Some(hex_digits_repeat(4 - depth))
+  if ranges[lo_idx].start <= prefix && ranges[lo_idx].end >= full_hi {
+    return Ok(Some(hex_digits_repeat(4 - depth)))
   }
   let grouped_nibbles : Array[Array[Int32]] = []
   let grouped_suffixes : Array[Expr] = []
+  let mut cursor = lo_idx
   for d = 0; d < 16; d = d + 1 {
     let sub_lo = prefix + d * span
     let sub_hi = sub_lo + span - 1
-    if !ranges_intersects_interval(ranges, sub_lo, sub_hi) {
+    while cursor < hi_idx && ranges[cursor].end < sub_lo {
+      cursor += 1
+    }
+    if cursor >= hi_idx || ranges[cursor].start > sub_hi {
       continue
     }
-    let sub_opt = if ranges_contains_interval(ranges, sub_lo, sub_hi) {
+    let sub_opt : Expr? = if ranges[cursor].start <= sub_lo &&
+      ranges[cursor].end >= sub_hi {
       Some(hex_digits_repeat(3 - depth))
     } else {
-      build_bmp_hex_trie(ranges, depth + 1, sub_lo)
+      let mut sub_end = cursor
+      while sub_end < hi_idx && ranges[sub_end].start <= sub_hi {
+        sub_end += 1
+      }
+      let res = match
+        build_bmp_hex_trie_slice(
+          ranges,
+          cursor,
+          sub_end,
+          depth + 1,
+          sub_lo,
+          steps,
+        ) {
+        Ok(opt) => opt
+        Err(e) => return Err(e)
+      }
+      if ranges[sub_end - 1].end <= sub_hi {
+        cursor = sub_end
+      } else {
+        cursor = sub_end - 1
+      }
+      res
     }
     match sub_opt {
       None => ()
@@ -1504,7 +1506,7 @@ fn build_bmp_hex_trie(
     }
   }
   if grouped_suffixes.length() == 0 {
-    return None
+    return Ok(None)
   }
   let branches : Array[Expr] = []
   for i = 0; i < grouped_suffixes.length(); i = i + 1 {
@@ -1517,12 +1519,41 @@ fn build_bmp_hex_trie(
     branches.push(branch)
   }
   if branches.length() == 1 {
-    Some(branches[0])
+    Ok(Some(branches[0]))
   } else {
     match simplify_alt_shallow(branches) {
-      Ok(e) => Some(e)
-      Err(_) => Some(Alt(branches))
+      Ok(e) => Ok(Some(e))
+      Err(_) => Ok(Some(Alt(branches)))
     }
+  }
+}
+
+///|
+fn build_bmp_hex_trie_budgeted(
+  ranges : Array[CharRange],
+  steps : Ref[Int32],
+) -> Result[Expr?, RegexError] {
+  build_bmp_hex_trie_slice(ranges, 0, ranges.length(), 0, 0, steps)
+}
+
+///|
+fn build_bmp_hex_trie(
+  ranges : Array[CharRange],
+  depth : Int32,
+  prefix : Int32,
+) -> Expr? {
+  let local_steps : Ref[Int32] = { val: 0, }
+  match
+    build_bmp_hex_trie_slice(
+      ranges,
+      0,
+      ranges.length(),
+      depth,
+      prefix,
+      local_steps,
+    ) {
+    Ok(opt) => opt
+    Err(_) => None
   }
 }
 
@@ -1677,11 +1708,16 @@ fn encode_non_bmp_ranges_u_subs(
           norm_lows[0].end == 0xDFFF {
           full_hi_ranges.push({ start: h, end: h, })
         } else {
-          match
-            (
-              build_bmp_hex_trie([{ start: h, end: h, }], 0, 0),
-              build_bmp_hex_trie(norm_lows, 0, 0),
-            ) {
+          let ht_opt = match
+            build_bmp_hex_trie_budgeted([{ start: h, end: h, }], steps) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          let lt_opt = match build_bmp_hex_trie_budgeted(norm_lows, steps) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+          }
+          match (ht_opt, lt_opt) {
             (Some(ht), Some(lt)) =>
               out.push(
                 simplify_seq_shallow([
@@ -1700,9 +1736,11 @@ fn encode_non_bmp_ranges_u_subs(
   }
   if full_hi_ranges.length() > 0 {
     let norm_his = normalize_ranges(full_hi_ranges)
-    match build_bmp_hex_trie(norm_his, 0, 0) {
-      Some(ht) => out.push(simplify_seq_shallow([Literal([117]), ht, low_full]))
-      None => ()
+    match build_bmp_hex_trie_budgeted(norm_his, steps) {
+      Ok(Some(ht)) =>
+        out.push(simplify_seq_shallow([Literal([117]), ht, low_full]))
+      Ok(None) => ()
+      Err(e) => return Err(e)
     }
   }
   Ok(out)
@@ -1760,9 +1798,11 @@ fn encode_charset_json(
     { start: 0xE000, end: 0xFFFF, },
   ])
   if u_ranges.length() > 0 {
-    match build_bmp_hex_trie(u_ranges, 0, 0) {
-      Some(trie) => esc_subs.push(simplify_seq_shallow([Literal([117]), trie]))
-      None => ()
+    match build_bmp_hex_trie_budgeted(u_ranges, steps) {
+      Ok(Some(trie)) =>
+        esc_subs.push(simplify_seq_shallow([Literal([117]), trie]))
+      Ok(None) => ()
+      Err(e) => return Err(e)
     }
   }
   // 3. Non-BMP UTF-16 surrogate pair escapes (\uD800-\uDBFF\uDC00-\uDFFF) — high-surrogate grouped

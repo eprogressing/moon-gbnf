@@ -2643,14 +2643,23 @@ priv enum EcmaEvalOutcome {
 }
 
 ///|
-fn ecma_regex_eval_compiled(
+fn ecma_regex_eval_compiled_budgeted(
   compiled : EcmaRegex,
   pattern : String,
   text : String,
-) -> EcmaEvalOutcome {
+  max_steps : Int32,
+) -> (EcmaEvalOutcome, Int32) {
+  let cap = if max_steps < 1 {
+    1
+  } else if max_steps > ecma_max_steps {
+    ecma_max_steps
+  } else {
+    max_steps
+  }
+  let offset = ecma_max_steps - cap
   let chars = text.to_array()
   let max_start = if compiled.anchored_start { 0 } else { chars.length() }
-  let steps : Ref[Int32] = { val: 0, }
+  let steps : Ref[Int32] = { val: offset, }
   let budget_exceeded : Ref[Bool] = { val: false, }
   let live_frames : Ref[Int32] = { val: 0, }
   for start = 0; start <= max_start; start = start + 1 {
@@ -2666,15 +2675,33 @@ fn ecma_regex_eval_compiled(
         live_frames,
         fn(_, _) { true },
       ) {
-      return EcmaMatched
+      let raw_used = steps.val - offset
+      let used = if raw_used > cap { cap } else { raw_used }
+      return (EcmaMatched, used)
     }
     if budget_exceeded.val {
-      return EcmaBudgetExceeded(
-        "regex evaluation step/depth limit exceeded for pattern '\{pattern}'",
+      let raw_used = steps.val - offset
+      let used = if raw_used > cap { cap } else { raw_used }
+      return (
+        EcmaBudgetExceeded(
+          "regex evaluation step/depth limit exceeded for pattern '\{pattern}'",
+        ),
+        used,
       )
     }
   }
-  EcmaNoMatch
+  let raw_used = steps.val - offset
+  let used = if raw_used > cap { cap } else { raw_used }
+  (EcmaNoMatch, used)
+}
+
+///|
+fn ecma_regex_eval_compiled(
+  compiled : EcmaRegex,
+  pattern : String,
+  text : String,
+) -> EcmaEvalOutcome {
+  ecma_regex_eval_compiled_budgeted(compiled, pattern, text, ecma_max_steps).0
 }
 
 ///|

@@ -1695,3 +1695,287 @@ test "adversarial R10: checked pattern matching (no oneOf inversion), propertyNa
     is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
   )
 }
+
+///|
+test "adversarial R11: immutable canonical enum_cache isolation, deterministic cache/masking, nested containers, composed stack peak, O(N) BMP trie, strict pruning+regex budget, compound maxItems:0" {
+  // 1. R11-P0-01 (Codex & Gemini): Nested enum under `not`/`anyOf`/`properties`/`items` must NEVER collide with root or sibling pointers
+  let s_not_collision =
+    #|{"type":"object","properties":{"x":{"not":{"enum":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}}},"not":{"enum":[{"x":0},0,1,2,3,4,5,6,7,8,9,10,11,12,13,14]}}
+  let v_not = @moon-gbnf.Draft202012Validator::new(s_not_collision).unwrap()
+  assert_false(v_not.is_valid("{\"x\":0}"))
+  let dec_not_def = @moon-gbnf.SchemaDecoder::new(s_not_collision).unwrap()
+  assert_false(dec_not_def.accept_str("{\"x\":0}"))
+  assert_false(dec_not_def.is_complete())
+  let dec_not_l2 = @moon-gbnf.SchemaDecoder::new(
+    s_not_collision,
+    force_layer2=true,
+  ).unwrap()
+  assert_false(dec_not_l2.accept_str("{\"x\":0}"))
+  assert_false(dec_not_l2.is_complete())
+
+  // Speculative rollback & clone isolation: rejected probes/clones/vocab-order must never permit forbidden `{}`
+  let s_not_empty =
+    #|{"type":"object","properties":{"x":{"not":{"enum":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16]}}},"not":{"enum":[{},0,1,2,3,4,5,6,7,8,9,10,11,12,13,14]}}
+  let dec_va = @moon-gbnf.SchemaDecoder::new(s_not_empty).unwrap()
+  let dec_vb = @moon-gbnf.SchemaDecoder::new(s_not_empty).unwrap()
+  assert_eq(
+    dec_va.allowed_token_ids(["<eos>", "{\"x\":1}", "{}"], eos_token_id=0),
+    [],
+  )
+  assert_eq(
+    dec_vb.allowed_token_ids(["<eos>", "{}", "{\"x\":1}"], eos_token_id=0),
+    [],
+  )
+  assert_false(dec_va.can_accept_str("{\"x\":1}"))
+  let dec_va_clone = dec_va.clone()
+  assert_false(dec_va_clone.accept_str("{\"x\":1}"))
+  assert_false(dec_va.matches("{}"))
+  dec_va.reset()
+  assert_false(dec_va.accept_str("{}"))
+
+  // Gemini R11-P0-01 cases 1-4 (anyOf, nested object properties, sibling properties/items)
+  let s_gem1 =
+    #|{"properties":{"x":{"anyOf":[{"enum":[{"x":0},0,1,2,3,4,5,6,7,8,9,10,11,12,13,14]}]}},"anyOf":[{"enum":["s0","s1","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11","s12","s13","s14","s15"]}]}
+  let dec_gem1 = @moon-gbnf.SchemaDecoder::new(s_gem1).unwrap()
+  assert_false(dec_gem1.matches("{\"x\":0}"))
+
+  let s_gem3 =
+    #|{"type":"object","properties":{"sub":{"type":"object","properties":{"x":{"enum":["a0","a1","a2","a3","a4","a5","a6","a7","a8","a9","a10","a11","a12","a13","a14","a15"]}}},"x":{"enum":["b0","b1","b2","b3","b4","b5","b6","b7","b8","b9","b10","b11","b12","b13","b14","b15"]}}}
+  let dec_gem3 = @moon-gbnf.SchemaDecoder::new(s_gem3).unwrap()
+  assert_true(dec_gem3.matches("{\"sub\":{\"x\":\"a0\"},\"x\":\"b0\"}"))
+
+  let s_sib_items =
+    #|{"type":"object","properties":{"a":{"type":"array","items":{"enum":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}},"b":{"type":"array","items":{"enum":[16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]}}}}
+  let dec_sib = @moon-gbnf.SchemaDecoder::new(s_sib_items).unwrap()
+  assert_true(dec_sib.matches("{\"a\":[0],\"b\":[16]}"))
+
+  // 2. R11-P1-01 (Codex): Pre-indexed immutable enum_cache -> deterministic across calls & byte-identical vocab tokens
+  let e400 = StringBuilder()
+  e400.write_char('[')
+  for i = 0; i < 400; i = i + 1 {
+    if i > 0 {
+      e400.write_char(',')
+    }
+    e400.write_string("\{i}")
+  }
+  e400.write_char(']')
+  let e400_str = e400.to_string()
+  let pi125 = StringBuilder()
+  pi125.write_string("{\"type\":\"array\",\"prefixItems\":[")
+  let zeros125 = StringBuilder()
+  zeros125.write_char('[')
+  for i = 0; i < 125; i = i + 1 {
+    if i > 0 {
+      pi125.write_char(',')
+      zeros125.write_char(',')
+    }
+    pi125.write_string("{\"enum\":\{e400_str}}")
+    zeros125.write_char('0')
+  }
+  pi125.write_string("]}")
+  zeros125.write_char(']')
+  let s_pi125 = pi125.to_string()
+  let doc_z125 = zeros125.to_string()
+  let v_pi125 = @moon-gbnf.Draft202012Validator::new(s_pi125).unwrap()
+  assert_true(v_pi125.validate(doc_z125).unwrap().valid)
+  assert_true(v_pi125.validate(doc_z125).unwrap().valid)
+  let dec_pi125 = @moon-gbnf.SchemaDecoder::new(s_pi125).unwrap()
+  assert_eq(
+    dec_pi125.allowed_token_ids(
+      ["<eos>", doc_z125, doc_z125, doc_z125],
+      eos_token_id=0,
+    ),
+    [1, 2, 3],
+  )
+  assert_true(dec_pi125.accept_str(doc_z125))
+  assert_true(dec_pi125.is_complete())
+
+  // 3. R11-P1-02 (Codex & Gemini): 130 nested contains & propertyNames containers share single canonical cache entry
+  let s_nested_cont = "{\"type\":\"array\",\"items\":{\"type\":\"array\",\"contains\":{\"enum\":\{e400_str}},\"minContains\":0,\"maxContains\":1}}"
+  let doc_nc130 = StringBuilder()
+  doc_nc130.write_char('[')
+  for i = 0; i < 130; i = i + 1 {
+    if i > 0 {
+      doc_nc130.write_char(',')
+    }
+    doc_nc130.write_string("[399]")
+  }
+  doc_nc130.write_char(']')
+  let dec_nc130 = @moon-gbnf.SchemaDecoder::new(s_nested_cont).unwrap()
+  assert_true(dec_nc130.accept_str(doc_nc130.to_string()))
+  assert_true(dec_nc130.is_complete())
+
+  let e2000 = StringBuilder()
+  e2000.write_char('[')
+  for i = 0; i < 2000; i = i + 1 {
+    if i > 0 {
+      e2000.write_char(',')
+    }
+    e2000.write_string("\{i}")
+  }
+  e2000.write_char(']')
+  let s_pn_big = "{\"type\":\"object\",\"properties\":{\"objs\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"propertyNames\":{\"enum\":[\"a0\",\"a1\",\"a2\",\"a3\",\"a4\",\"a5\",\"a6\",\"a7\",\"a8\",\"a9\",\"a10\",\"a11\",\"a12\",\"a13\",\"a14\",\"a15\"]}}},\"big\":{\"type\":\"array\",\"items\":{\"enum\":\{e2000.to_string()}}}}}"
+  let doc_pn_big = StringBuilder()
+  doc_pn_big.write_string("{\"objs\":[")
+  for i = 0; i < 130; i = i + 1 {
+    if i > 0 {
+      doc_pn_big.write_char(',')
+    }
+    doc_pn_big.write_string("{\"a0\":1}")
+  }
+  doc_pn_big.write_string("],\"big\":[")
+  for i = 0; i < 50; i = i + 1 {
+    if i > 0 {
+      doc_pn_big.write_char(',')
+    }
+    doc_pn_big.write_string("1999")
+  }
+  doc_pn_big.write_string("]}")
+  let dec_pn_big = @moon-gbnf.SchemaDecoder::new(s_pn_big).unwrap()
+  assert_true(dec_pn_big.accept_str(doc_pn_big.to_string()))
+  assert_true(dec_pn_big.is_complete())
+
+  // 4. R11-P1-03 (Codex): Composed shared-prefix wide anyOf, direct ambiguous string pattern & merged allOf enum cap
+  let e_lo = StringBuilder()
+  let e_hi = StringBuilder()
+  e_lo.write_char('[')
+  e_hi.write_char('[')
+  for i = 0; i < 2048; i = i + 1 {
+    if i > 0 {
+      e_lo.write_char(',')
+      e_hi.write_char(',')
+    }
+    e_lo.write_string("\{i}")
+    e_hi.write_string("\{i + 2048}")
+  }
+  e_lo.write_char(']')
+  e_hi.write_char(']')
+  let s_comp_arr = "{\"anyOf\":[{\"type\":\"array\",\"items\":{\"enum\":\{e_lo.to_string()}}},{\"type\":\"array\",\"items\":{\"enum\":\{e_hi.to_string()}}}]}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_comp_arr)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let dec_ca = @moon-gbnf.SchemaDecoder::new(s_comp_arr, canonical_layer1=true).unwrap()
+  assert_eq(dec_ca.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_true(dec_ca.matches("[0]"))
+  assert_true(dec_ca.matches("[4095]"))
+
+  let s_comp_obj = "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"x\":{\"enum\":\{e_lo.to_string()}}}},{\"type\":\"object\",\"properties\":{\"x\":{\"enum\":\{e_hi.to_string()}}}}]}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_comp_obj)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let dec_co = @moon-gbnf.SchemaDecoder::new(s_comp_obj, canonical_layer1=true).unwrap()
+  assert_eq(dec_co.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_true(dec_co.matches("{\"x\":0}"))
+
+  let s_comp_encl = "{\"type\":\"array\",\"items\":\{s_comp_arr}}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_comp_encl)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  let ambig_alts = StringBuilder()
+  for i = 0; i < 100; i = i + 1 {
+    if i > 0 {
+      ambig_alts.write_char('|')
+    }
+    ambig_alts.write_string("a\{i}")
+  }
+  let s_ambig_str = "{\"type\":\"string\",\"pattern\":\"^(?:(?:\{ambig_alts.to_string()})?){21}$\"}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_ambig_str)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let dec_amb = @moon-gbnf.SchemaDecoder::new(
+    s_ambig_str,
+    canonical_layer1=true,
+  ).unwrap()
+  assert_eq(dec_amb.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_true(dec_amb.matches("\"a0\""))
+  assert_false(dec_amb.matches("\"b\""))
+
+  let e2049 = StringBuilder()
+  e2049.write_char('[')
+  for i = 0; i < 2049; i = i + 1 {
+    if i > 0 {
+      e2049.write_char(',')
+    }
+    e2049.write_string("\{i}")
+  }
+  e2049.write_char(']')
+  let s_allof_2049 = "{\"allOf\":[{\"enum\":\{e2049.to_string()}}]}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_allof_2049)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let dec_a2049 = @moon-gbnf.SchemaDecoder::new(
+    s_allof_2049,
+    canonical_layer1=true,
+  ).unwrap()
+  assert_eq(dec_a2049.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_true(dec_a2049.matches("2048"))
+
+  // 5. R11-P1-04 (Codex): 16,384 disjoint BMP ranges compile cleanly in O(N) via indexed hex trie
+  let bmp_buf = StringBuilder()
+  bmp_buf.write_string("^[")
+  for i = 0; i < 16384; i = i + 1 {
+    bmp_buf.write_char((0x3000 + 2 * i).unsafe_to_char())
+  }
+  bmp_buf.write_string("]$")
+  let cg_bmp = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"\{bmp_buf.to_string()}\"}",
+  ).unwrap()
+  assert_true(cg_bmp.matches("\"\\u3000\""))
+  assert_false(cg_bmp.matches("\"\\u3001\""))
+  assert_true(cg_bmp.matches("\"\\uaffe\""))
+  assert_false(cg_bmp.matches("\"\\uafff\""))
+
+  // 6. R11-P1-05 (Codex): Strict 100,000-step pruning ceiling & integrated ECMA regex step accounting
+  let s_cat_re =
+    #|{"type":"array","contains":{"pattern":"^(a+)+b$"},"minContains":0,"maxContains":256}
+  let pref_re = StringBuilder()
+  pref_re.write_char('[')
+  for _i = 0; _i < 256; _i = _i + 1 {
+    pref_re.write_string("\"aaaaaaaaaaaaaa\",")
+  }
+  let dec_re = @moon-gbnf.SchemaDecoder::new(s_cat_re).unwrap()
+  assert_true(dec_re.accept_str(pref_re.to_string()))
+  // Closing with `""]` invokes RootClosed which fails closed with EvaluationLimit (EOS blocked)
+  assert_false(dec_re.accept_str("\"\"]"))
+  assert_false(dec_re.is_complete())
+
+  let any_big = StringBuilder()
+  any_big.write_string("{\"type\":\"array\",\"contains\":{\"anyOf\":[")
+  for i = 0; i < 24999; i = i + 1 {
+    if i > 0 {
+      any_big.write_char(',')
+    }
+    any_big.write_string("{\"const\":1}")
+  }
+  any_big.write_string("]},\"minContains\":0,\"maxContains\":5}")
+  let dec_ab = @moon-gbnf.SchemaDecoder::new(any_big.to_string()).unwrap()
+  assert_true(dec_ab.accept_str("[0,0,0,0,"))
+  assert_false(dec_ab.accept_str("0]"))
+  assert_false(dec_ab.is_complete())
+
+  // 7. R11-P2-01 (Codex & Gemini): Compound malformed items alongside `false` under maxItems:0 rejected in both orders
+  for
+    bad_child in [
+      "{\"minimum\":\"x\"}", "{\"items\":42}", "{\"anyOf\":[42]}", "{\"properties\":{\"x\":42}}",
+      "{\"type\":\"string\",\"pattern\":\"[\"}",
+    ] {
+    assert_true(
+      @moon-gbnf.compile_json_schema(
+        "{\"type\":\"array\",\"maxItems\":0,\"items\":{\"allOf\":[false,\{bad_child}]}}",
+      )
+      is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+    )
+    assert_true(
+      @moon-gbnf.compile_json_schema(
+        "{\"type\":\"array\",\"maxItems\":0,\"items\":{\"allOf\":[\{bad_child},false]}}",
+      )
+      is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+    )
+  }
+}

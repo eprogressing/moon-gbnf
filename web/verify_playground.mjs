@@ -803,6 +803,115 @@ async function runSuiteA(bridge) {
   assert.equal(r10NwStep.accepted, true);
   assert.equal(r10NwStep.is_complete, true);
 
+  // Regression R11: immutable canonical enum_cache isolation, identical-token mask determinism, nested containers, composed wide anyOf/merged enum, O(N) BMP trie, regex pruning budget
+  const r11NotSchema = JSON.stringify({
+    type: "object",
+    properties: {
+      x: { not: { enum: Array.from({ length: 16 }, (_, i) => i + 1) } },
+    },
+    not: { enum: [{ x: 0 }, ...Array.from({ length: 15 }, (_, i) => i)] },
+  });
+  const r11NotStep = JSON.parse(
+    bridge.step_decode_playground(r11NotSchema, "schema", '{"x":0}', '["<eos>"]'),
+  );
+  assert.equal(r11NotStep.accepted, false);
+  assert.equal(r11NotStep.is_complete, false);
+  assert.deepEqual(r11NotStep.allowed_token_ids, []);
+
+  const r11RollbackSchema = JSON.stringify({
+    type: "object",
+    properties: {
+      x: { not: { enum: Array.from({ length: 16 }, (_, i) => i + 1) } },
+    },
+    not: { enum: [{}, ...Array.from({ length: 15 }, (_, i) => i)] },
+  });
+  const r11RbA = JSON.parse(
+    bridge.step_decode_playground(
+      r11RollbackSchema,
+      "schema",
+      "",
+      JSON.stringify(["<eos>", '{"x":1}', "{}"]),
+    ),
+  );
+  const r11RbB = JSON.parse(
+    bridge.step_decode_playground(
+      r11RollbackSchema,
+      "schema",
+      "",
+      JSON.stringify(["<eos>", "{}", '{"x":1}']),
+    ),
+  );
+  assert.deepEqual(r11RbA.allowed_token_ids, []);
+  assert.deepEqual(r11RbB.allowed_token_ids, []);
+
+  const r11PiSchema = JSON.stringify({
+    type: "array",
+    prefixItems: Array.from({ length: 125 }, () => ({
+      enum: Array.from({ length: 400 }, (_, i) => i),
+    })),
+  });
+  const r11PiDoc = JSON.stringify(Array(125).fill(0));
+  const r11PiMask = JSON.parse(
+    bridge.step_decode_playground(
+      r11PiSchema,
+      "schema",
+      "",
+      JSON.stringify(["<eos>", r11PiDoc, r11PiDoc, r11PiDoc]),
+    ),
+  );
+  assert.deepEqual(r11PiMask.allowed_token_ids, [1, 2, 3]);
+
+  const r11CompArr = JSON.stringify({
+    anyOf: [
+      { type: "array", items: { enum: Array.from({ length: 2048 }, (_, i) => i) } },
+      { type: "array", items: { enum: Array.from({ length: 2048 }, (_, i) => i + 2048) } },
+    ],
+  });
+  const r11CompRes = JSON.parse(bridge.compile_schema_playground(r11CompArr));
+  assert.equal(r11CompRes.ok, false);
+  assert.equal(r11CompRes.layer2_supported, true);
+  const r11CompStep = JSON.parse(
+    bridge.step_decode_playground(r11CompArr, "schema_canonical", "[0]", '["<eos>"]'),
+  );
+  assert.equal(r11CompStep.accepted, true);
+  assert.equal(r11CompStep.is_complete, true);
+
+  const r11Merged2049 = JSON.stringify({
+    allOf: [{ enum: Array.from({ length: 2049 }, (_, i) => i) }],
+  });
+  assert.equal(JSON.parse(bridge.compile_schema_playground(r11Merged2049)).ok, false);
+
+  const r11Bmp16k = JSON.stringify({
+    type: "string",
+    pattern:
+      "^[" +
+      Array.from({ length: 16384 }, (_, i) => String.fromCodePoint(0x3000 + 2 * i)).join("") +
+      "]$",
+  });
+  const tBmp0 = performance.now();
+  const r11BmpComp = JSON.parse(bridge.compile_schema_playground(r11Bmp16k));
+  assert.equal(r11BmpComp.ok, true);
+  assert.ok(performance.now() - tBmp0 < 5000);
+
+  const r11CatRe = JSON.stringify({
+    type: "array",
+    contains: { pattern: "^(a+)+b$" },
+    minContains: 0,
+    maxContains: 256,
+  });
+  const tRe0 = performance.now();
+  const r11CatStep = JSON.parse(
+    bridge.step_decode_playground(
+      r11CatRe,
+      "schema",
+      "[" + '"aaaaaaaaaaaaaa",'.repeat(256),
+      '["<eos>"]',
+    ),
+  );
+  assert.equal(r11CatStep.accepted, true);
+  assert.equal(r11CatStep.is_complete, false);
+  assert.ok(performance.now() - tRe0 < 5000);
+
   // Regression R5: EvaluationLimit in Playground step_decode_playground populates eos_block_reason & layer2_error
   const selfRefStep = JSON.parse(
     bridge.step_decode_playground('{"$ref":"#"}', "schema", "1", '["<eos>"]'),

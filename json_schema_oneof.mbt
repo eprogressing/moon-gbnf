@@ -491,6 +491,13 @@ fn SchemaCompiler::try_compile_oneof_finite(
     }
     return Ok(Some("(\{lit})"))
   }
+  if survivors.length() > max_layer1_union_alts {
+    return Err(
+      UnsupportedSchema(
+        "Layer 1 oneOf finite union exceeds maximum branch limit (\{max_layer1_union_alts})",
+      ),
+    )
+  }
   let buf = StringBuilder()
   for i = 0; i < survivors.length(); i = i + 1 {
     if i > 0 {
@@ -767,6 +774,13 @@ fn SchemaCompiler::try_compile_oneof_int_intervals(
     return Err(
       UnsupportedSchema(
         "oneOf integer branches are unsatisfiable: every integer matches 0 or >=2 branches",
+      ),
+    )
+  }
+  if survivors.length() > max_layer1_union_alts {
+    return Err(
+      UnsupportedSchema(
+        "Layer 1 oneOf integer intervals exceed maximum branch limit (\{max_layer1_union_alts})",
       ),
     )
   }

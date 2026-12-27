@@ -68,22 +68,27 @@ struct Draft202012Validator {
   registry : SchemaRegistry
   format_assertion : Bool
   eval_steps : Ref[Int32]
+  step_limit : Ref[Int32]
+  use_enum_cache : Ref[Bool]
   regex_cache : Map[String, Result[EcmaRegex, String]]
   enum_cache : Map[String, Map[String, Bool]]
 }
 
 ///|
 fn Draft202012Validator::last_eval_steps(self : Draft202012Validator) -> Int32 {
-  self.eval_steps.val
+  if self.eval_steps.val > self.step_limit.val {
+    self.step_limit.val
+  } else {
+    self.eval_steps.val
+  }
 }
 
 ///|
-fn Draft202012Validator::eval_regex(
+fn Draft202012Validator::compile_regex_cached(
   self : Draft202012Validator,
   pattern : String,
-  text : String,
-) -> EcmaEvalOutcome {
-  let compiled_res = match self.regex_cache.get(pattern) {
+) -> Result[EcmaRegex, String] {
+  match self.regex_cache.get(pattern) {
     Some(r) => r
     None => {
       let r = ecma_compile_regex(pattern)
@@ -93,10 +98,68 @@ fn Draft202012Validator::eval_regex(
       r
     }
   }
-  match compiled_res {
-    Ok(compiled) => ecma_regex_eval_compiled(compiled, pattern, text)
-    Err(e) => EcmaSyntaxError(e)
+}
+
+///|
+/// Evaluate `pattern` against `text` with an explicit ECMA regex step cap,
+/// returning `(outcome, steps_used)` without touching `self.eval_steps`.
+fn Draft202012Validator::eval_regex_with_budget(
+  self : Draft202012Validator,
+  pattern : String,
+  text : String,
+  max_regex_steps : Int32,
+) -> (EcmaEvalOutcome, Int32) {
+  match self.compile_regex_cached(pattern) {
+    Ok(compiled) =>
+      ecma_regex_eval_compiled_budgeted(
+        compiled, pattern, text, max_regex_steps,
+      )
+    Err(e) => (EcmaSyntaxError(e), 0)
   }
+}
+
+///|
+/// Evaluate `pattern` against `text` within the validator's active remaining
+/// evaluation step budget (`self.step_limit.val - self.eval_steps.val`),
+/// charging `(regex_steps + 3) / 4` steps back into `self.eval_steps`.
+fn Draft202012Validator::eval_regex(
+  self : Draft202012Validator,
+  pattern : String,
+  text : String,
+) -> EcmaEvalOutcome {
+  let rem_eval = self.step_limit.val - self.eval_steps.val
+  if rem_eval <= 0 {
+    self.eval_steps.val = self.step_limit.val
+    return EcmaBudgetExceeded(
+      "maximum Draft 2020-12 evaluation step budget (\{self.step_limit.val}) exceeded",
+    )
+  }
+  let regex_cap = if rem_eval >= 50_000 {
+    ecma_max_steps
+  } else {
+    let scaled = rem_eval * 4
+    if scaled > ecma_max_steps {
+      ecma_max_steps
+    } else {
+      scaled
+    }
+  }
+  let (outcome, used_regex_steps) = self.eval_regex_with_budget(
+    pattern, text, regex_cap,
+  )
+  let charged = if used_regex_steps > 0 {
+    (used_regex_steps + 3) / 4
+  } else {
+    0
+  }
+  self.eval_steps.val += charged
+  if self.eval_steps.val > self.step_limit.val {
+    self.eval_steps.val = self.step_limit.val
+    return EcmaBudgetExceeded(
+      "maximum Draft 2020-12 evaluation step budget (\{self.step_limit.val}) exceeded",
+    )
+  }
+  outcome
 }
 
 ///|
@@ -407,6 +470,167 @@ fn is_valid_schema_node(schema_json : Json) -> Bool {
 }
 
 ///|
+/// Eagerly pre-index large `enum` sets (`length >= 16`) across `root_schema` and
+/// caller-supplied `parsed_remotes` keyed by canonical `(canonical_uri, json_pointer)`.
+///
+/// The resulting map is strictly immutable after `Draft202012Validator::new`, so:
+/// - validation step counts and `EvaluationLimit` outcomes are 100% deterministic
+///   across repeated calls and byte-identical vocabulary tokens (no cache-warming drift);
+/// - speculative probes, clones, and resets can never mutate or contaminate cache entries;
+/// - repeated container instances share a single canonical schema-pointer entry.
+fn preindex_enum_cache(
+  registry : SchemaRegistry,
+  root_res : SchemaResource,
+  parsed_remotes : Map[String, Json],
+) -> Map[String, Map[String, Bool]] {
+  let cache : Map[String, Map[String, Bool]] = Map([])
+  let visited_nodes : Map[String, Bool] = Map([])
+  let max_tables : Int32 = 512
+  let max_single_enum : Int32 = 16_384
+  let max_total_items : Int32 = 100_000
+  let max_item_key_steps : Int32 = 4096
+  let mut total_items : Int32 = 0
+
+  let index_tree = fn(start_res : SchemaResource, start_doc : Json) -> Unit {
+    let work : Array[(SchemaResource, Json, String, Bool)] = [
+      (start_res, start_doc, "", true),
+    ]
+    let mut head = 0
+    while head < work.length() && cache.length() < max_tables {
+      let (current_res, node, pointer_path, is_resource_root) = work[head]
+      head += 1
+      let obj = match node {
+        Object(m) => m
+        _ => continue
+      }
+      let (active_res, active_ptr) = if !is_resource_root {
+        match obj.get("$id") {
+          Some(String(id_str)) if is_valid_id_value(id_str) => {
+            let new_uri = strip_empty_fragment(
+              resolve_uri_ref(current_res.canonical_uri, id_str),
+            )
+            match registry.lookup_resource(new_uri) {
+              Some(embedded_res) => (embedded_res, "")
+              None => (current_res, pointer_path)
+            }
+          }
+          _ => (current_res, pointer_path)
+        }
+      } else {
+        (current_res, pointer_path)
+      }
+
+      let node_key = "\{active_res.canonical_uri}\u0000\{active_ptr}"
+      if visited_nodes.contains(node_key) {
+        continue
+      }
+      visited_nodes[node_key] = true
+
+      match obj.get("enum") {
+        Some(Array(allowed)) if allowed.length() >= 16 &&
+          allowed.length() <= max_single_enum &&
+          cache.length() < max_tables &&
+          total_items + allowed.length() <= max_total_items => {
+          let built : Map[String, Bool] = Map([])
+          let mut all_ok = true
+          for candidate in allowed {
+            let item_steps : Ref[Int32] = { val: 0, }
+            match
+              json_canonical_key_budgeted(
+                candidate, item_steps, max_item_key_steps,
+              ) {
+              Ok(ck) => built[ck] = true
+              Err(_) => {
+                all_ok = false
+                break
+              }
+            }
+          }
+          if all_ok {
+            cache[node_key] = built
+            total_items += allowed.length()
+          }
+        }
+        _ => ()
+      }
+
+      // Enqueue schema-position children (matching `index_subschema` exactly).
+      obj.each(fn(k, v) {
+        if is_single_subschema_keyword(k) {
+          work.push(
+            (active_res, v, append_pointer_segment(active_ptr, k), false),
+          )
+        } else if is_array_subschema_keyword(k) {
+          match v {
+            Array(arr) => {
+              let base_ptr = append_pointer_segment(active_ptr, k)
+              for i = 0; i < arr.length(); i = i + 1 {
+                work.push(
+                  (
+                    active_res,
+                    arr[i],
+                    append_pointer_segment(base_ptr, i.to_string()),
+                    false,
+                  ),
+                )
+              }
+            }
+            _ => ()
+          }
+        } else if is_map_subschema_keyword(k) {
+          match v {
+            Object(submap) => {
+              let base_ptr = append_pointer_segment(active_ptr, k)
+              submap.each(fn(subk, subv) {
+                work.push(
+                  (
+                    active_res,
+                    subv,
+                    append_pointer_segment(base_ptr, subk),
+                    false,
+                  ),
+                )
+              })
+            }
+            _ => ()
+          }
+        } else if k == "dependencies" {
+          match v {
+            Object(submap) => {
+              let base_ptr = append_pointer_segment(active_ptr, k)
+              submap.each(fn(subk, subv) {
+                match subv {
+                  Object(_) =>
+                    work.push(
+                      (
+                        active_res,
+                        subv,
+                        append_pointer_segment(base_ptr, subk),
+                        false,
+                      ),
+                    )
+                  _ => ()
+                }
+              })
+            }
+            _ => ()
+          }
+        }
+      })
+    }
+  }
+
+  index_tree(root_res, root_res.schema)
+  parsed_remotes.each(fn(uri, doc) {
+    match registry.lookup_resource(uri) {
+      Some(rem_res) => index_tree(rem_res, doc)
+      None => ()
+    }
+  })
+  cache
+}
+
+///|
 /// Construct a Draft 2020-12 validator from a JSON Schema string and optional
 /// remote schema map (`uri -> raw JSON string`).
 ///
@@ -457,13 +681,16 @@ pub fn Draft202012Validator::new(
     Err(e) => return Err(e)
     Ok(_) => ()
   }
+  let enum_cache = preindex_enum_cache(registry, root_res, parsed_remotes)
   Ok({
     root_schema,
     registry,
     format_assertion,
     eval_steps: { val: 0, },
+    step_limit: { val: draft2020_max_eval_steps, },
+    use_enum_cache: { val: true, },
     regex_cache: Map([]),
-    enum_cache: Map([]),
+    enum_cache,
   })
 }
 
@@ -508,7 +735,14 @@ pub fn Draft202012Validator::validate_json(
   self : Draft202012Validator,
   val : Json,
 ) -> Result[Draft202012Result, Draft202012Error] {
-  self.validate_subschema(self.root_schema(), val, self.registry().root_uri)
+  self.validate_subschema(
+    self.root_schema(),
+    val,
+    self.registry().root_uri,
+    schema_ptr="",
+    use_enum_cache=true,
+    step_limit=draft2020_max_eval_steps,
+  )
 }
 
 ///|
@@ -526,12 +760,18 @@ pub fn Draft202012Validator::is_valid(
 ///|
 /// Validate a parsed `Json` value against an arbitrary subschema anchored at
 /// `base_uri` (package-internal helper for constrained decoders).
+///
+/// Only callers supplying an authentic canonical `(base_uri, schema_ptr)` may pass
+/// `use_enum_cache=true`; anonymous subschema calls default to `use_enum_cache=false`,
+/// preventing pointer-aliasing collisions at all nested keyword depths.
 fn Draft202012Validator::validate_subschema(
   self : Draft202012Validator,
   subschema : Json,
   val : Json,
   base_uri : String,
   schema_ptr~ : String = "",
+  use_enum_cache~ : Bool = false,
+  step_limit~ : Int32 = draft2020_max_eval_steps,
 ) -> Result[Draft202012Result, Draft202012Error] {
   let norm_base = strip_empty_fragment(base_uri)
   let reg = self.registry()
@@ -579,7 +819,16 @@ fn Draft202012Validator::validate_subschema(
     Err(e) => return Err(e)
   }
   let dynamic_scope : Array[SchemaResource] = [res]
+  let eff_limit = if step_limit < 1 {
+    1
+  } else if step_limit > draft2020_max_eval_steps {
+    draft2020_max_eval_steps
+  } else {
+    step_limit
+  }
   self.eval_steps.val = 0
+  self.step_limit.val = eff_limit
+  self.use_enum_cache.val = use_enum_cache
   match
     self.eval_schema(
       subschema, val, "", schema_ptr, res, vocab, dynamic_scope, is_res_root, 0,
@@ -626,10 +875,11 @@ fn Draft202012Validator::eval_schema(
     )
   }
   self.eval_steps.val += 1
-  if self.eval_steps.val > draft2020_max_eval_steps {
+  if self.eval_steps.val > self.step_limit.val {
+    self.eval_steps.val = self.step_limit.val
     return Err(
       Draft202012Error::EvaluationLimit(
-        "maximum schema evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+        "maximum schema evaluation step budget (\{self.step_limit.val}) exceeded",
       ),
     )
   }
@@ -1548,7 +1798,7 @@ fn Draft202012Validator::eval_schema_object(
             val,
             expected,
             self.eval_steps,
-            draft2020_max_eval_steps,
+            self.step_limit.val,
           ) {
           Ok(true) => ()
           Ok(false) => {
@@ -1560,12 +1810,14 @@ fn Draft202012Validator::eval_schema_object(
               message: "instance does not equal const value",
             })
           }
-          Err(_) =>
+          Err(_) => {
+            self.eval_steps.val = self.step_limit.val
             return Err(
               EvaluationLimit(
-                "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+                "maximum Draft 2020-12 evaluation step budget (\{self.step_limit.val}) exceeded",
               ),
             )
+          }
         }
       None => ()
     }
@@ -1574,42 +1826,11 @@ fn Draft202012Validator::eval_schema_object(
     match obj.get("enum") {
       Some(Array(allowed)) => {
         let mut found = false
-        let cache_key = if allowed.length() >= 16 && schema_ptr.length() > 0 {
-          Some("\{active_res.canonical_uri}\u0000\{schema_ptr}")
+        let cached_set_opt : Map[String, Bool]? = if self.use_enum_cache.val &&
+          allowed.length() >= 16 {
+          self.enum_cache.get("\{active_res.canonical_uri}\u0000\{schema_ptr}")
         } else {
           None
-        }
-        let cached_set_opt : Map[String, Bool]? = match cache_key {
-          Some(ck_str) =>
-            match self.enum_cache.get(ck_str) {
-              Some(cached) => Some(cached)
-              None =>
-                if self.enum_cache.length() < 128 {
-                  let built : Map[String, Bool] = Map([])
-                  for candidate in allowed {
-                    match
-                      json_canonical_key_budgeted(
-                        candidate,
-                        self.eval_steps,
-                        draft2020_max_eval_steps,
-                      ) {
-                      Ok(ck) => built[ck] = true
-                      Err(_) =>
-                        return Err(
-                          EvaluationLimit(
-                            "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
-                          ),
-                        )
-                    }
-                  }
-                  self.enum_cache[ck_str] = built
-                  Some(built)
-                } else {
-                  // Cache full: fall back to early-exit comparison instead of building & discarding a Map.
-                  None
-                }
-            }
-          None => None
         }
         match cached_set_opt {
           Some(enum_set) =>
@@ -1617,15 +1838,17 @@ fn Draft202012Validator::eval_schema_object(
               json_canonical_key_budgeted(
                 val,
                 self.eval_steps,
-                draft2020_max_eval_steps,
+                self.step_limit.val,
               ) {
               Ok(vk) => found = enum_set.contains(vk)
-              Err(_) =>
+              Err(_) => {
+                self.eval_steps.val = self.step_limit.val
                 return Err(
                   EvaluationLimit(
-                    "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+                    "maximum Draft 2020-12 evaluation step budget (\{self.step_limit.val}) exceeded",
                   ),
                 )
+              }
             }
           None =>
             for candidate in allowed {
@@ -1634,19 +1857,21 @@ fn Draft202012Validator::eval_schema_object(
                   val,
                   candidate,
                   self.eval_steps,
-                  draft2020_max_eval_steps,
+                  self.step_limit.val,
                 ) {
                 Ok(true) => {
                   found = true
                   break
                 }
                 Ok(false) => ()
-                Err(_) =>
+                Err(_) => {
+                  self.eval_steps.val = self.step_limit.val
                   return Err(
                     EvaluationLimit(
-                      "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+                      "maximum Draft 2020-12 evaluation step budget (\{self.step_limit.val}) exceeded",
                     ),
                   )
+                }
               }
             }
         }
@@ -1880,7 +2105,7 @@ fn Draft202012Validator::eval_schema_object(
                 json_canonical_key_budgeted(
                   arr[i],
                   self.eval_steps,
-                  draft2020_max_eval_steps,
+                  self.step_limit.val,
                 ) {
                 Ok(key) =>
                   if seen_keys.contains(key) {
@@ -1888,12 +2113,14 @@ fn Draft202012Validator::eval_schema_object(
                   } else {
                     seen_keys[key] = true
                   }
-                Err(_) =>
+                Err(_) => {
+                  self.eval_steps.val = self.step_limit.val
                   return Err(
                     EvaluationLimit(
-                      "maximum Draft 2020-12 evaluation step budget (\{draft2020_max_eval_steps}) exceeded",
+                      "maximum Draft 2020-12 evaluation step budget (\{self.step_limit.val}) exceeded",
                     ),
                   )
+                }
               }
             }
             if has_dup {

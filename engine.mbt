@@ -779,12 +779,124 @@ fn CompiledGrammar::matches_checked(
 }
 
 ///|
-/// Verify that every compiled rule in this grammar (not just `root`) can expand within
-/// `max_active_stacks` with safe headroom for enclosing container delimiters (`ws`, `]`, `}`).
+/// Compute the union of two sorted normalized `CharRange` arrays.
+fn merge_first_ranges(
+  a : Array[CharRange],
+  b : Array[CharRange],
+) -> Array[CharRange] {
+  if a.length() == 0 {
+    return b
+  }
+  if b.length() == 0 {
+    return a
+  }
+  let raw : Array[CharRange] = Array(capacity=a.length() + b.length())
+  for r in a {
+    raw.push(r)
+  }
+  for r in b {
+    raw.push(r)
+  }
+  normalize_ranges(raw)
+}
+
+///|
+/// Compute the maximum sum of `alt_peaks[i]` over all alternatives `i` whose
+/// `FIRST` sets share at least one Unicode code point (sweep-line over range
+/// endpoints, plus any nullable alternatives whose peak can coexist).
+fn max_overlapping_alt_peak(
+  alt_firsts : Array[Array[CharRange]],
+  alt_peaks : Array[Int32],
+  safe_cap : Int32,
+) -> Int32 {
+  let events : Array[(Int32, Int32)] = []
+  for i = 0; i < alt_peaks.length(); i = i + 1 {
+    let p = alt_peaks[i]
+    if p <= 0 {
+      continue
+    }
+    for r in alt_firsts[i] {
+      events.push((r.start, p))
+      if r.end < 0x10FFFF {
+        events.push((r.end + 1, -p))
+      }
+    }
+  }
+  if events.length() == 0 {
+    return 1
+  }
+  events.sort_by(fn(a, b) {
+    if a.0 != b.0 {
+      a.0.compare(b.0)
+    } else {
+      a.1.compare(b.1)
+    }
+  })
+  let mut cur : Int32 = 0
+  let mut best : Int32 = 1
+  let mut idx = 0
+  while idx < events.length() {
+    let pos = events[idx].0
+    while idx < events.length() && events[idx].0 == pos {
+      cur += events[idx].1
+      idx += 1
+    }
+    if cur > best {
+      best = cur
+      if best > safe_cap {
+        return safe_cap + 1
+      }
+    }
+  }
+  best
+}
+
+///|
+/// Verify that every compiled rule, nullable suffix expansion, and shared-prefix
+/// alternative composition in this grammar can expand within `max_active_stacks`
+/// with safe headroom for enclosing container delimiters (`ws`, `]`, `}`).
 fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
-  let scratch = ExpandScratch::new()
+  let num_rules = self.rules.length()
   let safe_cap = max_active_stacks - 64
-  for rule_id = 0; rule_id < self.rules.length(); rule_id = rule_id + 1 {
+  // 1. Fixed-point nullability for all rules.
+  let nullable : FixedArray[Bool] = FixedArray::make(num_rules, false)
+  let mut changed = true
+  while changed {
+    changed = false
+    for r = 0; r < num_rules; r = r + 1 {
+      if nullable[r] {
+        continue
+      }
+      let alts = self.rules[r].alts
+      for alt in alts {
+        let mut alt_null = true
+        for elem in alt {
+          match elem {
+            CharRanges(_) => {
+              alt_null = false
+              break
+            }
+            RuleRef(t) =>
+              if !nullable[t] {
+                alt_null = false
+                break
+              }
+          }
+        }
+        if alt_null {
+          nullable[r] = true
+          changed = true
+          break
+        }
+      }
+    }
+  }
+  // 2. Exact `expand_work` check on every rule entry AND every nullable-`RuleRef`
+  //    suffix position (catching ambiguous regex repetitions like `(?:(?:a0|...|a99)?){21}`
+  //    that only trigger after a leading literal delimiter such as `"`).
+  let scratch = ExpandScratch::new()
+  let direct_stacks : FixedArray[Int32] = FixedArray::make(num_rules, 1)
+  for rule_id = 0; rule_id < num_rules; rule_id = rule_id + 1 {
     scratch.work.clear()
     let alts = self.rules[rule_id].alts
     for alt_i = 0; alt_i < alts.length(); alt_i = alt_i + 1 {
@@ -797,6 +909,140 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
     let stacks = expand_work(self, scratch)
     if scratch.overflowed || stacks.length() > safe_cap {
       return true
+    }
+    let mut non_empty : Int32 = 0
+    for st in stacks {
+      if st.length() > 0 {
+        non_empty += 1
+      }
+    }
+    direct_stacks[rule_id] = if non_empty > 1 { non_empty } else { 1 }
+    for alt_i = 0; alt_i < alts.length(); alt_i = alt_i + 1 {
+      let alt = alts[alt_i]
+      let alen = alt.length()
+      for elem_i = 1; elem_i + 1 < alen; elem_i = elem_i + 1 {
+        match alt[elem_i] {
+          RuleRef(t) if nullable[t] => {
+            scratch.work.clear()
+            scratch.work.push([{ rule_id, alt_idx: alt_i, elem_idx: elem_i, }])
+            let sub_stacks = expand_work(self, scratch)
+            if scratch.overflowed || sub_stacks.length() > safe_cap {
+              return true
+            }
+            let mut sub_non_empty : Int32 = 0
+            for st in sub_stacks {
+              if st.length() > 0 {
+                sub_non_empty += 1
+              }
+            }
+            if sub_non_empty > direct_stacks[rule_id] {
+              direct_stacks[rule_id] = sub_non_empty
+            }
+          }
+          _ => ()
+        }
+      }
+    }
+  }
+  // 3. Fixed-point `FIRST` sets for all rules.
+  let first_sets : Array[Array[CharRange]] = Array::make(num_rules, [])
+  let mut first_changed = true
+  let mut first_iters = 0
+  while first_changed && first_iters < 64 {
+    first_changed = false
+    first_iters += 1
+    for r = 0; r < num_rules; r = r + 1 {
+      let mut acc = first_sets[r]
+      for alt in self.rules[r].alts {
+        for elem in alt {
+          match elem {
+            CharRanges(rs) => {
+              acc = merge_first_ranges(acc, rs)
+              break
+            }
+            RuleRef(t) => {
+              acc = merge_first_ranges(acc, first_sets[t])
+              if !nullable[t] {
+                break
+              }
+            }
+          }
+        }
+      }
+      if acc != first_sets[r] {
+        first_sets[r] = acc
+        first_changed = true
+      }
+    }
+  }
+  // 4. Fixed-point worst-case simultaneous peak stack bound across shared-prefix
+  //    alternatives (catching composed `anyOf` over independently expandable rules
+  //    such as two 2,048-enum arrays sharing leading `[` or objects sharing `{`).
+  let peak : FixedArray[Int32] = FixedArray::make(num_rules, 1)
+  for r = 0; r < num_rules; r = r + 1 {
+    peak[r] = direct_stacks[r]
+  }
+  let mut peak_changed = true
+  let mut peak_iters = 0
+  while peak_changed && peak_iters < 64 {
+    peak_changed = false
+    peak_iters += 1
+    for r = 0; r < num_rules; r = r + 1 {
+      let alts = self.rules[r].alts
+      let alt_count = alts.length()
+      if alt_count == 0 {
+        continue
+      }
+      let alt_firsts : Array[Array[CharRange]] = Array(capacity=alt_count)
+      let alt_peaks : Array[Int32] = Array(capacity=alt_count)
+      let mut max_single_alt : Int32 = peak[r]
+      for alt in alts {
+        let mut a_first : Array[CharRange] = []
+        let mut a_null = true
+        let mut a_peak : Int32 = 1
+        for elem in alt {
+          match elem {
+            CharRanges(rs) =>
+              if a_null {
+                a_first = merge_first_ranges(a_first, rs)
+                a_null = false
+              }
+            RuleRef(t) => {
+              if a_null {
+                a_first = merge_first_ranges(a_first, first_sets[t])
+                if !nullable[t] {
+                  a_null = false
+                }
+              }
+              if peak[t] > a_peak {
+                a_peak = peak[t]
+              }
+            }
+          }
+        }
+        if a_peak > max_single_alt {
+          max_single_alt = a_peak
+        }
+        alt_firsts.push(a_first)
+        alt_peaks.push(a_peak)
+      }
+      let composed_peak = if alt_count > 1 {
+        let ov = max_overlapping_alt_peak(alt_firsts, alt_peaks, safe_cap)
+        if ov > max_single_alt {
+          ov
+        } else {
+          max_single_alt
+        }
+      } else {
+        max_single_alt
+      }
+      if composed_peak > safe_cap {
+        return true
+      }
+      if composed_peak > peak[r] {
+        peak[r] = composed_peak
+        peak_changed = true
+      }
     }
   }
   false
