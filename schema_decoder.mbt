@@ -30,7 +30,7 @@ struct SchemaDecoder {
   mode : DecoderMode
   validator : Draft202012Validator
   mut gbnf_state : GrammarState
-  mut inc_json : IncJsonState?
+  inc_json : IncJsonState?
   raw_buf : Array[Char]
   domain_gbnf_text : String?
   has_dynamic_ref : Bool
@@ -577,15 +577,15 @@ fn resolve_must_hold_schemas(
               match obj.get("patternProperties") {
                 Some(Object(pat_map)) =>
                   for pat, pat_schema in pat_map {
-                    match ecma_regex_matches(pat, k) {
-                      Ok(true) => {
+                    match validator.eval_regex(pat, k) {
+                      EcmaMatched => {
                         matched = true
                         next_seeds.push((pat_schema, base_uri))
                       }
-                      Err(_) =>
+                      EcmaSyntaxError(_) | EcmaBudgetExceeded(_) =>
                         // Do not misclassify regex errors/exhaustion as unmatched for additionalProperties.
                         matched = true
-                      Ok(false) => ()
+                      EcmaNoMatch => ()
                     }
                   }
                 _ => ()
@@ -692,7 +692,7 @@ fn SchemaDecoder::check_events(
                   Some(max_props_json) => {
                     match
                       compare_count_with_json_num(
-                        existing_keys.length() + 1,
+                        existing_keys.length(),
                         max_props_json,
                       ) {
                       Some(cmp) if cmp > 0 =>
@@ -776,7 +776,7 @@ fn SchemaDecoder::check_events(
                 match obj.get("patternProperties") {
                   Some(Object(pat_map)) =>
                     for pat, pat_schema in pat_map {
-                      match ecma_regex_eval(pat, key) {
+                      match self.validator.eval_regex(pat, key) {
                         EcmaMatched => {
                           matched = true
                           match pat_schema {
@@ -1423,29 +1423,44 @@ fn SchemaDecoder::can_accept_str_inc_only(
   s : String,
 ) -> Bool {
   let inc = match self.inc_json {
-    Some(st) => st.clone()
+    Some(st) => st
     None => return false
   }
+  let cp = inc.begin_tx()
+  let mut ok = true
   for c in s {
     match self.check_pre_char_pruning(inc, c) {
       Ok(_) => ()
-      Err(_) => return false
+      Err(_) => {
+        ok = false
+        break
+      }
     }
     match inc.accept_char(c) {
-      Err(_) => return false
+      Err(_) => {
+        ok = false
+        break
+      }
       Ok(events) => {
         match self.check_events(events) {
           Ok(_) => ()
-          Err(_) => return false
+          Err(_) => {
+            ok = false
+            break
+          }
         }
         match self.check_post_char_pruning(inc) {
           Ok(_) => ()
-          Err(_) => return false
+          Err(_) => {
+            ok = false
+            break
+          }
         }
       }
     }
   }
-  true
+  inc.rollback_tx(cp)
+  ok
 }
 
 ///|
@@ -1474,38 +1489,43 @@ pub fn SchemaDecoder::accept_char(self : SchemaDecoder, c : Char) -> Bool {
         self.last_err = Some("rejected by Layer 2 JSON domain grammar")
         return false
       }
-      let inc_next = match self.inc_json {
-        Some(inc) => inc.clone()
+      let inc = match self.inc_json {
+        Some(st) => st
         None => return false
       }
-      match self.check_pre_char_pruning(inc_next, c) {
+      let cp = inc.begin_tx()
+      match self.check_pre_char_pruning(inc, c) {
         Ok(_) => ()
         Err(reason) => {
+          inc.rollback_tx(cp)
           self.last_err = Some(reason)
           return false
         }
       }
-      match inc_next.accept_char(c) {
+      match inc.accept_char(c) {
         Err(msg) => {
+          inc.rollback_tx(cp)
           self.last_err = Some("JSON syntax error: \{msg}")
           false
         }
         Ok(events) =>
           match self.check_events(events) {
             Ok(_) =>
-              match self.check_post_char_pruning(inc_next) {
+              match self.check_post_char_pruning(inc) {
                 Ok(_) => {
+                  inc.commit_tx(cp)
                   self.gbnf_state = gbnf_next
-                  self.inc_json = Some(inc_next)
                   self.last_err = None
                   true
                 }
                 Err(reason) => {
+                  inc.rollback_tx(cp)
                   self.last_err = Some(reason)
                   false
                 }
               }
             Err(reason) => {
+              inc.rollback_tx(cp)
               self.last_err = Some(reason)
               false
             }
@@ -1582,20 +1602,23 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
         self.last_err = Some("rejected by Layer 2 JSON domain grammar")
         return false
       }
-      let inc_next = match self.inc_json {
-        Some(inc) => inc.clone()
+      let inc = match self.inc_json {
+        Some(st) => st
         None => return false
       }
+      let cp = inc.begin_tx()
       for c in s {
-        match self.check_pre_char_pruning(inc_next, c) {
+        match self.check_pre_char_pruning(inc, c) {
           Ok(_) => ()
           Err(reason) => {
+            inc.rollback_tx(cp)
             self.last_err = Some(reason)
             return false
           }
         }
-        match inc_next.accept_char(c) {
+        match inc.accept_char(c) {
           Err(msg) => {
+            inc.rollback_tx(cp)
             self.last_err = Some("JSON syntax error: \{msg}")
             return false
           }
@@ -1603,13 +1626,15 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
             match self.check_events(events) {
               Ok(_) => ()
               Err(reason) => {
+                inc.rollback_tx(cp)
                 self.last_err = Some(reason)
                 return false
               }
             }
-            match self.check_post_char_pruning(inc_next) {
+            match self.check_post_char_pruning(inc) {
               Ok(_) => ()
               Err(reason) => {
+                inc.rollback_tx(cp)
                 self.last_err = Some(reason)
                 return false
               }
@@ -1617,8 +1642,8 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
           }
         }
       }
+      inc.commit_tx(cp)
       self.gbnf_state = gbnf_next
-      self.inc_json = Some(inc_next)
       self.last_err = None
       true
     }
@@ -1645,21 +1670,24 @@ pub fn SchemaDecoder::can_accept_codepoint(
         None => return false
       }
       let inc = match self.inc_json {
-        Some(st) => st.clone()
+        Some(st) => st
         None => return false
       }
-      match self.check_pre_char_pruning(inc, c) {
-        Ok(_) => ()
-        Err(_) => return false
-      }
-      match inc.accept_char(c) {
+      let tx = inc.begin_tx()
+      let ok = match self.check_pre_char_pruning(inc, c) {
         Err(_) => false
-        Ok(events) =>
-          match self.check_events(events) {
-            Ok(_) => self.check_post_char_pruning(inc) is Ok(_)
+        Ok(_) =>
+          match inc.accept_char(c) {
             Err(_) => false
+            Ok(events) =>
+              match self.check_events(events) {
+                Ok(_) => self.check_post_char_pruning(inc) is Ok(_)
+                Err(_) => false
+              }
           }
       }
+      inc.rollback_tx(tx)
+      ok
     }
   }
 }

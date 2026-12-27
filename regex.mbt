@@ -794,27 +794,39 @@ fn RegexParser::parse_alt(self : RegexParser) -> Result[RNode, RegexError] {
 
 ///|
 fn rnode_is_nullable(node : RNode) -> Bool {
-  match node {
-    REmpty => true
-    RLit(_) | RClass(_) | RStartAnchor | REndAnchor => false
-    RSeq(items) => {
-      for item in items {
-        if !rnode_is_nullable(item) {
-          return false
+  // Flatten RSeq chains iteratively so long flat regexes never overflow the call stack.
+  let stack : Array[RNode] = [node]
+  while stack.length() > 0 {
+    match stack.pop() {
+      None => break
+      Some(cur) =>
+        match cur {
+          REmpty => ()
+          RLit(_) | RClass(_) | RStartAnchor | REndAnchor => return false
+          RSeq(items) =>
+            for i = items.length() - 1; i >= 0; i = i - 1 {
+              stack.push(items[i])
+            }
+          RAlt(branches) => {
+            let mut any_null = false
+            for b in branches {
+              if rnode_is_nullable(b) {
+                any_null = true
+                break
+              }
+            }
+            if !any_null {
+              return false
+            }
+          }
+          RRepeat(inner, min_v, _) =>
+            if min_v > 0 && !rnode_is_nullable(inner) {
+              return false
+            }
         }
-      }
-      true
     }
-    RAlt(branches) => {
-      for b in branches {
-        if rnode_is_nullable(b) {
-          return true
-        }
-      }
-      false
-    }
-    RRepeat(inner, min_v, _) => min_v == 0 || rnode_is_nullable(inner)
   }
+  true
 }
 
 ///|
@@ -1612,8 +1624,25 @@ fn encode_rnode(node : RNode, json_string : Bool) -> Expr {
       }
     RStartAnchor | REndAnchor => Literal([])
     RSeq(items) => {
+      // Iteratively flatten nested binary RSeq trees produced by `resolve_anchors`
+      // so long flat regex patterns (e.g. 12,000 literals) encode in O(1) call stack.
+      let flat_nodes : Array[RNode] = []
+      let work : Array[RNode] = []
+      for i = items.length() - 1; i >= 0; i = i - 1 {
+        work.push(items[i])
+      }
+      while work.length() > 0 {
+        match work.pop() {
+          None => break
+          Some(RSeq(sub)) =>
+            for i = sub.length() - 1; i >= 0; i = i - 1 {
+              work.push(sub[i])
+            }
+          Some(other) => flat_nodes.push(other)
+        }
+      }
       let exprs : Array[Expr] = []
-      for item in items {
+      for item in flat_nodes {
         exprs.push(encode_rnode(item, json_string))
       }
       simplify_expr(Seq(exprs))

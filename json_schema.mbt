@@ -1670,6 +1670,13 @@ fn SchemaCompiler::compile_array(
   match max_items {
     Some(hi) if hi < min_items =>
       return self.contradiction("maxItems cannot be smaller than minItems")
+    Some(0) => {
+      // An array with `maxItems: 0` (and `minItems: 0`) accepts only `[]`; avoid
+      // compiling unused item/value productions that would become unreachable rules.
+      let rule_name = self.fresh_name(name_hint)
+      let _ = self.add_rule(rule_name, "\"[\" ws \"]\" ws")
+      return Ok(rule_name)
+    }
     _ => ()
   }
   let item_expr = match obj.get("items") {
@@ -2142,8 +2149,12 @@ fn validate_json_against_schema(
       ),
     )
   }
-  if depth > 128 {
-    return Err(UnsupportedSchema("schema nesting too deep"))
+  if depth >= max_schema_compile_depth {
+    return Err(
+      UnsupportedSchema(
+        "maximum Layer 1 schema nesting depth (\{max_schema_compile_depth}) exceeded",
+      ),
+    )
   }
   let m = match schema {
     True => return Ok(true)
@@ -2614,6 +2625,7 @@ fn validate_candidate_against_merged(
   type_mask : Int32,
   lo_bound : NumBound?,
   hi_bound : NumBound?,
+  start_depth : Int32,
   work_steps : Ref[Int32],
 ) -> Result[Bool, SchemaError] {
   if !json_type_matches_mask(cand, type_mask) {
@@ -2648,7 +2660,7 @@ fn validate_candidate_against_merged(
     check_doc,
     root_doc,
     Map([]),
-    0,
+    start_depth,
     work_steps,
   )
 }
@@ -3227,6 +3239,7 @@ fn SchemaCompiler::compile_allof(
           type_mask,
           lo_bound,
           hi_bound,
+          self.depth,
           self.work_steps,
         ) {
         Ok(true) => {
@@ -3378,7 +3391,7 @@ fn SchemaCompiler::compile_object_or_type(
             Json::object(obj),
             self.root_doc,
             visiting,
-            0,
+            self.depth,
             self.work_steps,
           ) {
           Ok(true) => ()
@@ -3413,7 +3426,7 @@ fn SchemaCompiler::compile_object_or_type(
               Json::object(obj),
               self.root_doc,
               visiting,
-              0,
+              self.depth,
               self.work_steps,
             ) {
             Ok(true) =>

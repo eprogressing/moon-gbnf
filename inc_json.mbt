@@ -417,6 +417,29 @@ priv enum TokenMode {
 }
 
 ///|
+/// Reversible single-step undo operations recorded during internal `SchemaDecoder`
+/// transactions (`begin_tx` / `commit_tx` / `rollback_tx`), eliminating O(N^2) container
+/// prefix cloning during character-by-character and token-by-token Layer 2 decoding.
+priv enum IncUndoOp {
+  PopStack
+  PushStack(ContainerFrame)
+  SetFrame(Int32, ContainerFrame)
+  PopKeyOrder(Int32, String)
+  RestoreProp(Int32, String, Json?)
+  PopArrItem(Int32)
+  TruncateBuf(Array[Char], Int32)
+}
+
+///|
+priv struct IncCheckpoint {
+  phase : RootPhase
+  token_mode : TokenMode
+  root_value : Json?
+  in_error : Bool
+  ops_len : Int32
+}
+
+///|
 /// Cloneable, zero-FFI character-by-character incremental JSON parser.
 ///
 /// Tracks partial JSON structure, active container paths, duplicate keys, and exact
@@ -429,6 +452,7 @@ struct IncJsonState {
   mut root_value : Json?
   mut in_error : Bool
   snapshot_events : Bool
+  mut undo_ops : Array[IncUndoOp]?
 }
 
 ///|
@@ -441,6 +465,7 @@ pub fn IncJsonState::new() -> IncJsonState {
     root_value: None,
     in_error: false,
     snapshot_events: true,
+    undo_ops: None,
   }
 }
 
@@ -455,7 +480,108 @@ fn IncJsonState::new_internal() -> IncJsonState {
     root_value: None,
     in_error: false,
     snapshot_events: false,
+    undo_ops: None,
   }
+}
+
+///|
+fn IncJsonState::record_undo(self : IncJsonState, op : IncUndoOp) -> Unit {
+  match self.undo_ops {
+    Some(ops) => ops.push(op)
+    None => ()
+  }
+}
+
+///|
+fn IncJsonState::push_buf_char(
+  self : IncJsonState,
+  buf : Array[Char],
+  c : Char,
+) -> Unit {
+  match self.undo_ops {
+    Some(ops) => ops.push(TruncateBuf(buf, buf.length()))
+    None => ()
+  }
+  buf.push(c)
+}
+
+///|
+fn IncJsonState::begin_tx(self : IncJsonState) -> IncCheckpoint {
+  let ops_len = match self.undo_ops {
+    Some(ops) => ops.length()
+    None => {
+      self.undo_ops = Some([])
+      0
+    }
+  }
+  {
+    phase: self.phase,
+    token_mode: self.token_mode,
+    root_value: self.root_value,
+    in_error: self.in_error,
+    ops_len,
+  }
+}
+
+///|
+fn IncJsonState::commit_tx(self : IncJsonState, cp : IncCheckpoint) -> Unit {
+  if cp.ops_len == 0 {
+    self.undo_ops = None
+  }
+}
+
+///|
+fn IncJsonState::rollback_tx(self : IncJsonState, cp : IncCheckpoint) -> Unit {
+  match self.undo_ops {
+    Some(ops) => {
+      while ops.length() > cp.ops_len {
+        match ops.pop() {
+          None => break
+          Some(PopStack) => {
+            let _ = self.stack.pop()
+          }
+          Some(PushStack(frame)) => self.stack.push(frame)
+          Some(SetFrame(idx, old_frame)) => self.stack[idx] = old_frame
+          Some(PopKeyOrder(idx, k)) =>
+            match self.stack[idx] {
+              ObjFrame(_, key_order, seen_keys, _, _) => {
+                let _ = key_order.pop()
+                seen_keys.remove(k)
+              }
+              _ => ()
+            }
+          Some(RestoreProp(idx, k, prev_v)) =>
+            match self.stack[idx] {
+              ObjFrame(props, _, _, _, _) =>
+                match prev_v {
+                  Some(v) => props[k] = v
+                  None => props.remove(k)
+                }
+              _ => ()
+            }
+          Some(PopArrItem(idx)) =>
+            match self.stack[idx] {
+              ArrFrame(items, _) => {
+                let _ = items.pop()
+              }
+              _ => ()
+            }
+          Some(TruncateBuf(buf, old_len)) =>
+            while buf.length() > old_len {
+              let _ = buf.pop()
+            }
+        }
+      }
+      if cp.ops_len == 0 {
+        self.undo_ops = None
+      }
+    }
+    None => ()
+  }
+  self.phase = cp.phase
+  self.token_mode = cp.token_mode
+  self.root_value = cp.root_value
+  self.in_error = cp.in_error
 }
 
 ///|
@@ -466,6 +592,7 @@ pub fn IncJsonState::reset(self : IncJsonState) -> Unit {
   self.token_mode = TokenNone
   self.root_value = None
   self.in_error = false
+  self.undo_ops = None
 }
 
 ///|
@@ -632,6 +759,7 @@ pub fn IncJsonState::clone(self : IncJsonState) -> IncJsonState {
     root_value: root_copy,
     in_error: self.in_error,
     snapshot_events: self.snapshot_events,
+    undo_ops: None,
   }
 }
 
@@ -749,6 +877,8 @@ fn IncJsonState::deliver_value(
   let parent_path = container_path_at(self.stack, top_idx)
   match self.stack[top_idx] {
     ObjFrame(props, key_order, seen_keys, Some(k), ObjExpectValue) => {
+      self.record_undo(RestoreProp(top_idx, k, props.get(k)))
+      self.record_undo(SetFrame(top_idx, self.stack[top_idx]))
       props[k] = val
       self.stack[top_idx] = ObjFrame(
         props,
@@ -777,6 +907,8 @@ fn IncJsonState::deliver_value(
     }
     ArrFrame(items, ArrExpectValueOrClose) | ArrFrame(items, ArrExpectValue) => {
       let item_idx = items.length()
+      self.record_undo(PopArrItem(top_idx))
+      self.record_undo(SetFrame(top_idx, self.stack[top_idx]))
       items.push(val)
       self.stack[top_idx] = ArrFrame(items, ArrExpectCommaOrClose)
       events.push(
@@ -809,10 +941,12 @@ fn IncJsonState::start_value(
 ) -> Result[Unit, String] {
   match c {
     '{' => {
+      self.record_undo(PopStack)
       self.stack.push(ObjFrame(Map([]), [], Map([]), None, ObjExpectKeyOrClose))
       Ok(())
     }
     '[' => {
+      self.record_undo(PopStack)
       self.stack.push(ArrFrame([], ArrExpectValueOrClose))
       Ok(())
     }
@@ -884,6 +1018,7 @@ fn IncJsonState::step_structural(
             ObjExpectKeyOrClose =>
               if c == '}' {
                 let obj_path = container_path_at(self.stack, top_idx)
+                self.record_undo(PushStack(self.stack[top_idx]))
                 let _ = self.stack.pop()
                 let obj_json = Json::object(props)
                 events.push(
@@ -912,6 +1047,7 @@ fn IncJsonState::step_structural(
               }
             ObjExpectColon =>
               if c == ':' {
+                self.record_undo(SetFrame(top_idx, self.stack[top_idx]))
                 self.stack[top_idx] = ObjFrame(
                   props,
                   key_order,
@@ -926,6 +1062,7 @@ fn IncJsonState::step_structural(
             ObjExpectValue => self.start_value(c)
             ObjExpectCommaOrClose =>
               if c == ',' {
+                self.record_undo(SetFrame(top_idx, self.stack[top_idx]))
                 self.stack[top_idx] = ObjFrame(
                   props,
                   key_order,
@@ -936,6 +1073,7 @@ fn IncJsonState::step_structural(
                 Ok(())
               } else if c == '}' {
                 let obj_path = container_path_at(self.stack, top_idx)
+                self.record_undo(PushStack(self.stack[top_idx]))
                 let _ = self.stack.pop()
                 let obj_json = Json::object(props)
                 events.push(
@@ -958,6 +1096,7 @@ fn IncJsonState::step_structural(
             ArrExpectValueOrClose =>
               if c == ']' {
                 let arr_path = container_path_at(self.stack, top_idx)
+                self.record_undo(PushStack(self.stack[top_idx]))
                 let _ = self.stack.pop()
                 let arr_json = Json::array(items)
                 events.push(
@@ -977,10 +1116,12 @@ fn IncJsonState::step_structural(
             ArrExpectValue => self.start_value(c)
             ArrExpectCommaOrClose =>
               if c == ',' {
+                self.record_undo(SetFrame(top_idx, self.stack[top_idx]))
                 self.stack[top_idx] = ArrFrame(items, ArrExpectValue)
                 Ok(())
               } else if c == ']' {
                 let arr_path = container_path_at(self.stack, top_idx)
+                self.record_undo(PushStack(self.stack[top_idx]))
                 let _ = self.stack.pop()
                 let arr_json = Json::array(items)
                 events.push(
@@ -1046,12 +1187,18 @@ pub fn IncJsonState::accept_char(
               let obj_path = container_path_at(self.stack, top_idx)
               match self.stack[top_idx] {
                 ObjFrame(props, key_order, seen_keys, _, _) => {
-                  let existing = clone_strings(key_order)
                   let is_dup = seen_keys.contains(decoded)
+                  let existing = if self.snapshot_events {
+                    clone_strings(key_order)
+                  } else {
+                    key_order
+                  }
                   if !is_dup {
+                    self.record_undo(PopKeyOrder(top_idx, decoded))
                     seen_keys[decoded] = true
                     key_order.push(decoded)
                   }
+                  self.record_undo(SetFrame(top_idx, self.stack[top_idx]))
                   self.stack[top_idx] = ObjFrame(
                     props,
                     key_order,
@@ -1073,23 +1220,23 @@ pub fn IncJsonState::accept_char(
               }
             }
           } else if c == '\\' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InString(is_key, StrEscape, buf)
             Ok(events)
           } else {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             Ok(events)
           }
         }
         StrEscape =>
           match c {
             '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' => {
-              buf.push(c)
+              self.push_buf_char(buf, c)
               self.token_mode = InString(is_key, StrNormal, buf)
               Ok(events)
             }
             'u' => {
-              buf.push(c)
+              self.push_buf_char(buf, c)
               self.token_mode = InString(is_key, StrUnicode(0), buf)
               Ok(events)
             }
@@ -1098,7 +1245,7 @@ pub fn IncJsonState::accept_char(
           }
         StrUnicode(count) =>
           if is_ascii_hex(c) {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             if count + 1 < 4 {
               self.token_mode = InString(is_key, StrUnicode(count + 1), buf)
             } else {
@@ -1115,11 +1262,11 @@ pub fn IncJsonState::accept_char(
       match num_state {
         NumAfterMinus =>
           if c == '0' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InNumber(NumZero, buf)
             Ok(events)
           } else if c >= '1' && c <= '9' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InNumber(NumIntDigits, buf)
             Ok(events)
           } else {
@@ -1127,11 +1274,11 @@ pub fn IncJsonState::accept_char(
           }
         NumZero =>
           if c == '.' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InNumber(NumAfterDot, buf)
             Ok(events)
           } else if c == 'e' || c == 'E' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InNumber(NumAfterExp, buf)
             Ok(events)
           } else if is_number_delimiter(c) {
@@ -1155,14 +1302,14 @@ pub fn IncJsonState::accept_char(
           }
         NumIntDigits =>
           if c >= '0' && c <= '9' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             Ok(events)
           } else if c == '.' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InNumber(NumAfterDot, buf)
             Ok(events)
           } else if c == 'e' || c == 'E' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InNumber(NumAfterExp, buf)
             Ok(events)
           } else if is_number_delimiter(c) {
@@ -1184,7 +1331,7 @@ pub fn IncJsonState::accept_char(
           }
         NumAfterDot =>
           if c >= '0' && c <= '9' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InNumber(NumFracDigits, buf)
             Ok(events)
           } else {
@@ -1194,10 +1341,10 @@ pub fn IncJsonState::accept_char(
           }
         NumFracDigits =>
           if c >= '0' && c <= '9' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             Ok(events)
           } else if c == 'e' || c == 'E' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InNumber(NumAfterExp, buf)
             Ok(events)
           } else if is_number_delimiter(c) {
@@ -1219,11 +1366,11 @@ pub fn IncJsonState::accept_char(
           }
         NumAfterExp =>
           if c == '+' || c == '-' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InNumber(NumAfterExpSign, buf)
             Ok(events)
           } else if c >= '0' && c <= '9' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InNumber(NumExpDigits, buf)
             Ok(events)
           } else {
@@ -1233,7 +1380,7 @@ pub fn IncJsonState::accept_char(
           }
         NumAfterExpSign =>
           if c >= '0' && c <= '9' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             self.token_mode = InNumber(NumExpDigits, buf)
             Ok(events)
           } else {
@@ -1243,7 +1390,7 @@ pub fn IncJsonState::accept_char(
           }
         NumExpDigits =>
           if c >= '0' && c <= '9' {
-            buf.push(c)
+            self.push_buf_char(buf, c)
             Ok(events)
           } else if is_number_delimiter(c) {
             self.token_mode = TokenNone
@@ -1369,7 +1516,8 @@ pub fn IncJsonState::current_root_json(self : IncJsonState) -> Json? {
   match self.phase {
     RootDone =>
       match self.root_value {
-        Some(v) => Some(clone_json_deep(v))
+        Some(v) =>
+          Some(if self.snapshot_events { clone_json_deep(v) } else { v })
         None => None
       }
     RootActive =>

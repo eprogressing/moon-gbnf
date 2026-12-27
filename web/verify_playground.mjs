@@ -544,6 +544,41 @@ async function runSuiteA(bridge) {
   );
   assert.equal(charBad.accepted, false);
 
+  // Regression R7: flat 12,000-char regex, oneOf fanout DAG step budget, and 10,000-element incremental Layer 2 bridge
+  const flatRegex12k = JSON.stringify({
+    type: "string",
+    pattern: "^" + "a".repeat(12000) + "$",
+  });
+  const flatRegexRes = JSON.parse(bridge.compile_schema_playground(flatRegex12k));
+  assert.equal(flatRegexRes.ok, true);
+
+  const fanDefs = { d0: { type: "integer" } };
+  for (let i = 1; i <= 9; i += 1) {
+    const r = { $ref: `#/$defs/d${i - 1}` };
+    fanDefs[`d${i}`] = { allOf: [r, r, r, r, r, r] };
+  }
+  const fanOneOfRes = JSON.parse(
+    bridge.compile_schema_playground(
+      JSON.stringify({ $defs: fanDefs, oneOf: [{ $ref: "#/$defs/d9" }, { type: "string" }] }),
+    ),
+  );
+  assert.equal(fanOneOfRes.ok, false);
+  assert.equal(fanOneOfRes.layer2_supported, true);
+  assert.ok(fanOneOfRes.errors[0].message.includes("step budget"));
+
+  const bigArrText = "[" + "0,".repeat(9999) + "0]";
+  const bigArrStep = JSON.parse(
+    bridge.step_decode_playground(
+      '{"type":"array","items":true}',
+      "schema_layer2",
+      bigArrText,
+      '["<eos>"]',
+    ),
+  );
+  assert.equal(bigArrStep.ok, true);
+  assert.equal(bigArrStep.accepted, true);
+  assert.equal(bigArrStep.is_complete, true);
+
   // Regression R5: EvaluationLimit in Playground step_decode_playground populates eos_block_reason & layer2_error
   const selfRefStep = JSON.parse(
     bridge.step_decode_playground('{"$ref":"#"}', "schema", "1", '["<eos>"]'),

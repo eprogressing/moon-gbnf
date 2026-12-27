@@ -79,11 +79,20 @@ fn resolve_schema_node(
   node : Json,
   root_doc : Json,
   max_depth : Int32,
+  work_steps : Ref[Int32],
 ) -> Result[Json, SchemaError] {
   let mut cur = node
   let visited : Map[String, Bool] = Map([])
   let mut depth = 0
   while depth < max_depth {
+    work_steps.val += 1
+    if work_steps.val > max_schema_compile_steps {
+      return Err(
+        UnsupportedSchema(
+          "maximum Layer 1 schema compilation step budget (\{max_schema_compile_steps}) exceeded",
+        ),
+      )
+    }
     match cur {
       Object(m) =>
         match m.get("$ref") {
@@ -118,8 +127,9 @@ fn resolve_schema_node(
 fn extract_pure_int_interval(
   node : Json,
   root_doc : Json,
+  work_steps : Ref[Int32],
 ) -> Result[(Int64?, Int64?)?, SchemaError] {
-  extract_pure_int_interval_inner(node, root_doc, Map([]), 0)
+  extract_pure_int_interval_inner(node, root_doc, Map([]), 0, work_steps)
 }
 
 ///|
@@ -128,11 +138,20 @@ fn extract_pure_int_interval_inner(
   root_doc : Json,
   visiting : Map[String, Bool],
   depth : Int32,
+  work_steps : Ref[Int32],
 ) -> Result[(Int64?, Int64?)?, SchemaError] {
+  work_steps.val += 1
+  if work_steps.val > max_schema_compile_steps {
+    return Err(
+      UnsupportedSchema(
+        "maximum Layer 1 schema compilation step budget (\{max_schema_compile_steps}) exceeded",
+      ),
+    )
+  }
   if depth > 16 {
     return Ok(None)
   }
-  let resolved = match resolve_schema_node(node, root_doc, 16) {
+  let resolved = match resolve_schema_node(node, root_doc, 16, work_steps) {
     Ok(r) => r
     Err(e) => return Err(e)
   }
@@ -166,6 +185,7 @@ fn extract_pure_int_interval_inner(
         root_doc,
         visiting,
         depth + 1,
+        work_steps,
       )
       visiting.remove(ref_str)
       match sub_res {
@@ -265,7 +285,7 @@ fn extract_finite_values(
   root_doc : Json,
   work_steps : Ref[Int32],
 ) -> Result[Array[Json]?, SchemaError] {
-  let resolved = match resolve_schema_node(node, root_doc, 16) {
+  let resolved = match resolve_schema_node(node, root_doc, 16, work_steps) {
     Ok(r) => r
     Err(e) => return Err(e)
   }
@@ -318,7 +338,7 @@ fn extract_finite_values(
         }
       }
       // Small bounded integer interval (<= 64 values); use BigInt difference to prevent Int64 overflow.
-      match extract_pure_int_interval(resolved, root_doc) {
+      match extract_pure_int_interval(resolved, root_doc, work_steps) {
         Ok(Some((Some(lo), Some(hi)))) =>
           if lo > hi {
             return Ok(Some([]))
@@ -428,45 +448,6 @@ fn SchemaCompiler::try_compile_oneof_finite(
 priv struct IntInterval {
   lo : @bigint.BigInt?
   hi : @bigint.BigInt?
-}
-
-///|
-fn interval_contains_interval(outer : IntInterval, inner : IntInterval) -> Bool {
-  let lo_ok = match (outer.lo, inner.lo) {
-    (None, _) => true
-    (Some(_), None) => false
-    (Some(o), Some(i)) => o <= i
-  }
-  let hi_ok = match (outer.hi, inner.hi) {
-    (None, _) => true
-    (Some(_), None) => false
-    (Some(o), Some(i)) => o >= i
-  }
-  lo_ok && hi_ok
-}
-
-///|
-fn sort_unique_bigint(xs : Array[@bigint.BigInt]) -> Array[@bigint.BigInt] {
-  if xs.length() <= 1 {
-    return xs
-  }
-  let arr = xs.copy()
-  for i = 1; i < arr.length(); i = i + 1 {
-    let key = arr[i]
-    let mut j = i - 1
-    while j >= 0 && arr[j] > key {
-      arr[j + 1] = arr[j]
-      j -= 1
-    }
-    arr[j + 1] = key
-  }
-  let out : Array[@bigint.BigInt] = [arr[0]]
-  for i = 1; i < arr.length(); i = i + 1 {
-    if arr[i] != out[out.length() - 1] {
-      out.push(arr[i])
-    }
-  }
-  out
 }
 
 ///|
@@ -620,7 +601,12 @@ fn SchemaCompiler::try_compile_oneof_int_intervals(
 ) -> Result[String?, SchemaError] {
   let intervals : Array[IntInterval] = []
   for v in variants {
-    let resolved = match resolve_schema_node(v, self.root_doc, 16) {
+    match self.check_work_step() {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    let resolved = match
+      resolve_schema_node(v, self.root_doc, 16, self.work_steps) {
       Ok(r) => r
       Err(e) => return Err(e)
     }
@@ -628,7 +614,7 @@ fn SchemaCompiler::try_compile_oneof_int_intervals(
       False => continue
       _ => ()
     }
-    match extract_pure_int_interval(resolved, self.root_doc) {
+    match extract_pure_int_interval(resolved, self.root_doc, self.work_steps) {
       Err(e) => return Err(e)
       Ok(None) => return Ok(None)
       Ok(Some((lo, hi))) => {
@@ -655,57 +641,58 @@ fn SchemaCompiler::try_compile_oneof_int_intervals(
       ),
     )
   }
-  // Collect finite boundary cut-points in exact BigInt (never overflows at Int64::MAX).
+  // O(M log M) sweep-line exact symmetric-difference (active == 1) in exact BigInt.
   let one = @bigint.BigInt::from_int(1)
-  let cuts_raw : Array[@bigint.BigInt] = []
+  let mut active : Int32 = 0
+  let events : Array[(@bigint.BigInt, Int32)] = []
   for iv in intervals {
     match iv.lo {
-      Some(l) => cuts_raw.push(l)
-      None => ()
+      Some(l) => events.push((l, 1))
+      None => active += 1
     }
     match iv.hi {
-      Some(h) => cuts_raw.push(h + one)
+      Some(h) => events.push((h + one, -1))
       None => ()
     }
   }
-  let cuts = sort_unique_bigint(cuts_raw)
-  // Build elementary disjoint segments partitioning (-inf, +inf).
-  let segments : Array[IntInterval] = []
-  if cuts.length() == 0 {
-    segments.push({ lo: None, hi: None, })
-  } else {
-    segments.push({ lo: None, hi: Some(cuts[0] - one), })
-    for i = 0; i < cuts.length() - 1; i = i + 1 {
-      let seg_lo = cuts[i]
-      let seg_hi = cuts[i + 1] - one
-      if seg_lo <= seg_hi {
-        segments.push({ lo: Some(seg_lo), hi: Some(seg_hi), })
-      }
-    }
-    segments.push({ lo: Some(cuts[cuts.length() - 1]), hi: None, })
-  }
-  // Keep only segments covered by EXACTLY 1 branch.
+  events.sort_by(fn(a, b) { a.0.compare(b.0) })
   let survivors : Array[IntInterval] = []
-  for seg in segments {
-    let mut cover = 0
-    for iv in intervals {
-      if interval_contains_interval(iv, seg) {
-        cover += 1
-      }
-    }
-    if cover == 1 {
-      if survivors.length() > 0 {
-        let prev = survivors[survivors.length() - 1]
-        match (prev.hi, seg.lo) {
-          (Some(ph), Some(sl)) if ph + one == sl => {
-            survivors[survivors.length() - 1] = { lo: prev.lo, hi: seg.hi, }
-            continue
-          }
-          _ => ()
+  let push_survivor = fn(seg_lo : @bigint.BigInt?, seg_hi : @bigint.BigInt?) {
+    if survivors.length() > 0 {
+      let prev = survivors[survivors.length() - 1]
+      match (prev.hi, seg_lo) {
+        (Some(ph), Some(sl)) if ph + one == sl => {
+          survivors[survivors.length() - 1] = { lo: prev.lo, hi: seg_hi, }
+          return
         }
+        _ => ()
       }
-      survivors.push(seg)
     }
+    survivors.push({ lo: seg_lo, hi: seg_hi, })
+  }
+  let mut prev_pos : @bigint.BigInt? = None
+  let mut idx = 0
+  while idx < events.length() {
+    match self.check_work_step() {
+      Ok(_) => ()
+      Err(e) => return Err(e)
+    }
+    let pos = events[idx].0
+    if active == 1 {
+      let seg_hi = pos - one
+      match prev_pos {
+        None => push_survivor(None, Some(seg_hi))
+        Some(lo) => if lo <= seg_hi { push_survivor(Some(lo), Some(seg_hi)) }
+      }
+    }
+    while idx < events.length() && events[idx].0 == pos {
+      active += events[idx].1
+      idx += 1
+    }
+    prev_pos = Some(pos)
+  }
+  if active == 1 {
+    push_survivor(prev_pos, None)
   }
   if survivors.length() == 0 {
     return Err(
@@ -729,16 +716,19 @@ fn SchemaCompiler::try_compile_oneof_int_intervals(
 }
 
 ///|
-/// Infer a sound upper-bound bitmask of JSON value types a schema can possibly match.
+/// Infer a sound upper-bound bitmask of JSON value types a schema can possibly match,
+/// charging every traversal step against the shared Layer 1 compilation step budget.
 fn infer_possible_type_mask(
   node : Json,
   root_doc : Json,
   depth : Int32,
+  work_steps : Ref[Int32],
 ) -> Int32 {
-  if depth > 12 {
+  work_steps.val += 1
+  if work_steps.val > max_schema_compile_steps || depth > 12 {
     return type_bit_all
   }
-  let resolved = match resolve_schema_node(node, root_doc, 16) {
+  let resolved = match resolve_schema_node(node, root_doc, 16, work_steps) {
     Ok(r) => r
     Err(_) => return type_bit_all
   }
@@ -752,7 +742,12 @@ fn infer_possible_type_mask(
           match resolve_json_pointer(root_doc, ref_str) {
             Ok(target) =>
               mask = mask &
-                infer_possible_type_mask(target, root_doc, depth + 1)
+                infer_possible_type_mask(
+                  target,
+                  root_doc,
+                  depth + 1,
+                  work_steps,
+                )
             Err(_) => ()
           }
         _ => ()
@@ -782,7 +777,11 @@ fn infer_possible_type_mask(
       match obj.get("allOf") {
         Some(Array(subs)) =>
           for sub in subs {
-            mask = mask & infer_possible_type_mask(sub, root_doc, depth + 1)
+            if work_steps.val > max_schema_compile_steps {
+              return type_bit_all
+            }
+            mask = mask &
+              infer_possible_type_mask(sub, root_doc, depth + 1, work_steps)
           }
         _ => ()
       }
@@ -790,7 +789,11 @@ fn infer_possible_type_mask(
         Some(Array(subs)) => {
           let mut um : Int32 = 0
           for sub in subs {
-            um = um | infer_possible_type_mask(sub, root_doc, depth + 1)
+            if work_steps.val > max_schema_compile_steps {
+              return type_bit_all
+            }
+            um = um |
+              infer_possible_type_mask(sub, root_doc, depth + 1, work_steps)
           }
           mask = mask & um
         }
@@ -800,7 +803,11 @@ fn infer_possible_type_mask(
         Some(Array(subs)) => {
           let mut um : Int32 = 0
           for sub in subs {
-            um = um | infer_possible_type_mask(sub, root_doc, depth + 1)
+            if work_steps.val > max_schema_compile_steps {
+              return type_bit_all
+            }
+            um = um |
+              infer_possible_type_mask(sub, root_doc, depth + 1, work_steps)
           }
           mask = mask & um
         }
@@ -873,11 +880,11 @@ fn schemas_provably_disjoint(
   if depth > 12 {
     return false
   }
-  let ra = match resolve_schema_node(a, root_doc, 16) {
+  let ra = match resolve_schema_node(a, root_doc, 16, work_steps) {
     Ok(r) => r
     Err(_) => return false
   }
-  let rb = match resolve_schema_node(b, root_doc, 16) {
+  let rb = match resolve_schema_node(b, root_doc, 16, work_steps) {
     Ok(r) => r
     Err(_) => return false
   }
@@ -887,8 +894,11 @@ fn schemas_provably_disjoint(
     _ => ()
   }
   // 1. Disjoint possible JSON type masks (handles integer vs number overlap soundly!)
-  let mask_a = infer_possible_type_mask(ra, root_doc, depth)
-  let mask_b = infer_possible_type_mask(rb, root_doc, depth)
+  let mask_a = infer_possible_type_mask(ra, root_doc, depth, work_steps)
+  let mask_b = infer_possible_type_mask(rb, root_doc, depth, work_steps)
+  if work_steps.val > max_schema_compile_steps {
+    return false
+  }
   if (mask_a & mask_b) == 0 {
     return true
   }
@@ -1057,8 +1067,8 @@ fn schemas_provably_disjoint(
   if mask_a == type_bit_int && mask_b == type_bit_int {
     match
       (
-        extract_pure_int_interval(ra, root_doc),
-        extract_pure_int_interval(rb, root_doc),
+        extract_pure_int_interval(ra, root_doc, work_steps),
+        extract_pure_int_interval(rb, root_doc, work_steps),
       ) {
       (Ok(Some((alo, ahi))), Ok(Some((blo, bhi)))) => {
         match (ahi, blo) {
@@ -1184,7 +1194,7 @@ fn SchemaCompiler::compile_oneof(
   // Filter out trivially unsatisfiable `false` boolean branches.
   let active : Array[Json] = []
   for v in variants {
-    match resolve_schema_node(v, self.root_doc, 16) {
+    match resolve_schema_node(v, self.root_doc, 16, self.work_steps) {
       Ok(False) => ()
       Ok(_) => active.push(v)
       Err(e) => return Err(e)
@@ -1211,13 +1221,22 @@ fn SchemaCompiler::compile_oneof(
   // Strategy 3: Provable pairwise disjointness of all active branches
   for i = 0; i < active.length(); i = i + 1 {
     for j = i + 1; j < active.length(); j = j + 1 {
-      if !schemas_provably_disjoint(
-          active[i],
-          active[j],
-          self.root_doc,
-          0,
-          self.work_steps,
-        ) {
+      let disjoint = schemas_provably_disjoint(
+        active[i],
+        active[j],
+        self.root_doc,
+        0,
+        self.work_steps,
+      )
+      if self.work_steps.val > max_schema_compile_steps {
+        self.last_err_unsatisfiable = false
+        return Err(
+          UnsupportedSchema(
+            "maximum Layer 1 schema compilation step budget (\{max_schema_compile_steps}) exceeded",
+          ),
+        )
+      }
+      if !disjoint {
         return Err(
           UnsupportedSchema(
             "oneOf branches \{i} and \{j} may overlap and cannot be lowered to pure GBNF without relaxing exclusive-or semantics; make branches provably disjoint (e.g., via disjoint types, discriminator const/enum, additionalProperties: false, or disjoint bounds) or use 'anyOf' if union semantics are intended",

@@ -1074,3 +1074,127 @@ test "adversarial R6: reserved builtin rule collision, nested verify_merged_comp
     is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
   )
 }
+
+///|
+test "adversarial R7: flat 12000-char regex, oneOf type-mask & sweep-line budgets, O(1) incremental Layer 2 undo, maxItems:0 & shared depth" {
+  // 1. R7-P0-01: Flat 12,000-char regex compiles without JS RangeError
+  let a12000 = StringBuilder()
+  for i = 0; i < 12000; i = i + 1 {
+    a12000.write_char('a')
+  }
+  let pat_schema = "{\"type\":\"string\",\"pattern\":\"^\{a12000.to_string()}$\"}"
+  let cg_flat = @moon-gbnf.compile_json_schema(pat_schema).unwrap()
+  assert_true(cg_flat.matches("\"\{a12000.to_string()}\""))
+  assert_false(cg_flat.matches("\"a\""))
+
+  // 2. R7-P1-01A / P1-R7-01: oneOf fanout DAG hits shared compilation step budget cleanly
+  let fan_defs = StringBuilder()
+  fan_defs.write_string("{\"$defs\":{\"d0\":{\"type\":\"integer\"}")
+  for i = 1; i <= 9; i = i + 1 {
+    let r = "{\"$ref\":\"#/$defs/d\{i - 1}\"}"
+    fan_defs.write_string(
+      ",\"d\{i}\":{\"allOf\":[\{r},\{r},\{r},\{r},\{r},\{r}]}",
+    )
+  }
+  fan_defs.write_string(
+    "},\"oneOf\":[{\"$ref\":\"#/$defs/d9\"},{\"type\":\"string\"}]}",
+  )
+  match @moon-gbnf.compile_json_schema(fan_defs.to_string()) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("step budget"))
+    _ => fail("expected step budget error on oneOf fanout DAG")
+  }
+
+  // 3. R7-P1-01B: Descending integer oneOf branches solved in O(M log M) sweep-line & work-budgeted
+  let iv_512 = StringBuilder()
+  iv_512.write_string("{\"oneOf\":[")
+  for i = 0; i < 512; i = i + 1 {
+    if i > 0 {
+      iv_512.write_char(',')
+    }
+    iv_512.write_string("{\"type\":\"integer\",\"minimum\":\{512 - i}}")
+  }
+  iv_512.write_string("]}")
+  let cg_iv = @moon-gbnf.compile_json_schema(iv_512.to_string()).unwrap()
+  assert_true(cg_iv.matches("1"))
+  assert_false(cg_iv.matches("2"))
+  assert_false(cg_iv.matches("0"))
+
+  let iv_2048 = StringBuilder()
+  iv_2048.write_string("{\"oneOf\":[")
+  for i = 0; i < 2048; i = i + 1 {
+    if i > 0 {
+      iv_2048.write_char(',')
+    }
+    iv_2048.write_string("{\"type\":\"integer\",\"minimum\":\{2048 - i}}")
+  }
+  iv_2048.write_string("]}")
+  match @moon-gbnf.compile_json_schema(iv_2048.to_string()) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("step budget"))
+    _ => fail("expected step budget bound on 2048-branch oneOf")
+  }
+
+  // 4. R7-P2-01: oneOf budget exhaustion reports step budget (not misleading overlap)
+  let many_oneof = StringBuilder()
+  many_oneof.write_string("{\"oneOf\":[{\"type\":\"string\"}")
+  for i = 0; i < 146; i = i + 1 {
+    many_oneof.write_string(",{\"const\":\{i}}")
+  }
+  many_oneof.write_string("]}")
+  match @moon-gbnf.compile_json_schema(many_oneof.to_string()) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("step budget"))
+    _ => fail("expected step budget diagnostic on 147-branch oneOf")
+  }
+
+  // 5. R7-P1-02: O(1) incremental Layer 2 undo trail handles large char-by-char arrays & objects linearly
+  let dec_arr = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"array\",\"items\":true}",
+    force_layer2=true,
+  ).unwrap()
+  assert_true(dec_arr.accept_char('['))
+  for i = 0; i < 4000; i = i + 1 {
+    if i > 0 {
+      assert_true(dec_arr.accept_char(','))
+    }
+    assert_true(dec_arr.accept_char('0'))
+  }
+  assert_false(dec_arr.accept_char('x'))
+  assert_true(dec_arr.accept_char(']'))
+  assert_true(dec_arr.is_complete())
+
+  let dec_obj = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"object\",\"maxProperties\":5000}",
+    force_layer2=true,
+  ).unwrap()
+  assert_true(dec_obj.accept_char('{'))
+  for i = 0; i < 2000; i = i + 1 {
+    if i > 0 {
+      assert_true(dec_obj.accept_char(','))
+    }
+    assert_true(dec_obj.accept_str("\"k\{i}\":1"))
+  }
+  assert_false(dec_obj.accept_str(",\"k0\":2"))
+  assert_true(dec_obj.accept_char('}'))
+  assert_true(dec_obj.is_complete())
+
+  // 6. R7-P2-02: maxItems:0 produces zero unreachable item/value rules
+  let g_max0 = @moon-gbnf.json_schema_to_gbnf(
+    "{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":0}",
+  ).unwrap()
+  assert_eq(@moon-gbnf.parse(g_max0).unwrap().validate().issues.length(), 0)
+
+  // 7. R7-P2-03: Candidate validation enforces the shared depth-64 limit
+  let d100_open = StringBuilder()
+  let d100_close = StringBuilder()
+  for i = 0; i < 100; i = i + 1 {
+    d100_open.write_string("{\"allOf\":[")
+    d100_close.write_string("]}")
+  }
+  let s_cand100 = "{\"const\":1,\"anyOf\":[\{d100_open.to_string()}true\{d100_close.to_string()}]}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_cand100)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+}
