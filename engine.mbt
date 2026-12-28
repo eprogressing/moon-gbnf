@@ -1152,20 +1152,24 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
 /// `max_active_stacks` with 64-stack headroom (`safe_cap = 4032`) for enclosing
 /// container delimiters.
 ///
-/// Prioritizes rules with the highest reachable alternative fanout first so benign
-/// rules can never starve high-fanout rules, and uses purely witness-based
-/// simulation on `expand_work` / `step_stacks_with` (zero false rejections on
-/// benign optional-property objects or recursive tagged unions).
+/// Uses iterative `O(V + E)` Kosaraju SCC decomposition, nullable-continuation
+/// fanout accounting, and non-tail recursive multiplicity detection so high-fanout
+/// or potentially multiplying recursive rules are probed first with conservative
+/// fail-closed cutoffs while benign disjoint unions and right-recursive helper
+/// loops (`ws`, `char*`) compile cleanly.
 fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let num_rules = self.rules.length()
   let safe_cap = max_active_stacks - 64
-  // 1. Fixed-point nullability, max reachable alternative count (`max_reach_alts`),
-  //    iterative O(V + E) Kosaraju SCC decomposition, and bottom-up SCC combined
-  //    branch fanout (`branch_sum_alts`) so tiny right-recursive helper loops like
-  //    `ws`/`char*` contribute 1 while recursive high-fanout unions (single- or
-  //    multi-rule SCCs) accurately reflect their full non-back-edge fanout.
+  // 1. Fixed-point nullability (`nullable`, `ends_nullable`), max reachable
+  //    alternative count (`max_reach_alts`), iterative O(V + E) Kosaraju SCC
+  //    decomposition, and bottom-up SCC combined branch fanout (`branch_sum_alts`)
+  //    accounting for concurrent nullable continuations and non-tail recursive
+  //    multiplicity while treating tiny right-recursive helper loops (`ws`/`char*`)
+  //    as single-stream helpers.
   let nullable : FixedArray[Bool] = FixedArray::make(num_rules, false)
+  let ends_nullable : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let max_reach_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
+  let entry_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
   let branch_sum_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
   let fanout_cap : Int32 = 100_000
   let adj : Array[Array[Int32]] = Array(capacity=num_rules)
@@ -1255,7 +1259,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
       in_cycle[r] = true
     }
   }
-  // Fixed-point nullability and `max_reach_alts`.
+  // Fixed-point nullability, trailing-nullable propagation, and `max_reach_alts`.
   let mut changed = true
   let mut iters = 0
   while changed && iters < 64 {
@@ -1282,43 +1286,154 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
           nullable[r] = true
           changed = true
         }
-      }
-    }
-  }
-  // Bottom-up SCC DAG pass (`sid = num_sccs - 1` down to `0`) computing exact
-  // `branch_sum_alts` with back-edges (same SCC) and tiny `<= 2`-alt helper loops
-  // capped to 1 while summing all non-back-edge alternatives across the SCC.
-  for sid = scc_members.length() - 1; sid >= 0; sid = sid - 1 {
-    let members = scc_members[sid]
-    let mut scc_sum : Int32 = 0
-    for r in members {
-      for alt in self.rules[r].alts {
-        let mut alt_max : Int32 = 1
-        for elem in alt {
-          match elem {
-            RuleRef(t) =>
-              if scc_id[t] != sid {
-                let contrib = if in_cycle[t] &&
-                  max_reach_alts[t] <= 2 &&
-                  branch_sum_alts[t] <= 8 {
-                  1
-                } else {
-                  branch_sum_alts[t]
-                }
-                if contrib > alt_max {
-                  alt_max = contrib
-                }
+        if alt.length() > 0 {
+          match alt[alt.length() - 1] {
+            RuleRef(last_t) =>
+              if (nullable[last_t] || ends_nullable[last_t]) &&
+                !ends_nullable[r] {
+                ends_nullable[r] = true
+                changed = true
               }
             CharRanges(_) => ()
           }
         }
-        scc_sum += alt_max
+      }
+    }
+  }
+  // Bottom-up SCC DAG pass (`sid = num_sccs - 1` down to `0`) computing exact
+  // `branch_sum_alts` with concurrent nullable-run fanout, non-tail recursive
+  // multiplicity (`non_tail_scc_refs >= 2`), and tiny helper-loop normalization
+  // (`ws`, `char*`).
+  for sid = scc_members.length() - 1; sid >= 0; sid = sid - 1 {
+    let members = scc_members[sid]
+    let mut scc_sum : Int32 = 0
+    let mut scc_entry : Int32 = 0
+    let mut non_tail_scc_refs : Int32 = 0
+    for r in members {
+      for alt in self.rules[r].alts {
+        let alen = alt.length()
+        // Compute immediate entry fanout along the leading nullable prefix of `alt`.
+        let mut alt_entry : Int32 = 0
+        let mut hit_non_null_entry = false
+        for ei = 0; ei < alen; ei = ei + 1 {
+          match alt[ei] {
+            CharRanges(_) => {
+              alt_entry += 1
+              hit_non_null_entry = true
+              break
+            }
+            RuleRef(t) => {
+              let e_contrib : Int32 = if scc_id[t] == sid {
+                1
+              } else if in_cycle[t] &&
+                self.rules[t].alts.length() <= 2 &&
+                max_reach_alts[t] <= 3 &&
+                branch_sum_alts[t] <= 8 {
+                1
+              } else {
+                entry_alts[t]
+              }
+              alt_entry += e_contrib
+              if alt_entry > fanout_cap {
+                alt_entry = fanout_cap
+              }
+              if !nullable[t] {
+                hit_non_null_entry = true
+                break
+              }
+            }
+          }
+        }
+        if !hit_non_null_entry && alt_entry == 0 {
+          alt_entry = 1
+        }
+        scc_entry += alt_entry
+        if scc_entry > fanout_cap {
+          scc_entry = fanout_cap
+        }
+        let mut alt_peak : Int32 = 1
+        let mut run_sum : Int32 = 0
+        for ei = 0; ei < alen; ei = ei + 1 {
+          match alt[ei] {
+            CharRanges(_) => {
+              let cur = run_sum + 1
+              if cur > alt_peak {
+                alt_peak = cur
+              }
+              run_sum = 0
+            }
+            RuleRef(t) => {
+              let is_same_scc = scc_id[t] == sid
+              if is_same_scc {
+                let mut has_non_null_tail = false
+                for k = ei + 1; k < alen; k = k + 1 {
+                  match alt[k] {
+                    CharRanges(_) => {
+                      has_non_null_tail = true
+                      break
+                    }
+                    RuleRef(u) =>
+                      if !nullable[u] {
+                        has_non_null_tail = true
+                        break
+                      }
+                  }
+                }
+                if has_non_null_tail {
+                  non_tail_scc_refs += 1
+                }
+              }
+              let is_tiny_helper = !is_same_scc &&
+                in_cycle[t] &&
+                self.rules[t].alts.length() <= 2 &&
+                max_reach_alts[t] <= 3 &&
+                branch_sum_alts[t] <= 8
+              let contrib : Int32 = if is_same_scc || is_tiny_helper {
+                1
+              } else {
+                branch_sum_alts[t]
+              }
+              let t_entry : Int32 = if is_same_scc || is_tiny_helper {
+                1
+              } else {
+                entry_alts[t]
+              }
+              if nullable[t] {
+                run_sum += contrib
+                if run_sum > fanout_cap {
+                  run_sum = fanout_cap
+                }
+                if run_sum > alt_peak {
+                  alt_peak = run_sum
+                }
+              } else {
+                let entry_cur = run_sum + t_entry
+                let cur = if entry_cur > contrib { entry_cur } else { contrib }
+                if cur > alt_peak {
+                  alt_peak = cur
+                }
+                run_sum = if ends_nullable[t] { 1 } else { 0 }
+              }
+            }
+          }
+        }
+        if run_sum >= 2 {
+          let end_peak = run_sum + 1
+          if end_peak > alt_peak {
+            alt_peak = end_peak
+          }
+        }
+        scc_sum += alt_peak
         if scc_sum > fanout_cap {
           scc_sum = fanout_cap
         }
       }
     }
+    if non_tail_scc_refs >= 2 {
+      scc_sum = fanout_cap
+    }
     for r in members {
+      entry_alts[r] = scc_entry
       branch_sum_alts[r] = scc_sum
     }
   }

@@ -1914,21 +1914,74 @@ fn SchemaCompiler::flatten_allof(
 /// keyword values or nested subschemas are always diagnosed even when paired with
 /// `false` under `maxItems: 0`, without rejecting valid Layer 2 regexes in unused
 /// `$defs` or exceeding compilation step budgets.
+
+///|
+/// Segment-trie node for O(1)-per-hop deduplication of non-schema-position `$ref`
+/// targets and their descendants during Layer 1 shape validation, eliminating
+/// quadratic full-pointer string concatenation on long object keys.
+priv struct ShapePtrTrie {
+  mut visited : Bool
+  children : Map[String, ShapePtrTrie]
+}
+
+///|
+fn ShapePtrTrie::new() -> ShapePtrTrie {
+  { visited: false, children: Map([]), }
+}
+
+///|
+fn ShapePtrTrie::step(self : ShapePtrTrie, seg : String) -> ShapePtrTrie {
+  match self.children.get(seg) {
+    Some(child) => child
+    None => {
+      let created = ShapePtrTrie::new()
+      self.children[seg] = created
+      created
+    }
+  }
+}
+
+///|
+fn step_shape_trie_opt(
+  cur_trie_opt : ShapePtrTrie?,
+  seg : String,
+) -> ShapePtrTrie? {
+  match cur_trie_opt {
+    Some(tn) => Some(tn.step(seg))
+    None => None
+  }
+}
+
+///|
+fn resolve_shape_trie_ptr(
+  root_trie : ShapePtrTrie,
+  decoded_ptr : String,
+) -> ShapePtrTrie? {
+  let raw_segs = match split_json_pointer_segments(decoded_ptr) {
+    Some(s) => s
+    None => return None
+  }
+  let mut cur = root_trie
+  for raw in raw_segs {
+    if !has_valid_pointer_escapes(raw) {
+      return None
+    }
+    cur = cur.step(json_pointer_unescape(raw))
+  }
+  Some(cur)
+}
+
+///|
 fn validate_schema_node_shape(
   root_doc : Json,
   node : Json,
   depth : Int32,
   work_steps : Ref[Int32],
-  visited_refs : Map[String, Bool],
-  cur_ptr_opt : String?,
+  root_trie : ShapePtrTrie,
+  cur_trie_opt : ShapePtrTrie?,
 ) -> Result[Unit, SchemaError] {
-  match cur_ptr_opt {
-    Some(p) =>
-      if visited_refs.contains(p) {
-        return Ok(())
-      } else {
-        visited_refs[p] = true
-      }
+  match cur_trie_opt {
+    Some(tn) => if tn.visited { return Ok(()) } else { tn.visited = true }
     None => ()
   }
   if depth > max_schema_compile_depth {
@@ -1950,7 +2003,7 @@ fn validate_schema_node_shape(
     True | False => Ok(())
     Object(m) =>
       validate_schema_object_shape_depth(
-        root_doc, m, depth, work_steps, visited_refs, cur_ptr_opt,
+        root_doc, m, depth, work_steps, root_trie, cur_trie_opt,
       )
     _ =>
       Err(
@@ -2018,21 +2071,13 @@ fn is_pointer_covered_by_shape_walk(
 }
 
 ///|
-fn child_ptr_opt(cur_ptr_opt : String?, seg : String) -> String? {
-  match cur_ptr_opt {
-    Some(p) => Some(append_pointer_segment(p, seg))
-    None => None
-  }
-}
-
-///|
 fn validate_schema_object_shape_depth(
   root_doc : Json,
   m : Map[String, Json],
   depth : Int32,
   work_steps : Ref[Int32],
-  visited_refs : Map[String, Bool],
-  cur_ptr_opt : String?,
+  root_trie : ShapePtrTrie,
+  cur_trie_opt : ShapePtrTrie?,
 ) -> Result[Unit, SchemaError] {
   if depth > max_schema_compile_depth {
     return Err(
@@ -2055,27 +2100,29 @@ fn validate_schema_object_shape_depth(
         let frag = ref_str.unsafe_substring(start=1, end=ref_str.length())
         match percent_decode_utf8(frag) {
           Ok(decoded_ptr) if decoded_ptr.has_prefix("/") =>
-            if !visited_refs.contains(decoded_ptr) {
-              if is_pointer_covered_by_shape_walk(root_doc, decoded_ptr) {
-                visited_refs[decoded_ptr] = true
-              } else {
-                match resolve_rfc6901_pointer(root_doc, decoded_ptr) {
-                  Some(target) =>
-                    match
-                      validate_schema_node_shape(
-                        root_doc,
-                        target,
-                        depth + 1,
-                        work_steps,
-                        visited_refs,
-                        Some(decoded_ptr),
-                      ) {
-                      Ok(_) => ()
-                      Err(e) => return Err(e)
-                    }
-                  None => visited_refs[decoded_ptr] = true
+            match resolve_shape_trie_ptr(root_trie, decoded_ptr) {
+              Some(target_trie) if !target_trie.visited =>
+                if is_pointer_covered_by_shape_walk(root_doc, decoded_ptr) {
+                  target_trie.visited = true
+                } else {
+                  match resolve_rfc6901_pointer(root_doc, decoded_ptr) {
+                    Some(target) =>
+                      match
+                        validate_schema_node_shape(
+                          root_doc,
+                          target,
+                          depth + 1,
+                          work_steps,
+                          root_trie,
+                          Some(target_trie),
+                        ) {
+                        Ok(_) => ()
+                        Err(e) => return Err(e)
+                      }
+                    None => target_trie.visited = true
+                  }
                 }
-              }
+              _ => ()
             }
           _ => ()
         }
@@ -2101,7 +2148,7 @@ fn validate_schema_object_shape_depth(
   }
   match m.get("allOf") {
     Some(Array(vals)) => {
-      let base_p = child_ptr_opt(cur_ptr_opt, "allOf")
+      let base_t = step_shape_trie_opt(cur_trie_opt, "allOf")
       for i = 0; i < vals.length(); i = i + 1 {
         match
           validate_schema_node_shape(
@@ -2109,8 +2156,8 @@ fn validate_schema_object_shape_depth(
             vals[i],
             depth + 1,
             work_steps,
-            visited_refs,
-            child_ptr_opt(base_p, i.to_string()),
+            root_trie,
+            step_shape_trie_opt(base_t, i.to_string()),
           ) {
           Ok(_) => ()
           Err(e) => return Err(e)
@@ -2126,7 +2173,7 @@ fn validate_schema_object_shape_depth(
         if vals.length() == 0 {
           return Err(UnsupportedSchema("\{kw} cannot be empty"))
         }
-        let base_p = child_ptr_opt(cur_ptr_opt, kw)
+        let base_t = step_shape_trie_opt(cur_trie_opt, kw)
         for i = 0; i < vals.length(); i = i + 1 {
           match
             validate_schema_node_shape(
@@ -2134,8 +2181,8 @@ fn validate_schema_object_shape_depth(
               vals[i],
               depth + 1,
               work_steps,
-              visited_refs,
-              child_ptr_opt(base_p, i.to_string()),
+              root_trie,
+              step_shape_trie_opt(base_t, i.to_string()),
             ) {
             Ok(_) => ()
             Err(e) => return Err(e)
@@ -2151,7 +2198,7 @@ fn validate_schema_object_shape_depth(
       if vals.length() == 0 {
         return Err(UnsupportedSchema("'prefixItems' cannot be empty"))
       }
-      let base_p = child_ptr_opt(cur_ptr_opt, "prefixItems")
+      let base_t = step_shape_trie_opt(cur_trie_opt, "prefixItems")
       for i = 0; i < vals.length(); i = i + 1 {
         match
           validate_schema_node_shape(
@@ -2159,8 +2206,8 @@ fn validate_schema_object_shape_depth(
             vals[i],
             depth + 1,
             work_steps,
-            visited_refs,
-            child_ptr_opt(base_p, i.to_string()),
+            root_trie,
+            step_shape_trie_opt(base_t, i.to_string()),
           ) {
           Ok(_) => ()
           Err(e) => return Err(e)
@@ -2183,8 +2230,8 @@ fn validate_schema_object_shape_depth(
             sub,
             depth + 1,
             work_steps,
-            visited_refs,
-            child_ptr_opt(cur_ptr_opt, kw),
+            root_trie,
+            step_shape_trie_opt(cur_trie_opt, kw),
           ) {
           Ok(_) => ()
           Err(e) => return Err(e)
@@ -2198,7 +2245,7 @@ fn validate_schema_object_shape_depth(
     ] {
     match m.get(kw) {
       Some(Object(submap)) => {
-        let base_p = child_ptr_opt(cur_ptr_opt, kw)
+        let base_t = step_shape_trie_opt(cur_trie_opt, kw)
         let mut first_err : SchemaError? = None
         submap.each(fn(k, sub) {
           if first_err is None {
@@ -2223,8 +2270,8 @@ fn validate_schema_object_shape_depth(
                   sub,
                   depth + 1,
                   work_steps,
-                  visited_refs,
-                  child_ptr_opt(base_p, k),
+                  root_trie,
+                  step_shape_trie_opt(base_t, k),
                 ) {
                 Ok(_) => ()
                 Err(e) => first_err = Some(e)
@@ -4519,14 +4566,14 @@ fn compile_json_schema_with_gbnf(
   // reachable internal `#...` `$ref` targets ONCE in O(N) (bounded by
   // `max_schema_compile_depth` and `work_steps`) so direct compilation, `$ref`
   // targets, and `allOf`/`maxItems: 0` paths enforce identical diagnostics.
-  let validated_refs : Map[String, Bool] = Map([])
+  let shape_trie = ShapePtrTrie::new()
   match
     validate_schema_node_shape(
       doc,
       doc,
       0,
       compiler.work_steps,
-      validated_refs,
+      shape_trie,
       None,
     ) {
     Ok(_) => ()

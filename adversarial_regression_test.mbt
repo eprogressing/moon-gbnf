@@ -3291,7 +3291,13 @@ test "adversarial R18: self-contained default-dialect isolation, bare-first conf
   assert_false(v_self.is_valid("false"))
   let d_self = @moon-gbnf.SchemaDecoder::new(s_self).unwrap()
   assert_false(d_self.matches("false"))
+  let _ = d_self.accept_str("false")
+  assert_false(d_self.is_complete())
   assert_eq(d_self.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+  let d_pos = @moon-gbnf.SchemaDecoder::new("{\"type\":\"boolean\"}").unwrap()
+  assert_true(d_pos.accept_str("false"))
+  assert_true(d_pos.is_complete())
+  assert_eq(d_pos.allowed_token_ids(["<eos>"], eos_token_id=0), [0])
 
   // 2. R18-P0-01 (earlier different bare resource must NEVER conceal subsequent explicit dialect conflicts)
   let meta_noval =
@@ -3688,4 +3694,273 @@ test "adversarial R19: key-order-independent uniform default dialect, alias/bare
     "}}}"
   let vc = @moon-gbnf.Draft202012Validator::new(s_conf512).unwrap()
   assert_true(vc.is_valid("[]"))
+}
+
+///|
+test "adversarial R20: bare-remote canonical collision & definitions parity, alias-rebind dialect tracking, nullable/recursive Layer 1 feasibility, ShapePtrTrie O(N) & char* helper" {
+  let s_def = "https://json-schema.org/draft/2020-12/schema"
+  let meta_noval =
+    #|{"$id":"https://x.test/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true}}
+  let child_u =
+    #|{"$id":"https://x.test/u","$dynamicAnchor":"n","type":"string"}
+  let custom_p = "{\"$id\":\"https://x.test/p\",\"$schema\":\"https://x.test/meta\",\"$defs\":{\"c\":" +
+    child_u +
+    "}}"
+
+  // 1. Codex R20-P0-01: bare remote local embedded child vs canonical `$ref`/`$dynamicRef`
+  //    must fail closed with InvalidSchema & EOS=[] when an unused custom remote collides on U.
+  for
+    kw_ref in [
+      ("\"$ref\"", "\"https://x.test/u\""),
+      ("\"$dynamicRef\"", "\"https://x.test/u#n\""),
+    ] {
+    let bare_b = "{\"$id\":\"https://x.test/b\",\"oneOf\":[" +
+      child_u +
+      ",{" +
+      kw_ref.0 +
+      ":" +
+      kw_ref.1 +
+      "}]}"
+    let root_b = "{\"$ref\":\"https://x.test/b\"}"
+    // Without custom remote -> valid boolean rejection (false rejected)
+    let v_ok = @moon-gbnf.Draft202012Validator::new(
+      root_b,
+      remotes=Map([("https://x.test/b", bare_b)]),
+    ).unwrap()
+    assert_false(v_ok.is_valid("false"))
+    // With custom remote indexed first OR last -> InvalidSchema & EOS=[]
+    for cust_uri in ["https://x.test/0", "https://x.test/z"] {
+      let rems_c : Map[String, String] = Map([
+        ("https://x.test/b", bare_b),
+        ("https://x.test/meta", meta_noval),
+        (cust_uri, custom_p),
+      ])
+      let v_c = @moon-gbnf.Draft202012Validator::new(root_b, remotes=rems_c).unwrap()
+      assert_true(
+        v_c.validate("false")
+        is Err(@moon-gbnf.Draft202012Error::InvalidSchema(_)),
+      )
+      for fl2 in [false, true] {
+        let d_c = @moon-gbnf.SchemaDecoder::new(
+          root_b,
+          remotes=rems_c,
+          force_layer2=fl2,
+        ).unwrap()
+        let _ = d_c.accept_str("false")
+        assert_false(d_c.is_complete())
+        assert_eq(d_c.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+      }
+    }
+  }
+
+  // 2. Codex R20-P0-02: alias rebinding records `seen_dialects_by_uri[alias]` so a later
+  //    different-schema registration at `A` under standard dialect fails closed regardless of URI order.
+  for
+    kw_ref in [
+      ("\"$ref\"", "\"https://x.test/a\""),
+      ("\"$dynamicRef\"", "\"https://x.test/a#n\""),
+    ] {
+    let root_a = "{\"$schema\":\"" +
+      s_def +
+      "\",\"$id\":\"https://x.test/root\",\"$defs\":{\"other\":{\"$id\":\"https://x.test/a\",\"$schema\":\"" +
+      s_def +
+      "\",\"type\":\"string\",\"$dynamicAnchor\":\"n\"}}," +
+      kw_ref.0 +
+      ":" +
+      kw_ref.1 +
+      "}"
+    for cust_uri in ["https://x.test/0", "https://x.test/z"] {
+      let rems_a : Map[String, String] = Map([
+        ("https://x.test/a", child_u),
+        ("https://x.test/meta", meta_noval),
+        (cust_uri, custom_p),
+      ])
+      let v_a = @moon-gbnf.Draft202012Validator::new(root_a, remotes=rems_a).unwrap()
+      assert_true(
+        v_a.validate("false")
+        is Err(@moon-gbnf.Draft202012Error::InvalidSchema(_)),
+      )
+      let d_a = @moon-gbnf.SchemaDecoder::new(root_a, remotes=rems_a).unwrap()
+      let _ = d_a.accept_str("false")
+      assert_false(d_a.is_complete())
+      assert_eq(d_a.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+    }
+  }
+
+  // 3. Gemini R20-P0-01: bare remote & bare root uniform Appendix A `definitions` parity
+  //    (zero custom dialects, standalone remote, and non-default alias rebinding cleanup).
+  let child_defs =
+    #|{"$id":"https://x.test/child","$defs":{"r":{"const":0}},"definitions":{"x":{"$id":"https://x.test/g","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}},"$ref":"#/definitions/x"}
+  let bp_defs = "{\"$id\":\"https://x.test/bp\",\"allOf\":[" + child_defs + "]}"
+  let root_zero = "{\"$id\":\"https://x.test/root\",\"oneOf\":[" +
+    child_defs +
+    ",{\"$ref\":\"https://x.test/bp\"}]}"
+  let v_z = @moon-gbnf.Draft202012Validator::new(
+    root_zero,
+    remotes=Map([("https://x.test/bp", bp_defs)]),
+  ).unwrap()
+  assert_false(v_z.is_valid("0"))
+  assert_false(v_z.is_valid("1"))
+  let d_z = @moon-gbnf.SchemaDecoder::new(
+    root_zero,
+    remotes=Map([("https://x.test/bp", bp_defs)]),
+  ).unwrap()
+  assert_false(d_z.matches("0"))
+  assert_false(d_z.matches("1"))
+  // Standalone bare remote matches bare root (`0=false, 1=true`)
+  let v_sr = @moon-gbnf.Draft202012Validator::new(
+    "{\"$ref\":\"https://x.test/only-rem\"}",
+    remotes=Map([("https://x.test/only-rem", child_defs)]),
+  ).unwrap()
+  assert_false(v_sr.is_valid("0"))
+  assert_true(v_sr.is_valid("1"))
+  // Bare alias rebound to non-default custom dialect prunes stray `definitions` `$id`
+  let root_nd = "{\"$schema\":\"https://x.test/meta\",\"$id\":\"https://x.test/root-nd\",\"$defs\":{\"c\":" +
+    child_defs +
+    "},\"$ref\":\"https://x.test/g\"}"
+  let v_nd = @moon-gbnf.Draft202012Validator::new(
+    root_nd,
+    remotes=Map([
+      ("https://x.test/meta", meta_noval),
+      ("https://x.test/alias-nd", child_defs),
+    ]),
+  ).unwrap()
+  assert_true(
+    v_nd.validate("1") is Err(@moon-gbnf.Draft202012Error::UnresolvedRef(_)),
+  )
+
+  // 4. Codex R20-P1-01: 70-char key x 100 branches x 40 enums (4,100 w/ nullable ws)
+  //    rejects statically in Layer 1, while 80 x 100 x 39 (4,000) compiles cleanly.
+  let build_fam_len = fn(
+    klen : Int32,
+    branches : Int32,
+    width : Int32,
+  ) -> String {
+    let kb = StringBuilder()
+    for _i = 0; _i < klen; _i = _i + 1 {
+      kb.write_char('x')
+    }
+    let key = kb.to_string()
+    let b = StringBuilder()
+    b.write_string("{\"anyOf\":[")
+    for i = 0; i < branches; i = i + 1 {
+      if i > 0 {
+        b.write_char(',')
+      }
+      b.write_string(
+        "{\"type\":\"object\",\"properties\":{\"" + key + "\":{\"enum\":[",
+      )
+      for k = 0; k < width; k = k + 1 {
+        if k > 0 {
+          b.write_char(',')
+        }
+        b.write_string((i * width + k).to_string())
+      }
+      b.write_string(
+        "]}},\"required\":[\"" + key + "\"],\"additionalProperties\":false}",
+      )
+    }
+    b.write_string("]}")
+    b.to_string()
+  }
+  assert_true(
+    @moon-gbnf.compile_json_schema(build_fam_len(70, 100, 40))
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let cg_39 = @moon-gbnf.compile_json_schema(build_fam_len(80, 100, 39)).unwrap()
+  let k80 = StringBuilder()
+  for _i = 0; _i < 80; _i = _i + 1 {
+    k80.write_char('x')
+  }
+  assert_true(cg_39.matches("{\"" + k80.to_string() + "\":0}"))
+
+  // 5. Gemini R20-P1-01: 820 x k70 x number (sequential nullable optionals = 4,100 stacks)
+  //    rejects statically in Layer 1 and decodes cleanly via SchemaDecoder.
+  let k70b = StringBuilder()
+  for _i = 0; _i < 70; _i = _i + 1 {
+    k70b.write_char('x')
+  }
+  let k70 = k70b.to_string()
+  let nb = StringBuilder()
+  nb.write_string("{\"$defs\":{\"n\":{\"type\":\"number\"}},\"anyOf\":[")
+  for i = 0; i < 819; i = i + 1 {
+    if i > 0 {
+      nb.write_char(',')
+    }
+    nb.write_string(
+      "{\"type\":\"object\",\"properties\":{\"" +
+      k70 +
+      "\":{\"$ref\":\"#/$defs/n\"}},\"required\":[\"" +
+      k70 +
+      "\"],\"additionalProperties\":false}",
+    )
+  }
+  nb.write_string(
+    ",{\"type\":\"object\",\"properties\":{\"" +
+    k70 +
+    "\":{\"$ref\":\"#/$defs/n\"},\"z\":{\"const\":9}},\"required\":[\"" +
+    k70 +
+    "\",\"z\"],\"additionalProperties\":false}]}",
+  )
+  let s_num820 = nb.to_string()
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_num820)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let d_num820 = @moon-gbnf.SchemaDecoder::new(s_num820, canonical_layer1=true).unwrap()
+  assert_true(d_num820.matches("{\"" + k70 + "\":1,\"z\":9}"))
+
+  // 6. Codex R20-P1-02: 391-byte recursive branch multiplication rejects statically
+  //    while benign tagged recursive binary tree compiles cleanly.
+  let e32 = StringBuilder()
+  e32.write_string("{\"enum\":[")
+  for i = 0; i < 32; i = i + 1 {
+    if i > 0 {
+      e32.write_char(',')
+    }
+    e32.write_string(i.to_string())
+  }
+  e32.write_string("]}")
+  let s_recmul = "{\"$defs\":{\"n\":{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"x\":{\"$ref\":\"#/$defs/n\"},\"t\":{\"const\":0}},\"required\":[\"x\",\"t\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"x\":{\"$ref\":\"#/$defs/n\"},\"t\":{\"const\":1}},\"required\":[\"x\",\"t\"],\"additionalProperties\":false}," +
+    e32.to_string() +
+    "]}},\"$ref\":\"#/$defs/n\"}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_recmul)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let s_tree =
+    #|{"$defs":{"tree":{"anyOf":[{"type":"object","properties":{"kind":{"const":"leaf"},"v":{"type":"integer"}},"required":["kind","v"],"additionalProperties":false},{"type":"object","properties":{"kind":{"const":"bin"},"l":{"$ref":"#/$defs/tree"},"r":{"$ref":"#/$defs/tree"}},"required":["kind","l","r"],"additionalProperties":false}]}},"$ref":"#/$defs/tree"}
+  let cg_tree = @moon-gbnf.compile_json_schema(s_tree).unwrap()
+  assert_true(
+    cg_tree.matches(
+      "{\"kind\":\"bin\",\"l\":{\"kind\":\"leaf\",\"v\":1},\"r\":{\"kind\":\"leaf\",\"v\":2}}",
+    ),
+  )
+
+  // 7. Codex R20-P2-01 & R20-P2-02: ShapePtrTrie O(N) long-key default & char* helper (2x2014 + string)
+  let lk = StringBuilder()
+  for _i = 0; _i < 1024; _i = _i + 1 {
+    lk.write_char('k')
+  }
+  let lkey = lk.to_string()
+  let d512 = StringBuilder()
+  d512.write_string(
+    "{\"default\":{\"" + lkey + "\":{\"type\":\"string\",\"$defs\":{",
+  )
+  for i = 0; i < 512; i = i + 1 {
+    if i > 0 {
+      d512.write_char(',')
+    }
+    d512.write_string("\"d" + i.to_string() + "\":{}")
+  }
+  d512.write_string("}}},\"$ref\":\"#/default/" + lkey + "\"}")
+  let cg_lk = @moon-gbnf.compile_json_schema(d512.to_string()).unwrap()
+  assert_true(cg_lk.matches("\"ok\""))
+
+  let f2014 = build_fam_len(1, 2, 2014)
+  let s_2014_str = f2014.unsafe_substring(start=0, end=f2014.length() - 2) +
+    ",{\"type\":\"string\"}]}"
+  let cg_2014s = @moon-gbnf.compile_json_schema(s_2014_str).unwrap()
+  assert_true(cg_2014s.matches("{\"x\":0}"))
+  assert_true(cg_2014s.matches("\"hi\""))
 }
