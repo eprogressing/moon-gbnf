@@ -2740,22 +2740,53 @@ test "adversarial R15-P0-01: fail-closed 65536-node resource indexing limit and 
 }
 
 ///|
-test "adversarial R15-P0-02: retrieval URI aliases preserve inherited dialect across oneOf and $dynamicRef" {
+test "adversarial R15-P0-02 & R16-P0-01: multi-alias dialect consistency, $dynamicRef, and conflicting-dialect remote isolation" {
   let meta =
     #|{"$id":"https://x.test/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true,"https://json-schema.org/draft/2020-12/vocab/validation":true,"https://json-schema.org/draft/2020-12/vocab/format-assertion":true}}
-  let child = "{\"$id\":\"https://x.test/child\",\"format\":\"ipv4\"}"
+  let child = "{\"$id\":\"https://x.test/child\",\"$dynamicAnchor\":\"Test\",\"format\":\"ipv4\"}"
   let root =
-    #|{"$schema":"https://x.test/meta","$id":"https://x.test/root","$defs":{"c":{"$id":"https://x.test/child","format":"ipv4"}},"oneOf":[{"$ref":"https://x.test/child"},{"$ref":"https://x.test/alias"}]}
+    #|{"$schema":"https://x.test/meta","$id":"https://x.test/root","$defs":{"c":{"$id":"https://x.test/child","$dynamicAnchor":"Test","format":"ipv4"}},"oneOf":[{"$ref":"https://x.test/child"},{"$ref":"https://x.test/alias1"}]}
+  let root_a2 =
+    #|{"$schema":"https://x.test/meta","$id":"https://x.test/root","$defs":{"c":{"$id":"https://x.test/child","$dynamicAnchor":"Test","format":"ipv4"}},"oneOf":[{"$ref":"https://x.test/child"},{"$ref":"https://x.test/alias2"}]}
+  let root_dyn =
+    #|{"$schema":"https://x.test/meta","$id":"https://x.test/root","$defs":{"c":{"$id":"https://x.test/child","$dynamicAnchor":"Test","format":"ipv4"}},"$dynamicRef":"https://x.test/alias1#Test"}
   let rems : Map[String, String] = Map([
     ("https://x.test/meta", meta),
-    ("https://x.test/alias", child),
+    ("https://x.test/alias1", child),
+    ("https://x.test/alias2", child),
   ])
-  let v = @moon-gbnf.Draft202012Validator::new(root, remotes=rems).unwrap()
-  assert_false(v.is_valid("\"bad\""))
-  assert_false(v.is_valid("\"127.0.0.1\""))
-  let d = @moon-gbnf.SchemaDecoder::new(root, remotes=rems).unwrap()
-  assert_false(d.matches("\"bad\""))
-  assert_false(d.matches("\"127.0.0.1\""))
+  for r in [root, root_a2] {
+    let v = @moon-gbnf.Draft202012Validator::new(r, remotes=rems).unwrap()
+    assert_false(v.is_valid("\"bad\""))
+    assert_false(v.is_valid("\"127.0.0.1\""))
+    let d = @moon-gbnf.SchemaDecoder::new(r, remotes=rems).unwrap()
+    assert_false(d.matches("\"bad\""))
+    assert_false(d.matches("\"127.0.0.1\""))
+  }
+  let v_dyn = @moon-gbnf.Draft202012Validator::new(root_dyn, remotes=rems).unwrap()
+  assert_false(v_dyn.is_valid("\"bad\""))
+  assert_true(v_dyn.is_valid("\"127.0.0.1\""))
+  let d_dyn = @moon-gbnf.SchemaDecoder::new(root_dyn, remotes=rems).unwrap()
+  assert_false(d_dyn.matches("\"bad\""))
+  assert_true(d_dyn.matches("\"127.0.0.1\""))
+
+  // Conflicting explicit dialect in unused root `$defs` must NEVER mutate a used remote's dialect
+  let noval =
+    #|{"$id":"https://x.test/noval","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true}}
+  let rem_def =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/rem-def","$defs":{"c":{"$id":"https://x.test/child","type":"string"}}}
+  let root_noval =
+    #|{"$schema":"https://x.test/noval","$id":"https://x.test/root-noval","$defs":{"unused":{"$id":"https://x.test/child","type":"string"}},"$ref":"https://x.test/rem-def#/$defs/c"}
+  let rems_iso : Map[String, String] = Map([
+    ("https://x.test/noval", noval),
+    ("https://x.test/rem-def", rem_def),
+  ])
+  let v_iso = @moon-gbnf.Draft202012Validator::new(root_noval, remotes=rems_iso).unwrap()
+  assert_false(v_iso.is_valid("123"))
+  assert_true(v_iso.is_valid("\"ok\""))
+  let d_iso = @moon-gbnf.SchemaDecoder::new(root_noval, remotes=rems_iso).unwrap()
+  assert_false(d_iso.matches("123"))
+  assert_true(d_iso.matches("\"ok\""))
 }
 
 ///|
@@ -2948,10 +2979,142 @@ test "adversarial R15-P1-04..05 & P2-02: unknown format-assertion error propagat
     bad_direct in [
       "{\"type\":[\"string\",\"string\"]}", "{\"$schema\":42}", "{\"$anchor\":\"123bad\"}",
       "{\"$id\":\"https://x.test/x#frag\"}", "{\"title\":42}", "{\"examples\":42}",
+      "{\"default\":{\"title\":42},\"$ref\":\"#/default\"}", "{\"default\":{\"title\":42},\"$ref\":\"#%2Fdefault\"}",
     ] {
     assert_true(
       @moon-gbnf.compile_json_schema(bad_direct)
       is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
     )
   }
+}
+
+///|
+test "adversarial R16: #%2F routing, 70x65x63/64 feasibility, ...schema# & alias definitions, 40-deep allOf, and enum preindex bounds" {
+  // 1. Percent-encoded #%2F internal $ref routes strict format to Layer 2 and guards embedded $id in Layer 1
+  for
+    s_pct in [
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"components\":{\"schemas\":{\"Ip\":{\"type\":\"string\",\"format\":\"ipv4\"}}},\"$ref\":\"#%2Fcomponents%2Fschemas%2FIp\"}",
+      "{\"default\":{\"type\":\"string\",\"format\":\"ipv4\"},\"$ref\":\"#%2Fdefault\"}",
+    ] {
+    let d_pct = @moon-gbnf.SchemaDecoder::new(
+      s_pct,
+      format_assertion=true,
+      canonical_layer1=true,
+    ).unwrap()
+    assert_eq(d_pct.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+    assert_false(d_pct.matches("\"bad\""))
+    assert_true(d_pct.matches("\"127.0.0.1\""))
+  }
+  let s_pct_emb =
+    #|{"$id":"https://x.test/root","$defs":{"r":{"const":0}},"components":{"schemas":{"Child":{"$id":"https://x.test/child","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}}},"$ref":"#%2Fcomponents%2Fschemas%2FChild"}
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_pct_emb)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 2. 70-char key × 65 branches × 63/64 enums (> 4032 safe cap) fail closed in Layer 1,
+  //    while 70 × 65 × 60 (3900 <= 4032) still compiles cleanly and accepts without overflow.
+  let kb70 = StringBuilder()
+  for _i = 0; _i < 70; _i = _i + 1 {
+    kb70.write_char('x')
+  }
+  let k70 = kb70.to_string()
+  let build_fam = fn(branches : Int32, width : Int32) -> String {
+    let b = StringBuilder()
+    b.write_string("{\"anyOf\":[")
+    for i = 0; i < branches; i = i + 1 {
+      if i > 0 {
+        b.write_char(',')
+      }
+      b.write_string(
+        "{\"type\":\"object\",\"properties\":{\"" + k70 + "\":{\"enum\":[",
+      )
+      for k = 0; k < width; k = k + 1 {
+        if k > 0 {
+          b.write_char(',')
+        }
+        b.write_string((i * width + k).to_string())
+      }
+      b.write_string(
+        "]}},\"required\":[\"" + k70 + "\"],\"additionalProperties\":false}",
+      )
+    }
+    b.write_string("]}")
+    b.to_string()
+  }
+  assert_true(
+    @moon-gbnf.compile_json_schema(build_fam(65, 64))
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  assert_true(
+    @moon-gbnf.compile_json_schema(build_fam(65, 63))
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let cg_ok = @moon-gbnf.compile_json_schema(build_fam(65, 60)).unwrap()
+  let st_ok = @moon-gbnf.GrammarState::new(cg_ok)
+  assert_true(st_ok.accept_str("{\"" + k70 + "\":0}"))
+  assert_true(st_ok.is_complete())
+  assert_false(st_ok.stack_limit_exceeded())
+
+  // 3. Default metaschema with empty fragment (`...schema#`) & preloaded alias `definitions` embedded `$id`
+  let s_frag_def =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema#","$id":"https://x.test/root","$defs":{"r":{"const":0}},"definitions":{"x":{"$id":"https://x.test/child","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}},"$ref":"#/definitions/x"}
+  let v_fd = @moon-gbnf.Draft202012Validator::new(s_frag_def).unwrap()
+  assert_true(v_fd.is_valid("1"))
+  assert_false(v_fd.is_valid("0"))
+
+  let child_defs =
+    #|{"$id":"https://x.test/child","$defs":{"r":{"const":0}},"definitions":{"x":{"$id":"https://x.test/grand","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}},"$ref":"#/definitions/x"}
+  let root_alias_defs = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$id\":\"https://x.test/root\",\"$defs\":{\"c\":" +
+    child_defs +
+    "},\"oneOf\":[{\"$ref\":\"https://x.test/child\"},{\"$ref\":\"https://x.test/alias1\"}]}"
+  let rems_defs : Map[String, String] = Map([
+    ("https://x.test/alias1", child_defs),
+  ])
+  let v_ad = @moon-gbnf.Draft202012Validator::new(
+    root_alias_defs,
+    remotes=rems_defs,
+  ).unwrap()
+  assert_false(v_ad.is_valid("0"))
+  assert_false(v_ad.is_valid("1"))
+
+  // 4. 40-deep allOf wrapper around 100 $defs compiles in O(N) without step-budget blowup
+  let defs100 = StringBuilder()
+  defs100.write_string("{\"type\":\"string\",\"$defs\":{")
+  for i = 0; i < 100; i = i + 1 {
+    if i > 0 {
+      defs100.write_char(',')
+    }
+    defs100.write_string("\"t" + i.to_string() + "\":{}")
+  }
+  defs100.write_string("}}")
+  let mut wrapped = defs100.to_string()
+  for _i = 0; _i < 40; _i = _i + 1 {
+    wrapped = "{\"allOf\":[" + wrapped + "]}"
+  }
+  let cg_wrap = @moon-gbnf.compile_json_schema(wrapped).unwrap()
+  assert_true(cg_wrap.matches("\"s\""))
+  assert_false(cg_wrap.matches("123"))
+
+  // 5. Large embedded fanout (depth 1024 × 512 $id children) initializes cleanly in O(D + K)
+  let o1024 = StringBuilder()
+  let c1024 = StringBuilder()
+  for _i = 0; _i < 1024; _i = _i + 1 {
+    o1024.write_string("{\"items\":")
+    c1024.write_char('}')
+  }
+  let fan512 = StringBuilder()
+  fan512.write_string("{\"anyOf\":[")
+  for i = 0; i < 512; i = i + 1 {
+    if i > 0 {
+      fan512.write_char(',')
+    }
+    fan512.write_string(
+      "{\"$id\":\"https://x.test/r16_" + i.to_string() + "\"}",
+    )
+  }
+  fan512.write_string("]}")
+  let s_fan1024 = o1024.to_string() + fan512.to_string() + c1024.to_string()
+  let v_fan1024 = @moon-gbnf.Draft202012Validator::new(s_fan1024).unwrap()
+  assert_true(v_fan1024.is_valid("[]"))
 }

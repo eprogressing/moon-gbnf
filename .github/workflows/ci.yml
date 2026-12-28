@@ -94,9 +94,14 @@ jobs:
 
       - name: Check Package Archive Hygiene
         run: |
-          pkg_list=$(moon package --list)
+          set -euo pipefail
+          moon package
+          zip=$(ls _build/publish/eprogressing-moon-gbnf-*.zip | head -n 1)
+          test -f "$zip"
+          unzip -t "$zip"
+          pkg_list=$(unzip -Z1 "$zip")
           echo "$pkg_list"
-          if echo "$pkg_list" | grep -E '^(e2e/|web/|bench/|playground_bridge/|RELEASE\.md)'; then
+          if echo "$pkg_list" | grep -E '^(e2e/|web/|bench/|playground_bridge/|RELEASE\.md|_build/|\.env|\.git/)'; then
             echo "ERROR: excluded files leaked into moon package archive!"
             exit 1
           fi
@@ -106,4 +111,3 @@ jobs:
               exit 1
             fi
           done
-          moon package

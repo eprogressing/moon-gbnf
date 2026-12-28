@@ -1915,9 +1915,11 @@ fn SchemaCompiler::flatten_allof(
 /// `false` under `maxItems: 0`, without rejecting valid Layer 2 regexes in unused
 /// `$defs` or exceeding compilation step budgets.
 fn validate_schema_node_shape(
+  root_doc : Json,
   node : Json,
   depth : Int32,
   work_steps : Ref[Int32],
+  visited_refs : Map[String, Bool],
 ) -> Result[Unit, SchemaError] {
   if depth > max_schema_compile_depth {
     return Err(
@@ -1936,7 +1938,10 @@ fn validate_schema_node_shape(
   }
   match node {
     True | False => Ok(())
-    Object(m) => validate_schema_object_shape_depth(m, depth, work_steps)
+    Object(m) =>
+      validate_schema_object_shape_depth(
+        root_doc, m, depth, work_steps, visited_refs,
+      )
     _ =>
       Err(
         UnsupportedSchema("JSON Schema node must be a JSON object or boolean"),
@@ -1946,9 +1951,11 @@ fn validate_schema_node_shape(
 
 ///|
 fn validate_schema_object_shape_depth(
+  root_doc : Json,
   m : Map[String, Json],
   depth : Int32,
   work_steps : Ref[Int32],
+  visited_refs : Map[String, Bool],
 ) -> Result[Unit, SchemaError] {
   if depth > max_schema_compile_depth {
     return Err(
@@ -1964,6 +1971,31 @@ fn validate_schema_object_shape_depth(
         "schema compilation exceeds maximum complexity step budget (\{max_schema_compile_steps})",
       ),
     )
+  }
+  match m.get("$ref") {
+    Some(String(ref_str)) =>
+      if ref_str.has_prefix("#") &&
+        ref_str.length() > 1 &&
+        !visited_refs.contains(ref_str) {
+        visited_refs[ref_str] = true
+        match resolve_json_pointer(root_doc, ref_str) {
+          Ok(target) =>
+            match
+              validate_schema_node_shape(
+                root_doc,
+                target,
+                depth + 1,
+                work_steps,
+                visited_refs,
+              ) {
+              Ok(_) => ()
+              Err(e) => return Err(e)
+            }
+          Err(_) => ()
+        }
+      }
+    Some(_) => return Err(InvalidRef("$ref must be a string"))
+    None => ()
   }
   match m.get("type") {
     Some(tv) =>
@@ -1984,7 +2016,14 @@ fn validate_schema_object_shape_depth(
   match m.get("allOf") {
     Some(Array(vals)) =>
       for sub in vals {
-        match validate_schema_node_shape(sub, depth + 1, work_steps) {
+        match
+          validate_schema_node_shape(
+            root_doc,
+            sub,
+            depth + 1,
+            work_steps,
+            visited_refs,
+          ) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -1999,7 +2038,14 @@ fn validate_schema_object_shape_depth(
           return Err(UnsupportedSchema("\{kw} cannot be empty"))
         }
         for sub in vals {
-          match validate_schema_node_shape(sub, depth + 1, work_steps) {
+          match
+            validate_schema_node_shape(
+              root_doc,
+              sub,
+              depth + 1,
+              work_steps,
+              visited_refs,
+            ) {
             Ok(_) => ()
             Err(e) => return Err(e)
           }
@@ -2015,7 +2061,14 @@ fn validate_schema_object_shape_depth(
         return Err(UnsupportedSchema("'prefixItems' cannot be empty"))
       }
       for sub in vals {
-        match validate_schema_node_shape(sub, depth + 1, work_steps) {
+        match
+          validate_schema_node_shape(
+            root_doc,
+            sub,
+            depth + 1,
+            work_steps,
+            visited_refs,
+          ) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -2031,7 +2084,14 @@ fn validate_schema_object_shape_depth(
     ] {
     match m.get(kw) {
       Some(sub) =>
-        match validate_schema_node_shape(sub, depth + 1, work_steps) {
+        match
+          validate_schema_node_shape(
+            root_doc,
+            sub,
+            depth + 1,
+            work_steps,
+            visited_refs,
+          ) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -2062,7 +2122,14 @@ fn validate_schema_object_shape_depth(
               }
             }
             if first_err is None {
-              match validate_schema_node_shape(sub, depth + 1, work_steps) {
+              match
+                validate_schema_node_shape(
+                  root_doc,
+                  sub,
+                  depth + 1,
+                  work_steps,
+                  visited_refs,
+                ) {
                 Ok(_) => ()
                 Err(e) => first_err = Some(e)
               }
@@ -2281,14 +2348,6 @@ fn validate_schema_object_shape_depth(
 }
 
 ///|
-fn validate_schema_object_shape(
-  m : Map[String, Json],
-  work_steps : Ref[Int32],
-) -> Result[Unit, SchemaError] {
-  validate_schema_object_shape_depth(m, 0, work_steps)
-}
-
-///|
 fn SchemaCompiler::flatten_allof_inner(
   self : SchemaCompiler,
   node : Json,
@@ -2304,10 +2363,6 @@ fn SchemaCompiler::flatten_allof_inner(
     }
     Object(m) => {
       match reject_unsupported_keywords(m) {
-        Ok(_) => ()
-        Err(e) => return Err(e)
-      }
-      match validate_schema_object_shape(m, self.work_steps) {
         Ok(_) => ()
         Err(e) => return Err(e)
       }
@@ -4364,10 +4419,13 @@ fn compile_json_schema_with_gbnf(
     )
   }
   let compiler = SchemaCompiler::new(doc)
-  // Validate the entire schema document's keyword shapes and nested subschema
-  // structure ONCE in O(N) (bounded by `max_schema_compile_depth` and `work_steps`)
-  // so direct compilation and `allOf`/`maxItems: 0` paths enforce identical diagnostics.
-  match validate_schema_node_shape(doc, 0, compiler.work_steps) {
+  // Validate the entire schema document's keyword shapes, nested subschemas, and
+  // reachable internal `#...` `$ref` targets ONCE in O(N) (bounded by
+  // `max_schema_compile_depth` and `work_steps`) so direct compilation, `$ref`
+  // targets, and `allOf`/`maxItems: 0` paths enforce identical diagnostics.
+  let validated_refs : Map[String, Bool] = Map([])
+  match
+    validate_schema_node_shape(doc, doc, 0, compiler.work_steps, validated_refs) {
     Ok(_) => ()
     Err(err) => return Err(err)
   }

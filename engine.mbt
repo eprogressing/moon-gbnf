@@ -952,7 +952,8 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
       resolved_naturally = true
       break
     }
-    if next_stacks.length() > 64 &&
+    if !can_exceed_cap &&
+      next_stacks.length() > 64 &&
       wide_steps >= 72 &&
       next_stacks.length() <= g_stacks.length() {
       resolved_naturally = true

@@ -78,6 +78,7 @@ struct SchemaDecoder {
   mut last_mh_path : Array[PathSeg]?
   mut last_mh_schemas : Array[(Json, SchemaResource, String, Bool)]
   mut last_mh_cost : Int32
+  mut last_mh_trie_id : Int32
 }
 
 ///|
@@ -132,9 +133,10 @@ fn enqueue_schema_children(
 }
 
 ///|
-/// Push any internal `#/...` `$ref` target reachable from `obj` onto `work` (cycle-safe)
-/// so conservative routing checks cover OpenAPI `#/components/schemas/...`, `#/definitions/...`,
-/// `#/default`, and custom containers.
+/// Push any internal `#...` `$ref` JSON Pointer target (including percent-encoded
+/// fragments such as `#%2Fcomponents%2Fschemas%2FIp` per RFC 6901 §6) reachable
+/// from `obj` onto `work` (cycle-safe) so conservative routing checks cover OpenAPI
+/// `#/components/schemas/...`, `#/definitions/...`, `#/default`, and custom containers.
 fn enqueue_internal_ref_target(
   root : Json,
   obj : Map[String, Json],
@@ -142,7 +144,8 @@ fn enqueue_internal_ref_target(
   work : Array[Json],
 ) -> Unit {
   match obj.get("$ref") {
-    Some(String(ref_str)) if ref_str.has_prefix("#/") &&
+    Some(String(ref_str)) if ref_str.has_prefix("#") &&
+      ref_str.length() > 1 &&
       !visited_refs.contains(ref_str) => {
       visited_refs[ref_str] = true
       match resolve_json_pointer(root, ref_str) {
@@ -467,6 +470,7 @@ pub fn SchemaDecoder::new(
           last_mh_path: None,
           last_mh_schemas: [],
           last_mh_cost: 0,
+          last_mh_trie_id: -1,
         })
       Err(UnsupportedSchema(_)) | Err(InvalidRef(_)) => ()
       Err(e) => return Err(e)
@@ -521,6 +525,7 @@ pub fn SchemaDecoder::new(
     last_mh_path: None,
     last_mh_schemas: [],
     last_mh_cost: 0,
+    last_mh_trie_id: -1,
   })
 }
 
@@ -567,6 +572,7 @@ fn SchemaDecoder::build_staged_layer2(self : SchemaDecoder) -> SchemaDecoder? {
     last_mh_path: None,
     last_mh_schemas: [],
     last_mh_cost: 0,
+    last_mh_trie_id: -1,
   }
   for ch in self.raw_buf {
     if !staged.accept_char(ch) {
@@ -595,6 +601,7 @@ fn SchemaDecoder::commit_staged_layer2(
   self.last_mh_path = staged.last_mh_path
   self.last_mh_schemas = staged.last_mh_schemas
   self.last_mh_cost = staged.last_mh_cost
+  self.last_mh_trie_id = staged.last_mh_trie_id
 }
 
 ///|
@@ -799,45 +806,71 @@ fn SchemaDecoder::evict_mh_trie_keeping_ancestors(
     cur_id = next_id
   }
   self.mh_trie = fresh
+  self.last_mh_trie_id = -1
   cur_id
 }
 
 ///|
-/// Ensure a trie node exists for `path[0..=depth_idx]` and store `(schemas, cost)`
-/// while strictly enforcing `self.mh_trie.length() - 1 <= max_mh_cache_entries` (512).
-fn SchemaDecoder::mh_trie_store_at(
+/// Advance or insert a single child node under `parent_id` for `path[depth_idx]`,
+/// storing `(schemas, cost)` in O(1) while enforcing `mh_trie.length() - 1 <= 512`.
+/// Returns the child trie node ID (or `-1` if beyond the depth cap).
+fn SchemaDecoder::mh_trie_step_or_insert(
   self : SchemaDecoder,
+  parent_id : Int32,
   path : Array[PathSeg],
   depth_idx : Int32,
   schemas : Array[(Json, SchemaResource, String, Bool)],
   cost : Int32,
-) -> Unit {
+) -> Int32 {
   if depth_idx >= max_mh_cache_entries {
-    return
+    return -1
   }
-  let mut cur_id : Int32 = 0
-  for i = 0; i <= depth_idx; i = i + 1 {
-    let seg = path[i]
-    match self.mh_trie_step(cur_id, seg) {
-      Some(next_id) => cur_id = next_id
-      None => {
-        if self.mh_trie.length() - 1 >= max_mh_cache_entries {
-          cur_id = self.evict_mh_trie_keeping_ancestors(path, i)
+  let mut cur_id = parent_id
+  if cur_id < 0 || cur_id >= self.mh_trie.length() {
+    cur_id = 0
+    for i = 0; i < depth_idx; i = i + 1 {
+      let seg = path[i]
+      match self.mh_trie_step(cur_id, seg) {
+        Some(next_id) => cur_id = next_id
+        None => {
           if self.mh_trie.length() - 1 >= max_mh_cache_entries {
-            return
+            cur_id = self.evict_mh_trie_keeping_ancestors(path, i)
+            if self.mh_trie.length() - 1 >= max_mh_cache_entries {
+              return -1
+            }
           }
+          let next_id = self.mh_trie.length()
+          self.mh_trie.push(PathTrieNode::new())
+          match seg {
+            PathSeg::Key(k) => self.mh_trie[cur_id].key_edges[k] = next_id
+            PathSeg::Index(idx) => self.mh_trie[cur_id].idx_edges[idx] = next_id
+          }
+          cur_id = next_id
         }
-        let next_id = self.mh_trie.length()
-        self.mh_trie.push(PathTrieNode::new())
-        match seg {
-          PathSeg::Key(k) => self.mh_trie[cur_id].key_edges[k] = next_id
-          PathSeg::Index(idx) => self.mh_trie[cur_id].idx_edges[idx] = next_id
-        }
-        cur_id = next_id
       }
     }
   }
-  self.mh_trie[cur_id].cached = Some((schemas, cost))
+  let seg = path[depth_idx]
+  let child_id = match self.mh_trie_step(cur_id, seg) {
+    Some(next_id) => next_id
+    None => {
+      if self.mh_trie.length() - 1 >= max_mh_cache_entries {
+        cur_id = self.evict_mh_trie_keeping_ancestors(path, depth_idx)
+        if self.mh_trie.length() - 1 >= max_mh_cache_entries {
+          return -1
+        }
+      }
+      let next_id = self.mh_trie.length()
+      self.mh_trie.push(PathTrieNode::new())
+      match seg {
+        PathSeg::Key(k) => self.mh_trie[cur_id].key_edges[k] = next_id
+        PathSeg::Index(idx) => self.mh_trie[cur_id].idx_edges[idx] = next_id
+      }
+      next_id
+    }
+  }
+  self.mh_trie[child_id].cached = Some((schemas, cost))
+  child_id
 }
 
 ///|
@@ -845,8 +878,8 @@ fn SchemaDecoder::mh_trie_store_at(
 /// apply unconditionally to the JSON value located at `path` from the root document.
 ///
 /// Cache invariants:
-/// - Compact integer path-trie (`mh_trie`) gives strictly O(1)-per-segment lookup
-///   with zero prefix-string allocation or quadratic hashing, bounded at `<= 512` nodes.
+/// - Compact integer path-trie (`mh_trie`) gives O(1)-per-segment lookup and
+///   incremental continuation from `last_mh_trie_id`, bounded at `<= 512` nodes.
 /// - Every cached entry records its exact cumulative logical regex cost (`Int32`)
 ///   and charges that cost on hit (falling through if `prune_steps + cost` exceeds
 ///   `max_layer2_prune_steps`), guaranteeing cache-warming never alters pruning outcomes.
@@ -861,67 +894,119 @@ fn SchemaDecoder::resolve_must_hold(
   if plen == 0 {
     return self.root_must_hold
   }
-  match self.last_mh_path {
-    Some(prev) if prev == path &&
-      prune_steps.val + self.last_mh_cost <= max_layer2_prune_steps => {
-      prune_steps.val += self.last_mh_cost
-      return self.last_mh_schemas
-    }
-    _ => ()
-  }
   let mut current = self.root_must_hold
   let mut start_idx = 0
   let mut total_cost : Int32 = 0
-  // Walk `mh_trie` from root in O(depth) (exiting immediately on first missing edge,
-  // zero string concatenation or prefix hashing) to find exact hit or longest cached ancestor.
-  if self.mh_trie.length() > 1 {
-    let mut cur_id : Int32 = 0
-    for i = 0; i < plen; i = i + 1 {
-      match self.mh_trie_step(cur_id, path[i]) {
-        Some(next_id) => {
-          cur_id = next_id
-          match self.mh_trie[cur_id].cached {
-            Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
-              max_layer2_prune_steps => {
-              current = cached
-              start_idx = i + 1
-              total_cost = cached_cost
-            }
-            _ => ()
+  let mut write_trie_id : Int32 = 0
+  let mut matched_last_prefix = false
+  match self.last_mh_path {
+    Some(prev) if prune_steps.val + self.last_mh_cost <= max_layer2_prune_steps => {
+      let prev_len = prev.length()
+      if prev_len == plen && prev == path {
+        prune_steps.val += self.last_mh_cost
+        return self.last_mh_schemas
+      }
+      // Fast O(1)-hash incremental continuation when extending `last_mh_path` by 1 segment
+      // (the dominant path during deep JSON descent, eliminating O(D^2*L) re-hashing).
+      if prev_len == plen - 1 &&
+        self.last_mh_trie_id >= 0 &&
+        self.last_mh_trie_id < self.mh_trie.length() {
+        let mut is_pref = true
+        for i = 0; i < prev_len; i = i + 1 {
+          if prev[i] != path[i] {
+            is_pref = false
+            break
           }
         }
-        None => break
-      }
-    }
-  }
-  if start_idx == plen {
-    prune_steps.val += total_cost
-    if allow_cache_write {
-      self.last_mh_path = Some(path)
-      self.last_mh_schemas = current
-      self.last_mh_cost = total_cost
-    }
-    return current
-  }
-  // Also check `last_mh_path` if it is an even longer strict prefix than `start_idx`.
-  match self.last_mh_path {
-    Some(prev) if prev.length() > start_idx &&
-      prev.length() < plen &&
-      prune_steps.val + self.last_mh_cost <= max_layer2_prune_steps => {
-      let mut is_pref = true
-      for i = 0; i < prev.length(); i = i + 1 {
-        if prev[i] != path[i] {
-          is_pref = false
-          break
+        if is_pref {
+          matched_last_prefix = true
+          match self.mh_trie_step(self.last_mh_trie_id, path[plen - 1]) {
+            Some(child_id) =>
+              match self.mh_trie[child_id].cached {
+                Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
+                  max_layer2_prune_steps => {
+                  prune_steps.val += cached_cost
+                  if allow_cache_write {
+                    self.last_mh_path = Some(path)
+                    self.last_mh_schemas = cached
+                    self.last_mh_cost = cached_cost
+                    self.last_mh_trie_id = child_id
+                  }
+                  return cached
+                }
+                _ => {
+                  current = self.last_mh_schemas
+                  start_idx = prev_len
+                  total_cost = self.last_mh_cost
+                  write_trie_id = self.last_mh_trie_id
+                }
+              }
+            None => {
+              current = self.last_mh_schemas
+              start_idx = prev_len
+              total_cost = self.last_mh_cost
+              write_trie_id = self.last_mh_trie_id
+            }
+          }
         }
-      }
-      if is_pref {
-        current = self.last_mh_schemas
-        start_idx = prev.length()
-        total_cost = self.last_mh_cost
       }
     }
     _ => ()
+  }
+  if !matched_last_prefix {
+    // Walk `mh_trie` from root in O(depth) to find exact hit or longest cached ancestor.
+    if self.mh_trie.length() > 1 {
+      let mut cur_id : Int32 = 0
+      for i = 0; i < plen; i = i + 1 {
+        match self.mh_trie_step(cur_id, path[i]) {
+          Some(next_id) => {
+            cur_id = next_id
+            match self.mh_trie[cur_id].cached {
+              Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
+                max_layer2_prune_steps => {
+                current = cached
+                start_idx = i + 1
+                total_cost = cached_cost
+                write_trie_id = cur_id
+              }
+              _ => ()
+            }
+          }
+          None => break
+        }
+      }
+    }
+    if start_idx == plen {
+      prune_steps.val += total_cost
+      if allow_cache_write {
+        self.last_mh_path = Some(path)
+        self.last_mh_schemas = current
+        self.last_mh_cost = total_cost
+        self.last_mh_trie_id = write_trie_id
+      }
+      return current
+    }
+    // Also check `last_mh_path` if it is an even longer strict prefix than `start_idx`.
+    match self.last_mh_path {
+      Some(prev) if prev.length() > start_idx &&
+        prev.length() < plen &&
+        prune_steps.val + self.last_mh_cost <= max_layer2_prune_steps => {
+        let mut is_pref = true
+        for i = 0; i < prev.length(); i = i + 1 {
+          if prev[i] != path[i] {
+            is_pref = false
+            break
+          }
+        }
+        if is_pref {
+          current = self.last_mh_schemas
+          start_idx = prev.length()
+          total_cost = self.last_mh_cost
+          write_trie_id = self.last_mh_trie_id
+        }
+      }
+      _ => ()
+    }
   }
   if total_cost > 0 {
     prune_steps.val += total_cost
@@ -1109,10 +1194,21 @@ fn SchemaDecoder::resolve_must_hold(
         }
     }
     current = expand_unconditional_schemas(self.validator, next_seeds)
-    if allow_cache_write && !deferred_regex && seg_i + 1 < plen {
-      self.mh_trie_store_at(path, seg_i, current, total_cost)
+    if allow_cache_write && !deferred_regex {
+      write_trie_id = self.mh_trie_step_or_insert(
+        write_trie_id, path, seg_i, current, total_cost,
+      )
     }
     if current.length() == 0 {
+      if allow_cache_write && !deferred_regex && seg_i + 1 < plen {
+        write_trie_id = self.mh_trie_step_or_insert(
+          -1,
+          path,
+          plen - 1,
+          current,
+          total_cost,
+        )
+      }
       break
     }
   }
@@ -1120,7 +1216,7 @@ fn SchemaDecoder::resolve_must_hold(
     self.last_mh_path = Some(path)
     self.last_mh_schemas = current
     self.last_mh_cost = total_cost
-    self.mh_trie_store_at(path, plen - 1, current, total_cost)
+    self.last_mh_trie_id = write_trie_id
   }
   current
 }
@@ -2841,6 +2937,7 @@ pub fn SchemaDecoder::clone(self : SchemaDecoder) -> SchemaDecoder {
     last_mh_path: self.last_mh_path,
     last_mh_schemas: self.last_mh_schemas,
     last_mh_cost: self.last_mh_cost,
+    last_mh_trie_id: self.last_mh_trie_id,
   }
 }
 
@@ -2872,6 +2969,7 @@ pub fn SchemaDecoder::reset(self : SchemaDecoder) -> Unit {
   self.last_mh_path = None
   self.last_mh_schemas = []
   self.last_mh_cost = 0
+  self.last_mh_trie_id = -1
 }
 
 ///|

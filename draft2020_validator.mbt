@@ -536,12 +536,42 @@ fn preindex_enum_cache(
   let mut total_nodes : Int32 = 0
   let mut total_ptr_chars : Int32 = 0
 
+  let step_trie = fn(t : EmbeddedTrieNode?, seg : String) -> EmbeddedTrieNode? {
+    match t {
+      Some(node) => node.children.get(seg)
+      None => None
+    }
+  }
+  let add_seg_ptr_len = fn(base_len : Int32, seg : String) -> Int32 {
+    let cap = max_total_ptr_chars + 1
+    if base_len >= cap {
+      return cap
+    }
+    let mut len = base_len + 1 + seg.length()
+    if len >= cap {
+      return cap
+    }
+    for c in seg {
+      if c == '~' || c == '/' {
+        len += 1
+        if len >= cap {
+          return cap
+        }
+      }
+    }
+    len
+  }
+
   let index_tree = fn(start_res : SchemaResource, start_doc : Json) -> Unit {
-    let work : Array[(SchemaResource, Json, PtrNode, Bool, Bool)] = [
+    let work : Array[
+      (SchemaResource, Json, PtrNode, Int32, EmbeddedTrieNode?, Bool, Bool),
+    ] = [
       (
         start_res,
         start_doc,
         PtrNode::PtrRoot,
+        0,
+        Some(start_res.embedded_trie),
         true,
         !registry.collided_uris.contains(start_res.canonical_uri),
       ),
@@ -550,36 +580,55 @@ fn preindex_enum_cache(
     while head < work.length() &&
           cache.length() < max_tables &&
           total_nodes < max_preindex_nodes {
-      let (current_res, node, pointer_node, is_resource_root, can_index) = work[head]
+      let (
+        current_res,
+        node,
+        pointer_node,
+        ptr_char_len,
+        cur_trie,
+        is_resource_root,
+        can_index,
+      ) = work[head]
       head += 1
       total_nodes += 1
       let obj = match node {
         Object(m) => m
         _ => continue
       }
-      let (active_res, active_ptr, active_can_index) = if !is_resource_root {
+      // O(1) incremental trie transition for embedded `$id` boundaries (O(D + K) total).
+      let (active_res, active_ptr, active_ptr_len, active_trie, active_can_index
+      ) = if !is_resource_root {
         match obj.get("$id") {
           Some(String(id_str)) if is_valid_id_value(id_str) =>
-            match current_res.lookup_embedded_ptr(pointer_node) {
-              Some(embedded_res) =>
-                (
-                  embedded_res,
-                  PtrNode::PtrRoot,
-                  !registry.collided_uris.contains(embedded_res.canonical_uri),
-                )
-              None => (current_res, pointer_node, false)
+            match cur_trie {
+              Some(tnode) =>
+                match tnode.resource {
+                  Some(embedded_res) =>
+                    (
+                      embedded_res,
+                      PtrNode::PtrRoot,
+                      0,
+                      Some(embedded_res.embedded_trie),
+                      !registry.collided_uris.contains(
+                        embedded_res.canonical_uri,
+                      ),
+                    )
+                  None =>
+                    (current_res, pointer_node, ptr_char_len, cur_trie, false)
+                }
+              None => (current_res, pointer_node, ptr_char_len, cur_trie, false)
             }
-          _ => (current_res, pointer_node, can_index)
+          _ => (current_res, pointer_node, ptr_char_len, cur_trie, can_index)
         }
       } else {
-        (current_res, pointer_node, can_index)
+        (current_res, pointer_node, ptr_char_len, cur_trie, can_index)
       }
 
       // Only materialize the JSON Pointer string when this node actually declares a
-      // cacheable large `enum` AND total materialized pointer budget permits.
+      // cacheable large `enum` AND adding its exact pointer length stays <= `max_total_ptr_chars`.
       if active_can_index &&
         cache.length() < max_tables &&
-        total_ptr_chars < max_total_ptr_chars &&
+        active_ptr_len <= max_total_ptr_chars - total_ptr_chars &&
         !registry.collided_uris.contains(active_res.canonical_uri) {
         match obj.get("enum") {
           Some(Array(allowed) as enum_json) if allowed.length() >= 16 => {
@@ -627,22 +676,35 @@ fn preindex_enum_cache(
         }
       }
 
-      // Enqueue Draft 2020-12 schema-position children in O(1) per child via `PtrNode`.
+      // Enqueue Draft 2020-12 schema-position children in O(1) per child via `PtrNode` + trie cursor.
       obj.each(fn(k, v) {
         if is_single_subschema_keyword(k) {
           work.push(
-            (active_res, v, ptr_seg(active_ptr, k), false, active_can_index),
+            (
+              active_res,
+              v,
+              ptr_seg(active_ptr, k),
+              add_seg_ptr_len(active_ptr_len, k),
+              step_trie(active_trie, k),
+              false,
+              active_can_index,
+            ),
           )
         } else if is_array_subschema_keyword(k) {
           match v {
             Array(arr) => {
               let base_ptr = ptr_seg(active_ptr, k)
+              let base_len = add_seg_ptr_len(active_ptr_len, k)
+              let base_trie = step_trie(active_trie, k)
               for i = 0; i < arr.length(); i = i + 1 {
+                let iseg = i.to_string()
                 work.push(
                   (
                     active_res,
                     arr[i],
-                    ptr_seg(base_ptr, i.to_string()),
+                    ptr_seg(base_ptr, iseg),
+                    add_seg_ptr_len(base_len, iseg),
+                    step_trie(base_trie, iseg),
                     false,
                     active_can_index,
                   ),
@@ -658,12 +720,16 @@ fn preindex_enum_cache(
           match v {
             Object(submap) => {
               let base_ptr = ptr_seg(active_ptr, k)
+              let base_len = add_seg_ptr_len(active_ptr_len, k)
+              let base_trie = step_trie(active_trie, k)
               submap.each(fn(subk, subv) {
                 work.push(
                   (
                     active_res,
                     subv,
                     ptr_seg(base_ptr, subk),
+                    add_seg_ptr_len(base_len, subk),
+                    step_trie(base_trie, subk),
                     false,
                     active_can_index,
                   ),

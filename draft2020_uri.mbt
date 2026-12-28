@@ -844,7 +844,7 @@ fn PtrNode::to_pointer_string(self : PtrNode) -> String {
 priv struct SchemaResource {
   canonical_uri : String
   schema : Json
-  mut dialect_schema_uri : String?
+  dialect_schema_uri : String?
   embedded_trie : EmbeddedTrieNode
   anchors : Map[String, (Json, PtrNode)]
   dynamic_anchors : Map[String, (Json, PtrNode)]
@@ -873,34 +873,6 @@ fn SchemaResource::lookup_embedded(
     }
   }
   cur.resource
-}
-
-///|
-/// Look up a direct embedded `$id` child resource by `PtrNode` without allocating
-/// any pointer string.
-fn SchemaResource::lookup_embedded_ptr(
-  self : SchemaResource,
-  ptr_node : PtrNode,
-) -> SchemaResource? {
-  let segs : Array[String] = []
-  let mut cur = ptr_node
-  while true {
-    match cur {
-      PtrRoot => break
-      PtrSeg(parent, seg, _) => {
-        segs.push(seg)
-        cur = parent
-      }
-    }
-  }
-  let mut node = self.embedded_trie
-  for i = segs.length() - 1; i >= 0; i = i - 1 {
-    match node.children.get(segs[i]) {
-      Some(next) => node = next
-      None => return None
-    }
-  }
-  node.resource
 }
 
 ///|
@@ -963,58 +935,98 @@ fn is_map_subschema_keyword(key : String) -> Bool {
 }
 
 ///|
+/// Return `true` iff `dialect_uri` identifies the default Draft 2020-12 metaschema,
+/// normalizing any trailing empty `#` fragment per Core §8.2.1.
+fn is_default_draft2020_dialect(dialect_uri : String?) -> Bool {
+  match dialect_uri {
+    Some(d) => strip_empty_fragment(d) == default_draft2020_metaschema_uri
+    None => false
+  }
+}
+
+///|
 fn is_map_subschema_keyword_for_dialect(
   key : String,
   dialect_uri : String?,
 ) -> Bool {
   is_map_subschema_keyword(key) ||
-  (
-    key == "definitions" &&
-    dialect_uri == Some(default_draft2020_metaschema_uri)
-  )
+  (key == "definitions" && is_default_draft2020_dialect(dialect_uri))
 }
 
 ///|
-/// Register a `SchemaResource` into `resources[uri]` while preserving inherited
-/// dialects across BOTH canonical URIs and preloaded retrieval-URI aliases
-/// (mutating `existing.dialect_schema_uri` in place when upgrading an identical
-/// bare remote so all aliases share the exact same effective dialect).
+/// Register a `SchemaResource` into `resources[uri]` while keeping resource identity
+/// and effective dialect 100% consistent across canonical URIs and all preloaded
+/// retrieval-URI aliases, without ever mutating any `SchemaResource` in place.
+///
+/// Returns `(effective_resource, reused_identical)` where `reused_identical` is `true`
+/// iff an existing byte-identical resource was retained in place of `candidate`.
 fn register_resource_uri(
   resources : Map[String, SchemaResource],
   collided_uris : Map[String, Bool],
   uri : String,
   candidate : SchemaResource,
   prefer_override : Bool,
-  from_root : Bool,
-) -> Unit {
+) -> (SchemaResource, Bool) {
   match resources.get(uri) {
-    None => resources[uri] = candidate
+    None => {
+      resources[uri] = candidate
+      (candidate, false)
+    }
     Some(existing) =>
       if !json_deep_equal(existing.schema, candidate.schema) {
         collided_uris[uri] = true
         if prefer_override {
           resources[uri] = candidate
+          (candidate, false)
+        } else {
+          (existing, false)
         }
       } else {
         match (existing.dialect_schema_uri, candidate.dialect_schema_uri) {
-          (None, Some(d)) => {
-            // Upgrade the existing resource IN PLACE so every retrieval URI alias
-            // pointing to `existing` immediately shares the inherited dialect.
-            existing.dialect_schema_uri = Some(d)
+          (None, Some(_)) => {
+            // Rebind `uri` AND every retrieval-URI alias currently pointing to any
+            // bare (`None`-dialect) byte-identical resource with `canonical_uri == uri`
+            // directly to `candidate`, so all aliases share `candidate`'s effective
+            // dialect, `embedded_trie`, `anchors`, and `dynamic_anchors`.
             resources[uri] = candidate
+            let alias_keys : Array[String] = []
+            resources.each(fn(k, r) {
+              if r.canonical_uri == uri &&
+                r.dialect_schema_uri is None &&
+                json_deep_equal(r.schema, candidate.schema) {
+                alias_keys.push(k)
+              }
+            })
+            for k in alias_keys {
+              resources[k] = candidate
+            }
+            (candidate, false)
           }
-          (Some(_), None) => ()
+          (Some(_), None) => (existing, true)
           (Some(d1), Some(d2)) =>
-            if d1 != d2 {
+            if strip_empty_fragment(d1) != strip_empty_fragment(d2) {
+              // Conflicting explicit dialects: never mutate `existing` in place so
+              // remote embedded subtrees keep their own declared/inherited dialect.
               collided_uris[uri] = true
-              if prefer_override || from_root {
-                existing.dialect_schema_uri = Some(d2)
+              if prefer_override {
                 resources[uri] = candidate
+                (candidate, false)
+              } else {
+                (existing, false)
               }
             } else if prefer_override {
               resources[uri] = candidate
+              (candidate, false)
+            } else {
+              (existing, true)
             }
-          (None, None) => if prefer_override { resources[uri] = candidate }
+          (None, None) =>
+            if prefer_override {
+              resources[uri] = candidate
+              (candidate, false)
+            } else {
+              (existing, true)
+            }
         }
       }
   }
@@ -1034,7 +1046,6 @@ fn index_subschema(
   initial_node : Json,
   initial_ptr : PtrNode,
   initial_is_root : Bool,
-  from_root : Bool,
 ) -> Result[Unit, String] {
   let work : Array[(SchemaResource, Json, PtrNode, Bool)] = [
     (initial_res, initial_node, initial_ptr, initial_is_root),
@@ -1083,8 +1094,8 @@ fn index_subschema(
             pointer_node,
           )
           trie_slot.resource = Some(new_res)
-          register_resource_uri(
-            resources, collided_uris, new_uri, new_res, false, from_root,
+          let _ = register_resource_uri(
+            resources, collided_uris, new_uri, new_res, false,
           )
           (new_res, PtrNode::PtrRoot)
         }
@@ -1109,8 +1120,9 @@ fn index_subschema(
     // Enqueue Draft 2020-12 schema-position children (never const/enum/unknown keywords).
     // When explicit default metaschema enables legacy `definitions` (Appendix A), push
     // `definitions` BEFORE `$defs` on the LIFO stack so `$defs` is always processed first.
-    let allow_legacy_defs = active_res.dialect_schema_uri ==
-      Some(default_draft2020_metaschema_uri)
+    let allow_legacy_defs = is_default_draft2020_dialect(
+      active_res.dialect_schema_uri,
+    )
     if allow_legacy_defs {
       match obj.get("definitions") {
         Some(Object(submap)) => {
@@ -1163,7 +1175,6 @@ fn index_document(
   doc : Json,
   initial_base : String,
   prefer_override~ : Bool = false,
-  from_root~ : Bool = false,
 ) -> Result[(String, SchemaResource), String] {
   let base_norm = strip_empty_fragment(initial_base)
   let canonical_uri = match doc {
@@ -1191,24 +1202,20 @@ fn index_document(
     anchors: Map([]),
     dynamic_anchors: Map([]),
   }
-  register_resource_uri(
-    resources, collided_uris, canonical_uri, res, prefer_override, from_root,
+  let (winner, reused_identical) = register_resource_uri(
+    resources, collided_uris, canonical_uri, res, prefer_override,
   )
+  let bound_res = if reused_identical { winner } else { res }
   if base_norm.length() > 0 && base_norm != canonical_uri {
-    register_resource_uri(
-      resources, collided_uris, base_norm, res, false, from_root,
+    let _ = register_resource_uri(
+      resources, collided_uris, base_norm, bound_res, false,
     )
   }
+  if reused_identical {
+    return Ok((canonical_uri, bound_res))
+  }
   match
-    index_subschema(
-      resources,
-      collided_uris,
-      res,
-      doc,
-      PtrNode::PtrRoot,
-      true,
-      from_root,
-    ) {
+    index_subschema(resources, collided_uris, res, doc, PtrNode::PtrRoot, true) {
     Ok(_) => Ok((canonical_uri, res))
     Err(msg) => Err(msg)
   }
@@ -1266,7 +1273,6 @@ fn SchemaRegistry::new(
       root_schema,
       "",
       prefer_override=true,
-      from_root=true,
     ) {
     Ok(pair) => pair
     Err(msg) => return Err(msg)
