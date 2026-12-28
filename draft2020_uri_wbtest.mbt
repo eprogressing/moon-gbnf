@@ -11,7 +11,19 @@ fn SchemaRegistry::resolve_ref(
   base_uri : String,
   ref_str : String,
 ) -> (SchemaResource, Json, String, Bool)? {
-  match self.resolve_ref_checked(base_uri, ref_str) {
+  let norm_base = strip_empty_fragment(base_uri)
+  let from_res = match self.lookup_resource(norm_base) {
+    Some(r) => r
+    None =>
+      {
+        canonical_uri: norm_base,
+        schema: Json::object(Map([])),
+        dialect_schema_uri: None,
+        anchors: Map([]),
+        dynamic_anchors: Map([]),
+      }
+  }
+  match self.resolve_ref_from_checked(from_res, ref_str) {
     Some((res, sub, ptr, is_dyn, _)) => Some((res, sub, ptr, is_dyn))
     None => None
   }

@@ -2130,3 +2130,301 @@ test "adversarial R12: non-schema $ref/$id & duplicate $id isolation, witness-ba
     is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
   )
 }
+
+///|
+test "adversarial R13: decoupled embedded $id scope, definitions ignored, deterministic must_hold_cache, Layer 1 probe + runtime fallback, O(N) PtrNode preindex, shared patternProperties chars, shape & ancestor cache" {
+  // 1a. R13-P0-01 (Gemini): Non-schema $ref -> schema $ref -> embedded $id preserves base URI, $schema dialect, and $dynamicAnchor
+  let s_nonschema_chain =
+    #|{"$id":"https://example.com/root","$defs":{"rule":{"const":0},"wrapper":{"$id":"https://example.com/child","$defs":{"rule":{"const":1}},"$ref":"#/$defs/rule"}},"custom":{"$ref":"#/$defs/wrapper"},"$ref":"#/custom"}
+  let v_nsc = @moon-gbnf.Draft202012Validator::new(s_nonschema_chain).unwrap()
+  assert_true(v_nsc.is_valid("1"))
+  assert_false(v_nsc.is_valid("0"))
+  let d_nsc = @moon-gbnf.SchemaDecoder::new(s_nonschema_chain).unwrap()
+  assert_true(d_nsc.matches("1"))
+  assert_false(d_nsc.matches("0"))
+
+  // Embedded $id with custom no-validation dialect reached through non-schema $ref
+  let no_val_meta =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://example.com/meta-noval","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true}}
+  let s_nsc_dialect =
+    #|{"$id":"https://example.com/root","$defs":{"wrapper":{"$id":"https://example.com/child","$schema":"https://example.com/meta-noval","type":"string"}},"custom":{"$ref":"#/$defs/wrapper"},"$ref":"#/custom"}
+  let remotes_nv : Map[String, String] = Map([
+    ("https://example.com/meta-noval", no_val_meta),
+  ])
+  let v_nscd = @moon-gbnf.Draft202012Validator::new(
+    s_nsc_dialect,
+    remotes=remotes_nv,
+  ).unwrap()
+  assert_true(v_nscd.is_valid("123"))
+  let d_nscd = @moon-gbnf.SchemaDecoder::new(s_nsc_dialect, remotes=remotes_nv).unwrap()
+  assert_true(d_nscd.matches("123"))
+
+  // Unused empty-string $id sibling never breaks validator/decoder parity
+  let s_unused_dup =
+    #|{"$id":"https://example.com/root","$defs":{"unused":{"$id":""},"rule":{"const":0},"child":{"$id":"https://example.com/child","$defs":{"rule":{"const":1}},"$ref":"#/$defs/rule"}},"properties":{"x":{"$ref":"#/$defs/child"}}}
+  let v_ud = @moon-gbnf.Draft202012Validator::new(s_unused_dup).unwrap()
+  let d_ud = @moon-gbnf.SchemaDecoder::new(s_unused_dup).unwrap()
+  assert_true(v_ud.is_valid("{\"x\":1}"))
+  assert_false(v_ud.is_valid("{\"x\":0}"))
+  assert_true(d_ud.matches("{\"x\":1}"))
+  assert_false(d_ud.matches("{\"x\":0}"))
+
+  // 1b. R13-P0-01 (Codex): Byte-identical preloaded remote & duplicate sibling embedded $id preserve embedded $id scope
+  let child_json =
+    #|{"$id":"https://example.com/child","$defs":{"rule":{"const":1}},"$ref":"#/$defs/rule"}
+  let s_preloaded =
+    #|{"$id":"https://example.com/root","$defs":{"rule":{"const":0},"child":{"$id":"https://example.com/child","$defs":{"rule":{"const":1}},"$ref":"#/$defs/rule"}},"properties":{"x":{"$ref":"#/$defs/child"}}}
+  let remotes_pre : Map[String, String] = Map([
+    ("https://example.com/child", child_json),
+  ])
+  let v_pre = @moon-gbnf.Draft202012Validator::new(
+    s_preloaded,
+    remotes=remotes_pre,
+  ).unwrap()
+  let d_pre = @moon-gbnf.SchemaDecoder::new(s_preloaded, remotes=remotes_pre).unwrap()
+  assert_true(v_pre.is_valid("{\"x\":1}"))
+  assert_false(v_pre.is_valid("{\"x\":0}"))
+  assert_true(d_pre.matches("{\"x\":1}"))
+  assert_false(d_pre.matches("{\"x\":0}"))
+
+  let s_dup_embedded =
+    #|{"$id":"https://example.com/root","$defs":{"rule":{"const":0},"c1":{"$id":"https://example.com/child","$defs":{"rule":{"const":1}},"$ref":"#/$defs/rule"},"c2":{"$id":"https://example.com/child","$defs":{"rule":{"const":2}},"$ref":"#/$defs/rule"}},"properties":{"a":{"$ref":"#/$defs/c1"},"b":{"$ref":"#/$defs/c2"}}}
+  let v_de = @moon-gbnf.Draft202012Validator::new(s_dup_embedded).unwrap()
+  let d_de = @moon-gbnf.SchemaDecoder::new(s_dup_embedded).unwrap()
+  assert_true(v_de.is_valid("{\"a\":1,\"b\":2}"))
+  assert_false(v_de.is_valid("{\"a\":0,\"b\":2}"))
+  assert_false(v_de.is_valid("{\"a\":1,\"b\":0}"))
+  assert_true(d_de.matches("{\"a\":1,\"b\":2}"))
+  assert_false(d_de.matches("{\"a\":0,\"b\":2}"))
+  assert_false(d_de.matches("{\"a\":1,\"b\":0}"))
+
+  // 2. R13-P1-01 (Gemini): Legacy Draft-07 `definitions` is NOT a Draft 2020-12 schema position
+  let s_defs_legacy =
+    #|{"$id":"https://example.com/root","definitions":{"evil":{"$id":"https://example.com/child","$defs":{"r":{"const":0}},"$ref":"#/$defs/r"}},"$defs":{"good":{"$id":"https://example.com/child","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}},"$ref":"https://example.com/child"}
+  let v_dl = @moon-gbnf.Draft202012Validator::new(s_defs_legacy).unwrap()
+  assert_true(v_dl.is_valid("1"))
+  assert_false(v_dl.is_valid("0"))
+  let d_dl = @moon-gbnf.SchemaDecoder::new(s_defs_legacy).unwrap()
+  assert_true(d_dl.matches("1"))
+  assert_false(d_dl.matches("0"))
+
+  // 3. R13-P1-01 (Codex): Speculative mask_vocab / can_accept_str / clone / reset determinism (no must_hold_cache drift)
+  let s_mh_det =
+    #|{"type":"object","patternProperties":{"^(a+)+b$":{"type":"integer"},"^a+$":{"type":"array","items":{"type":"integer","maximum":1}}}}
+  let d_mh = @moon-gbnf.SchemaDecoder::new(s_mh_det).unwrap()
+  assert_true(d_mh.accept_str("{\"aaaaaaaaaaaaaa\":"))
+  let tok_bad = "[1,1,1,2]}"
+  let vocab_det = ["<eos>", tok_bad, tok_bad, tok_bad]
+  let m1 = d_mh.mask_vocab(vocab_det, eos_token_id=0)
+  let m2 = d_mh.mask_vocab(vocab_det, eos_token_id=0)
+  assert_eq(m1, m2)
+  assert_eq(m1[1], m1[2])
+  assert_eq(m1[2], m1[3])
+  let d_mh_clone = d_mh.clone()
+  assert_eq(d_mh_clone.mask_vocab(vocab_det, eos_token_id=0), m1)
+  let c1 = d_mh.can_accept_str(tok_bad)
+  let c2 = d_mh.can_accept_str(tok_bad)
+  assert_eq(c1, c2)
+  assert_eq(c1, m1[1])
+  d_mh.reset()
+  assert_true(d_mh.accept_str("{\"aaaaaaaaaaaaaa\":"))
+  assert_eq(d_mh.mask_vocab(vocab_det, eos_token_id=0), m1)
+
+  // 4. R13-P1-02 (Codex & Gemini): Extended witness probe catches deep shared prefixes, 257-way array unions, repeated-ref regexes, 5th key overlap, and non-starved composite rules
+  let key69 = StringBuilder()
+  for _i = 0; _i < 69; _i = _i + 1 {
+    key69.write_char('a')
+  }
+  let k69 = key69.to_string()
+  let s_k69 = "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"" +
+    k69 +
+    "\":{\"enum\":[0,1]}},\"required\":[\"" +
+    k69 +
+    "\"],\"additionalProperties\":false}," +
+    "{\"type\":\"object\",\"properties\":{\"" +
+    k69 +
+    "\":{\"enum\":[2,3]}},\"required\":[\"" +
+    k69 +
+    "\"],\"additionalProperties\":false}]}"
+  // Small 2-branch 69-char key compiles cleanly, while 2048+2048-enum 69-char key routes to Layer 2
+  assert_true(@moon-gbnf.compile_json_schema(s_k69) is Ok(_))
+  let e2048_a = StringBuilder()
+  let e2048_b = StringBuilder()
+  e2048_a.write_char('[')
+  e2048_b.write_char('[')
+  for i = 0; i < 2048; i = i + 1 {
+    if i > 0 {
+      e2048_a.write_char(',')
+      e2048_b.write_char(',')
+    }
+    e2048_a.write_string("\{i}")
+    e2048_b.write_string("\{i + 2048}")
+  }
+  e2048_a.write_char(']')
+  e2048_b.write_char(']')
+  let s_k69_big = "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"" +
+    k69 +
+    "\":{\"enum\":" +
+    e2048_a.to_string() +
+    "}},\"required\":[\"" +
+    k69 +
+    "\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"" +
+    k69 +
+    "\":{\"enum\":" +
+    e2048_b.to_string() +
+    "}},\"required\":[\"" +
+    k69 +
+    "\"],\"additionalProperties\":false}]}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_k69_big)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let d_k69 = @moon-gbnf.SchemaDecoder::new(s_k69_big, canonical_layer1=true).unwrap()
+  assert_true(d_k69.matches("{\"" + k69 + "\":0}"))
+
+  // 257-way array anyOf
+  let s_arr257 = StringBuilder()
+  s_arr257.write_string("{\"anyOf\":[")
+  for i = 0; i < 257; i = i + 1 {
+    if i > 0 {
+      s_arr257.write_char(',')
+    }
+    s_arr257.write_string(
+      "{\"type\":\"array\",\"items\":{\"enum\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]}}",
+    )
+  }
+  s_arr257.write_string("]}")
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_arr257.to_string())
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let d_a257 = @moon-gbnf.SchemaDecoder::new(
+    s_arr257.to_string(),
+    canonical_layer1=true,
+  ).unwrap()
+  assert_true(d_a257.matches("[0]"))
+
+  // Long fixed prefix + ambiguous regex tail
+  let s_x80_re = "{\"type\":\"string\",\"pattern\":\"^x{80}(?:a{1,65}?){65}$\"}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_x80_re)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 5th shared key in 14-branch anyOf
+  let s_5th_key = StringBuilder()
+  s_5th_key.write_string("{\"anyOf\":[")
+  for i = 0; i < 4; i = i + 1 {
+    let k = ["a", "b", "c", "d"][i]
+    for j = 0; j < 3; j = j + 1 {
+      if i > 0 || j > 0 {
+        s_5th_key.write_char(',')
+      }
+      s_5th_key.write_string(
+        "{\"type\":\"object\",\"properties\":{\"" +
+        k +
+        "\":{\"const\":" +
+        j.to_string() +
+        "}},\"required\":[\"" +
+        k +
+        "\"],\"additionalProperties\":false}",
+      )
+    }
+  }
+  s_5th_key.write_string(
+    ",{\"type\":\"object\",\"properties\":{\"e\":{\"enum\":" +
+    e2048_a.to_string() +
+    "}},\"required\":[\"e\"],\"additionalProperties\":false}",
+  )
+  s_5th_key.write_string(
+    ",{\"type\":\"object\",\"properties\":{\"e\":{\"enum\":" +
+    e2048_b.to_string() +
+    "}},\"required\":[\"e\"],\"additionalProperties\":false}]}",
+  )
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_5th_key.to_string())
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 40 earlier benign properties cannot starve global probe budget before overflowing `boom`
+  let s_starve = StringBuilder()
+  s_starve.write_string("{\"type\":\"object\",\"properties\":{")
+  for i = 0; i < 40; i = i + 1 {
+    s_starve.write_string(
+      "\"p\{i}\":{\"anyOf\":[{\"const\":\"k\{i}_a\"},{\"const\":\"k\{i}_b\"}]},",
+    )
+  }
+  s_starve.write_string("\"boom\":")
+  s_starve.write_string(s_k69_big)
+  s_starve.write_string("},\"additionalProperties\":false}")
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_starve.to_string())
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 5. R13-P1-03 (Codex): 4,096 nested `items` schema with zero enums initializes cleanly (O(N) PtrNode)
+  let deep_open = StringBuilder()
+  let deep_close = StringBuilder()
+  for _i = 0; _i < 4096; _i = _i + 1 {
+    deep_open.write_string("{\"items\":")
+    deep_close.write_char('}')
+  }
+  let deep_schema = "\{deep_open.to_string()}true\{deep_close.to_string()}"
+  let v_deep = @moon-gbnf.Draft202012Validator::new(deep_schema).unwrap()
+  assert_true(v_deep.is_valid("1"))
+  let d_deep = @moon-gbnf.SchemaDecoder::new(deep_schema).unwrap()
+  assert_true(d_deep.matches("1"))
+
+  // 6. R13-P1-04 (Codex): 32,768-char object key against 1,536 patternProperties converts key to Array[Char] once
+  let pp_many = StringBuilder()
+  pp_many.write_string("{\"type\":\"object\",\"patternProperties\":{")
+  for i = 0; i < 1536; i = i + 1 {
+    if i > 0 {
+      pp_many.write_char(',')
+    }
+    pp_many.write_string("\"^p\{i}_\":{\"type\":\"integer\"}")
+  }
+  pp_many.write_string("}}")
+  let long_k_buf = StringBuilder()
+  for _i = 0; _i < 32768; _i = _i + 1 {
+    long_k_buf.write_char('z')
+  }
+  let long_k_doc = "{\"" + long_k_buf.to_string() + "\":1}"
+  let v_ppm = @moon-gbnf.Draft202012Validator::new(pp_many.to_string()).unwrap()
+  assert_true(v_ppm.is_valid(long_k_doc))
+  let d_ppm = @moon-gbnf.SchemaDecoder::new(pp_many.to_string()).unwrap()
+  assert_true(d_ppm.matches(long_k_doc))
+
+  // 7. R13-P2-01 (Codex): Complete schema shape validation under maxItems:0 + allOf:[false,...]
+  for
+    bad_shape in [
+      "{\"prefixItems\":[]}", "{\"contentSchema\":42}", "{\"$dynamicRef\":42}", "{\"$id\":42}",
+      "{\"$anchor\":42}", "{\"$dynamicAnchor\":42}", "{\"required\":[\"a\",\"a\"]}",
+    ] {
+    assert_true(
+      @moon-gbnf.compile_json_schema(
+        "{\"type\":\"array\",\"maxItems\":0,\"items\":{\"allOf\":[false,\{bad_shape}]}}",
+      )
+      is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+    )
+  }
+
+  // 8. R13-P2-02 (Codex): Ancestor prefix reuse in must_hold_cache after 260 preceding keys + 300 nested array items
+  let s_anc =
+    #|{"type":"object","patternProperties":{"^a$":{"type":"array","items":{"type":"integer","maximum":10}}}}
+  let anc_doc = StringBuilder()
+  anc_doc.write_char('{')
+  for i = 0; i < 260; i = i + 1 {
+    anc_doc.write_string("\"k\{i}\":1,")
+  }
+  anc_doc.write_string("\"a\":[")
+  for i = 0; i < 300; i = i + 1 {
+    if i > 0 {
+      anc_doc.write_char(',')
+    }
+    anc_doc.write_string("5")
+  }
+  anc_doc.write_string("]}")
+  let d_anc = @moon-gbnf.SchemaDecoder::new(s_anc).unwrap()
+  assert_true(d_anc.matches(anc_doc.to_string()))
+}

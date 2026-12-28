@@ -2643,10 +2643,12 @@ priv enum EcmaEvalOutcome {
 }
 
 ///|
-fn ecma_regex_eval_compiled_budgeted(
+
+///|
+fn ecma_regex_eval_compiled_chars_budgeted(
   compiled : EcmaRegex,
   pattern : String,
-  text : String,
+  chars : Array[Char],
   max_steps : Int32,
 ) -> (EcmaEvalOutcome, Int32) {
   let cap = if max_steps < 1 {
@@ -2657,7 +2659,6 @@ fn ecma_regex_eval_compiled_budgeted(
     max_steps
   }
   let offset = ecma_max_steps - cap
-  let chars = text.to_array()
   let max_start = if compiled.anchored_start { 0 } else { chars.length() }
   let steps : Ref[Int32] = { val: offset, }
   let budget_exceeded : Ref[Bool] = { val: false, }
@@ -2693,6 +2694,21 @@ fn ecma_regex_eval_compiled_budgeted(
   let raw_used = steps.val - offset
   let used = if raw_used > cap { cap } else { raw_used }
   (EcmaNoMatch, used)
+}
+
+///|
+fn ecma_regex_eval_compiled_budgeted(
+  compiled : EcmaRegex,
+  pattern : String,
+  text : String,
+  max_steps : Int32,
+) -> (EcmaEvalOutcome, Int32) {
+  ecma_regex_eval_compiled_chars_budgeted(
+    compiled,
+    pattern,
+    text.to_array(),
+    max_steps,
+  )
 }
 
 ///|

@@ -34,21 +34,25 @@ let max_layer2_prune_steps : Int32 = 100_000
 /// Unified dual-layer JSON Schema constrained decoder supporting zero-FFI incremental
 /// token masking, beam-search cloning, transactional rollback, and full Draft 2020-12 semantics.
 struct SchemaDecoder {
-  mode : DecoderMode
+  mut mode : DecoderMode
   validator : Draft202012Validator
   mut gbnf_state : GrammarState
-  inc_json : IncJsonState?
+  mut inc_json : IncJsonState?
   raw_buf : Array[Char]
-  domain_gbnf_text : String?
-  has_dynamic_ref : Bool
+  mut domain_gbnf_text : String?
+  mut has_dynamic_ref : Bool
   initial_dead : Bool
   mut dead : Bool
   mut last_err : String?
   mut prune_eval_steps : Int32
-  root_must_hold : Array[(Json, String, String, Bool)]
-  must_hold_cache : Map[String, Array[(Json, String, String, Bool)]]
+  mut root_must_hold : Array[(Json, SchemaResource, String, Bool)]
+  must_hold_cache : Map[
+    String,
+    (Array[(Json, SchemaResource, String, Bool)], Int32),
+  ]
   mut last_mh_path : Array[PathSeg]?
-  mut last_mh_schemas : Array[(Json, String, String, Bool)]
+  mut last_mh_schemas : Array[(Json, SchemaResource, String, Bool)]
+  mut last_mh_cost : Int32
 }
 
 ///|
@@ -173,21 +177,18 @@ fn schema_uses_dynamic_scope(root : Json) -> Bool {
 }
 
 ///|
-/// Resolve the active `VocabConfig` for a resource identified by `base_uri`.
-fn vocab_for_base_uri(
+/// Resolve the active `VocabConfig` directly for a specific `SchemaResource`
+/// (preserving resource-local `$schema` dialects even when two resources share a URI).
+fn vocab_for_resource(
   validator : Draft202012Validator,
-  base_uri : String,
+  res : SchemaResource,
 ) -> VocabConfig {
   let fmt = validator.format_assertion_enabled()
   let fallback = default_vocab_config(fmt)
   let reg = validator.registry()
-  match reg.lookup_resource(base_uri) {
-    Some(res) =>
-      match resolve_schema_resource_vocab(reg, res, fmt, fallback) {
-        Ok(v) => v
-        Err(_) => fallback
-      }
-    None => fallback
+  match resolve_schema_resource_vocab(reg, res, fmt, fallback) {
+    Ok(v) => v
+    Err(_) => fallback
   }
 }
 
@@ -367,7 +368,8 @@ pub fn SchemaDecoder::new(
     Err(e) => return Err(map_draft2020_error(e))
   }
   let root_schema = validator.root_schema()
-  let root_vocab = vocab_for_base_uri(validator, validator.registry().root_uri)
+  let root_res = validator.registry().root_res
+  let root_vocab = vocab_for_resource(validator, root_res)
   let effective_format_assertion = format_assertion ||
     root_vocab.format_assertion
   let has_standard_vocabs = root_vocab.applicator &&
@@ -404,6 +406,7 @@ pub fn SchemaDecoder::new(
           must_hold_cache: Map([]),
           last_mh_path: None,
           last_mh_schemas: [],
+          last_mh_cost: 0,
         })
       Err(UnsupportedSchema(_)) | Err(InvalidRef(_)) => ()
       Err(e) => return Err(e)
@@ -436,10 +439,8 @@ pub fn SchemaDecoder::new(
     False => true
     _ => false
   }
-  let root_uri = validator.registry().root_uri
-  let root_can_cache = !validator.registry().collided_uris.contains(root_uri)
   let root_must_hold = expand_unconditional_schemas(validator, [
-    (root_schema, root_uri, "", true, root_can_cache),
+    (root_schema, root_res, "", true, true),
   ])
   Ok({
     mode: DecoderMode::StatefulLayer2,
@@ -457,7 +458,56 @@ pub fn SchemaDecoder::new(
     must_hold_cache: Map([]),
     last_mh_path: None,
     last_mh_schemas: [],
+    last_mh_cost: 0,
   })
+}
+
+///|
+/// Lazily upgrade a `PureGbnf` decoder to `StatefulLayer2` (replaying `self.raw_buf`)
+/// if a canonical Layer 1 automaton ever hits `max_active_stacks` at runtime.
+fn SchemaDecoder::upgrade_to_layer2(self : SchemaDecoder) -> Bool {
+  if self.mode is StatefulLayer2 {
+    return true
+  }
+  let root_schema = self.validator.root_schema()
+  let root_res = self.validator.registry().root_res
+  let root_vocab = vocab_for_resource(self.validator, root_res)
+  let domain_gbnf = build_layer2_domain_gbnf(
+    root_schema,
+    validation_enabled=root_vocab.validation && root_vocab.applicator,
+  )
+  let domain_cg = match compile(domain_gbnf) {
+    Ok(cg) => cg
+    Err(_) => return false
+  }
+  let has_dyn = schema_uses_dynamic_scope(root_schema) ||
+    schema_has_external_ref(root_schema)
+  let root_must_hold = expand_unconditional_schemas(self.validator, [
+    (root_schema, root_res, "", true, true),
+  ])
+  let replay = self.raw_buf.copy()
+  self.mode = DecoderMode::StatefulLayer2
+  self.gbnf_state = GrammarState::new(domain_cg)
+  self.inc_json = Some(IncJsonState::new_internal())
+  self.domain_gbnf_text = Some(domain_gbnf)
+  self.has_dynamic_ref = has_dyn
+  self.root_must_hold = root_must_hold
+  self.must_hold_cache.clear()
+  self.last_mh_path = None
+  self.last_mh_schemas = []
+  self.last_mh_cost = 0
+  self.prune_eval_steps = 0
+  self.dead = match root_schema {
+    False => true
+    _ => false
+  }
+  self.last_err = None
+  for ch in replay {
+    if !self.accept_char(ch) {
+      return false
+    }
+  }
+  true
 }
 
 ///|
@@ -480,37 +530,31 @@ pub fn SchemaDecoder::last_error(self : SchemaDecoder) -> String? {
 }
 
 ///|
-/// Determine the effective `(base_uri, schema_ptr, can_cache)` for `schema`
-/// entered under `(base_uri, schema_ptr, can_cache)`, accounting for genuine
-/// embedded `$id` resource transitions while rejecting collided/non-schema aliases.
-fn effective_base_and_ptr_for_schema(
+/// Determine the effective `(res, schema_ptr, in_schema_pos)` for `schema`
+/// entered under `(res, schema_ptr, in_schema_pos)`, switching embedded `$id`
+/// resources independently of `collided_uris` / enum caching.
+fn effective_res_and_ptr_for_schema(
   reg : SchemaRegistry,
   schema : Json,
-  base_uri : String,
+  res : SchemaResource,
   schema_ptr : String,
   is_resource_root : Bool,
-  can_cache : Bool,
-) -> (String, String, Bool) {
-  let norm_base = strip_empty_fragment(base_uri)
-  let base_ok = can_cache && !reg.collided_uris.contains(norm_base)
-  if is_resource_root {
-    return (norm_base, schema_ptr, base_ok)
+  in_schema_pos : Bool,
+) -> (SchemaResource, String, Bool) {
+  if is_resource_root || !in_schema_pos {
+    return (res, schema_ptr, in_schema_pos)
   }
   let obj = match schema {
     Object(m) => m
-    _ => return (norm_base, schema_ptr, base_ok)
+    _ => return (res, schema_ptr, in_schema_pos)
   }
   match obj.get("$id") {
-    Some(String(id_str)) if is_valid_id_value(id_str) => {
-      let new_uri = strip_empty_fragment(resolve_uri_ref(norm_base, id_str))
-      match reg.lookup_resource(new_uri) {
-        Some(embedded) if base_ok &&
-          reg.matches_embedded_origin(embedded, norm_base, schema_ptr) =>
-          (embedded.canonical_uri, "", true)
-        _ => (norm_base, schema_ptr, false)
+    Some(String(id_str)) if is_valid_id_value(id_str) =>
+      match reg.lookup_embedded_resource(res.canonical_uri, schema_ptr) {
+        Some(embedded) => (embedded, "", true)
+        None => (res, schema_ptr, false)
       }
-    }
-    _ => (norm_base, schema_ptr, base_ok)
+    _ => (res, schema_ptr, in_schema_pos)
   }
 }
 
@@ -536,15 +580,15 @@ fn is_noop_must_hold_schema(schema : Json) -> Bool {
 ///|
 /// Expand all unconditionally applicable schemas from `seeds` by following `$ref`
 /// and `allOf` (never disjunctive/conditional combinators such as `anyOf`/`oneOf`/`not`/`if`),
-/// carrying each subschema's exact canonical `(base_uri, schema_ptr, can_cache)`.
+/// carrying each subschema's exact `(SchemaResource, schema_ptr, in_schema_pos)`.
 fn expand_unconditional_schemas(
   validator : Draft202012Validator,
-  seeds : Array[(Json, String, String, Bool, Bool)],
-) -> Array[(Json, String, String, Bool)] {
+  seeds : Array[(Json, SchemaResource, String, Bool, Bool)],
+) -> Array[(Json, SchemaResource, String, Bool)] {
   let reg = validator.registry()
-  let out : Array[(Json, String, String, Bool)] = []
+  let out : Array[(Json, SchemaResource, String, Bool)] = []
   let visited_refs : Map[String, Bool] = Map([])
-  let work : Array[(Json, String, String, Bool, Bool)] = []
+  let work : Array[(Json, SchemaResource, String, Bool, Bool)] = []
   for seed in seeds {
     work.push(seed)
   }
@@ -552,34 +596,32 @@ fn expand_unconditional_schemas(
   let max_nodes : Int32 = 128
   let max_work : Int32 = 1024
   while idx < work.length() && out.length() < max_nodes && idx < max_work {
-    let (schema, raw_base, raw_ptr, is_res_root, raw_can_cache) = work[idx]
+    let (schema, raw_res, raw_ptr, is_res_root, raw_in_schema_pos) = work[idx]
     idx += 1
     if is_noop_must_hold_schema(schema) {
       continue
     }
-    let (eff_base, eff_ptr, eff_can_cache) = effective_base_and_ptr_for_schema(
-      reg, schema, raw_base, raw_ptr, is_res_root, raw_can_cache,
+    let (eff_res, eff_ptr, eff_in_schema_pos) = effective_res_and_ptr_for_schema(
+      reg, schema, raw_res, raw_ptr, is_res_root, raw_in_schema_pos,
     )
-    out.push((schema, eff_base, eff_ptr, eff_can_cache))
+    out.push((schema, eff_res, eff_ptr, eff_in_schema_pos))
 
     match schema {
       Object(obj) => {
         match obj.get("$ref") {
           Some(String(ref_str)) => {
-            let ref_key = "\{eff_base}\u0000\{ref_str}"
+            let ref_key = "\{eff_res.canonical_uri}\u0000\{eff_ptr}\u0000\{ref_str}"
             if !visited_refs.contains(ref_key) {
               visited_refs[ref_key] = true
-              match reg.resolve_ref_checked(eff_base, ref_str) {
-                Some((target_res, target_schema, target_ptr, _, in_schema_pos)) =>
+              match reg.resolve_ref_from_checked(eff_res, ref_str) {
+                Some((target_res, target_schema, target_ptr, _, target_in_pos)) =>
                   work.push(
                     (
                       target_schema,
-                      target_res.canonical_uri,
+                      target_res,
                       target_ptr,
                       target_ptr == "",
-                      eff_can_cache &&
-                      in_schema_pos &&
-                      !reg.collided_uris.contains(target_res.canonical_uri),
+                      target_in_pos,
                     ),
                   )
                 None => ()
@@ -588,7 +630,7 @@ fn expand_unconditional_schemas(
           }
           _ => ()
         }
-        let vocab = vocab_for_base_uri(validator, eff_base)
+        let vocab = vocab_for_resource(validator, eff_res)
         if vocab.applicator {
           match obj.get("allOf") {
             Some(Array(branches)) => {
@@ -597,10 +639,10 @@ fn expand_unconditional_schemas(
                 work.push(
                   (
                     branches[i],
-                    eff_base,
+                    eff_res,
                     append_pointer_segment(allof_base, i.to_string()),
                     false,
-                    eff_can_cache,
+                    eff_in_schema_pos,
                   ),
                 )
               }
@@ -616,18 +658,18 @@ fn expand_unconditional_schemas(
 }
 
 ///|
-fn path_cache_key(path : Array[PathSeg]) -> String {
+fn path_prefix_cache_key(path : Array[PathSeg], len : Int32) -> String {
   let buf = StringBuilder()
-  for seg in path {
-    match seg {
+  for i = 0; i < len; i = i + 1 {
+    match path[i] {
       PathSeg::Key(k) => {
         buf.write_string("K:")
         buf.write_string(Json::string(k).stringify())
         buf.write_char('\u0000')
       }
-      PathSeg::Index(i) => {
+      PathSeg::Index(idx) => {
         buf.write_string("I:")
-        buf.write_string(i.to_string())
+        buf.write_string(idx.to_string())
         buf.write_char('\u0000')
       }
     }
@@ -636,37 +678,61 @@ fn path_cache_key(path : Array[PathSeg]) -> String {
 }
 
 ///|
-/// Resolve all `(subschema, base_uri, schema_ptr, can_cache)` tuples guaranteed to
-/// apply unconditionally to the JSON value located at `path` from the root document,
-/// charging any `patternProperties` regex matching against `prune_steps` and deferring
-/// cleanly (without polluting caches) once `max_layer2_prune_steps` is reached.
+fn path_cache_key(path : Array[PathSeg]) -> String {
+  path_prefix_cache_key(path, path.length())
+}
+
+///|
+/// Resolve all `(subschema, res, schema_ptr, in_schema_pos)` tuples guaranteed to
+/// apply unconditionally to the JSON value located at `path` from the root document.
+///
+/// Cache invariants:
+/// - Every cached entry records its exact cumulative logical regex cost (`Int32`)
+///   and charges that cost on hit (falling through if `prune_steps + cost` exceeds
+///   `max_layer2_prune_steps`), guaranteeing cache-warming never alters pruning outcomes.
+/// - Speculative probes pass `allow_cache_write=false` so probing never mutates caches.
+/// - Ancestor prefixes are looked up longest-first in `must_hold_cache` so sibling
+///   items inside arrays/objects never re-run ancestor `patternProperties` regexes.
 fn SchemaDecoder::resolve_must_hold(
   self : SchemaDecoder,
   path : Array[PathSeg],
   prune_steps : Ref[Int32],
-) -> Array[(Json, String, String, Bool)] {
-  if path.length() == 0 {
+  allow_cache_write~ : Bool = true,
+) -> Array[(Json, SchemaResource, String, Bool)] {
+  let plen = path.length()
+  if plen == 0 {
     return self.root_must_hold
   }
   match self.last_mh_path {
-    Some(prev) if prev == path => return self.last_mh_schemas
+    Some(prev) if prev == path &&
+      prune_steps.val + self.last_mh_cost <= max_layer2_prune_steps => {
+      prune_steps.val += self.last_mh_cost
+      return self.last_mh_schemas
+    }
     _ => ()
   }
   let cache_key = path_cache_key(path)
   match self.must_hold_cache.get(cache_key) {
-    Some(cached) => {
-      self.last_mh_path = Some(path)
-      self.last_mh_schemas = cached
+    Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
+      max_layer2_prune_steps => {
+      prune_steps.val += cached_cost
+      if allow_cache_write {
+        self.last_mh_path = Some(path)
+        self.last_mh_schemas = cached
+        self.last_mh_cost = cached_cost
+      }
       return cached
     }
-    None => ()
+    _ => ()
   }
   let mut current = self.root_must_hold
   let mut start_idx = 0
-  // Reuse the longest cached prefix (or `last_mh_path` if it is a strict prefix)
-  // so deep nested paths never re-evaluate ancestor `patternProperties` regexes.
+  let mut total_cost : Int32 = 0
+  // Reuse the longest cached ancestor prefix (checking `last_mh_path` first,
+  // then searching `must_hold_cache` backwards from `plen - 1` down to `start_idx + 1`).
   match self.last_mh_path {
-    Some(prev) if prev.length() < path.length() => {
+    Some(prev) if prev.length() < plen &&
+      prune_steps.val + self.last_mh_cost <= max_layer2_prune_steps => {
       let mut is_pref = true
       for i = 0; i < prev.length(); i = i + 1 {
         if prev[i] != path[i] {
@@ -677,21 +743,40 @@ fn SchemaDecoder::resolve_must_hold(
       if is_pref {
         current = self.last_mh_schemas
         start_idx = prev.length()
+        total_cost = self.last_mh_cost
       }
     }
     _ => ()
   }
+  let mut prefix_len = plen - 1
+  while prefix_len > start_idx {
+    let pk = path_prefix_cache_key(path, prefix_len)
+    match self.must_hold_cache.get(pk) {
+      Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
+        max_layer2_prune_steps => {
+        current = cached
+        start_idx = prefix_len
+        total_cost = cached_cost
+        break
+      }
+      _ => prefix_len -= 1
+    }
+  }
+  if total_cost > 0 {
+    prune_steps.val += total_cost
+  }
   let mut deferred_regex = false
-  for seg_i = start_idx; seg_i < path.length(); seg_i = seg_i + 1 {
+  for seg_i = start_idx; seg_i < plen; seg_i = seg_i + 1 {
     let seg = path[seg_i]
-    let next_seeds : Array[(Json, String, String, Bool, Bool)] = []
+    let next_seeds : Array[(Json, SchemaResource, String, Bool, Bool)] = []
     match seg {
-      PathSeg::Key(k) =>
+      PathSeg::Key(k) => {
+        let mut key_chars_opt : Array[Char]? = None
         for entry in current {
-          let (schema, base_uri, schema_ptr, can_cache) = entry
+          let (schema, res, schema_ptr, in_schema_pos) = entry
           match schema {
             Object(obj) => {
-              let vocab = vocab_for_base_uri(self.validator, base_uri)
+              let vocab = vocab_for_resource(self.validator, res)
               if !vocab.applicator {
                 continue
               }
@@ -706,7 +791,7 @@ fn SchemaDecoder::resolve_must_hold(
                         k,
                       )
                       next_seeds.push(
-                        (prop_schema, base_uri, prop_ptr, false, can_cache),
+                        (prop_schema, res, prop_ptr, false, in_schema_pos),
                       )
                     }
                     None => ()
@@ -716,56 +801,84 @@ fn SchemaDecoder::resolve_must_hold(
               match obj.get("patternProperties") {
                 Some(Object(pat_map)) => {
                   let pat_base = schema_loc(schema_ptr, "patternProperties")
-                  for pat, pat_schema in pat_map {
-                    let rem = max_layer2_prune_steps - prune_steps.val
-                    if rem <= 0 {
-                      // Speculative pruning budget exhausted: treat as matched so
-                      // `additionalProperties` never falsely prunes, and defer to RootClosed.
-                      matched = true
-                      deferred_regex = true
-                      break
-                    }
-                    let regex_cap = if rem >= 50_000 {
-                      ecma_max_steps
-                    } else {
-                      let s = rem * 4
-                      if s > ecma_max_steps {
-                        ecma_max_steps
-                      } else {
-                        s
-                      }
-                    }
-                    let (outcome, rsteps) = self.validator.eval_regex_with_budget(
-                      pat, k, regex_cap,
-                    )
-                    let charged = if rsteps > 0 { (rsteps + 3) / 4 } else { 0 }
-                    prune_steps.val += charged
-                    if prune_steps.val > max_layer2_prune_steps {
-                      prune_steps.val = max_layer2_prune_steps
-                    }
-                    match outcome {
-                      EcmaMatched => {
-                        matched = true
-                        next_seeds.push(
-                          (
-                            pat_schema,
-                            base_uri,
-                            append_pointer_segment(pat_base, pat),
-                            false,
-                            can_cache,
-                          ),
-                        )
-                      }
-                      EcmaSyntaxError(_) | EcmaBudgetExceeded(_) => {
+                  let chars_ready : Array[Char]? = match key_chars_opt {
+                    Some(cs) => Some(cs)
+                    None => {
+                      let prep_cost = k.length() / 64
+                      let rem_prep = max_layer2_prune_steps - prune_steps.val
+                      if prep_cost > rem_prep {
+                        prune_steps.val = max_layer2_prune_steps
                         matched = true
                         deferred_regex = true
-                        if regex_cap < ecma_max_steps {
-                          prune_steps.val = max_layer2_prune_steps
+                        None
+                      } else {
+                        prune_steps.val += prep_cost
+                        total_cost += prep_cost
+                        let cs = k.to_array()
+                        key_chars_opt = Some(cs)
+                        Some(cs)
+                      }
+                    }
+                  }
+                  match chars_ready {
+                    None => ()
+                    Some(key_chars) =>
+                      for pat, pat_schema in pat_map {
+                        let rem = max_layer2_prune_steps - prune_steps.val
+                        if rem <= 0 {
+                          // Speculative pruning budget exhausted: treat as matched so
+                          // `additionalProperties` never falsely prunes, and defer to RootClosed.
+                          matched = true
+                          deferred_regex = true
                           break
                         }
+                        let regex_cap = if rem >= 50_000 {
+                          ecma_max_steps
+                        } else {
+                          let s = rem * 4
+                          if s > ecma_max_steps {
+                            ecma_max_steps
+                          } else {
+                            s
+                          }
+                        }
+                        let (outcome, rsteps) = self.validator.eval_regex_chars_with_budget(
+                          pat, key_chars, regex_cap,
+                        )
+                        let charged = if rsteps > 0 {
+                          (rsteps + 3) / 4
+                        } else {
+                          0
+                        }
+                        prune_steps.val += charged
+                        total_cost += charged
+                        if prune_steps.val > max_layer2_prune_steps {
+                          prune_steps.val = max_layer2_prune_steps
+                        }
+                        match outcome {
+                          EcmaMatched => {
+                            matched = true
+                            next_seeds.push(
+                              (
+                                pat_schema,
+                                res,
+                                append_pointer_segment(pat_base, pat),
+                                false,
+                                in_schema_pos,
+                              ),
+                            )
+                          }
+                          EcmaSyntaxError(_) | EcmaBudgetExceeded(_) => {
+                            matched = true
+                            deferred_regex = true
+                            if regex_cap < ecma_max_steps {
+                              prune_steps.val = max_layer2_prune_steps
+                              break
+                            }
+                          }
+                          EcmaNoMatch => ()
+                        }
                       }
-                      EcmaNoMatch => ()
-                    }
                   }
                 }
                 _ => ()
@@ -776,10 +889,10 @@ fn SchemaDecoder::resolve_must_hold(
                     next_seeds.push(
                       (
                         add_schema,
-                        base_uri,
+                        res,
                         schema_loc(schema_ptr, "additionalProperties"),
                         false,
-                        can_cache,
+                        in_schema_pos,
                       ),
                     )
                   None => ()
@@ -789,12 +902,13 @@ fn SchemaDecoder::resolve_must_hold(
             _ => ()
           }
         }
+      }
       PathSeg::Index(item_idx) =>
         for entry in current {
-          let (schema, base_uri, schema_ptr, can_cache) = entry
+          let (schema, res, schema_ptr, in_schema_pos) = entry
           match schema {
             Object(obj) => {
-              let vocab = vocab_for_base_uri(self.validator, base_uri)
+              let vocab = vocab_for_resource(self.validator, res)
               if !vocab.applicator {
                 continue
               }
@@ -808,7 +922,7 @@ fn SchemaDecoder::resolve_must_hold(
                       item_idx.to_string(),
                     )
                     next_seeds.push(
-                      (prefix_arr[item_idx], base_uri, pi_ptr, false, can_cache),
+                      (prefix_arr[item_idx], res, pi_ptr, false, in_schema_pos),
                     )
                   }
                 _ => ()
@@ -819,10 +933,10 @@ fn SchemaDecoder::resolve_must_hold(
                     next_seeds.push(
                       (
                         items_schema,
-                        base_uri,
+                        res,
                         schema_loc(schema_ptr, "items"),
                         false,
-                        can_cache,
+                        in_schema_pos,
                       ),
                     )
                   None => ()
@@ -834,16 +948,25 @@ fn SchemaDecoder::resolve_must_hold(
         }
     }
     current = expand_unconditional_schemas(self.validator, next_seeds)
+    if allow_cache_write && !deferred_regex && seg_i + 1 < plen {
+      if self.must_hold_cache.length() >= 512 {
+        self.must_hold_cache.clear()
+      }
+      let inter_key = path_prefix_cache_key(path, seg_i + 1)
+      self.must_hold_cache[inter_key] = (current, total_cost)
+    }
     if current.length() == 0 {
       break
     }
   }
-  if !deferred_regex {
+  if allow_cache_write && !deferred_regex {
     self.last_mh_path = Some(path)
     self.last_mh_schemas = current
-    if self.must_hold_cache.length() < 256 {
-      self.must_hold_cache[cache_key] = current
+    self.last_mh_cost = total_cost
+    if self.must_hold_cache.length() >= 512 {
+      self.must_hold_cache.clear()
     }
+    self.must_hold_cache[cache_key] = (current, total_cost)
   }
   current
 }
@@ -873,9 +996,9 @@ fn SchemaDecoder::run_pruning_subschema(
   self : SchemaDecoder,
   schema : Json,
   val : Json,
-  base_uri : String,
+  res : SchemaResource,
   schema_ptr : String,
-  use_enum_cache : Bool,
+  in_schema_pos : Bool,
   prune_steps : Ref[Int32],
 ) -> Result[Draft202012Result?, Draft202012Error] {
   let rem = max_layer2_prune_steps - prune_steps.val
@@ -887,12 +1010,15 @@ fn SchemaDecoder::run_pruning_subschema(
   } else {
     draft2020_max_eval_steps
   }
+  let use_enum_cache = in_schema_pos &&
+    !self.validator.registry().collided_uris.contains(res.canonical_uri)
   match
-    self.validator.validate_subschema(
+    self.validator.validate_subschema_in_resource(
       schema,
       val,
-      base_uri,
+      res,
       schema_ptr~,
+      in_schema_pos~,
       use_enum_cache~,
       step_limit=budget,
     ) {
@@ -927,11 +1053,11 @@ fn SchemaDecoder::run_pruning_subschema(
 }
 
 ///|
-/// Validate `val` against every `(schema, base_uri, schema_ptr, can_cache)` tuple in `schemas`,
+/// Validate `val` against every `(schema, res, schema_ptr, in_schema_pos)` tuple in `schemas`,
 /// strictly respecting `max_layer2_prune_steps` and deferring cleanly to `RootClosed`.
 fn SchemaDecoder::validate_must_hold(
   self : SchemaDecoder,
-  schemas : Array[(Json, String, String, Bool)],
+  schemas : Array[(Json, SchemaResource, String, Bool)],
   val : Json,
   prune_steps : Ref[Int32],
 ) -> Result[Unit, String] {
@@ -939,10 +1065,10 @@ fn SchemaDecoder::validate_must_hold(
     if prune_steps.val >= max_layer2_prune_steps {
       return Ok(())
     }
-    let (schema, base_uri, schema_ptr, can_cache) = schemas[i]
+    let (schema, res, schema_ptr, in_schema_pos) = schemas[i]
     match
       self.run_pruning_subschema(
-        schema, val, base_uri, schema_ptr, can_cache, prune_steps,
+        schema, val, res, schema_ptr, in_schema_pos, prune_steps,
       ) {
       Ok(Some(res)) =>
         if !res.valid {
@@ -964,6 +1090,7 @@ fn SchemaDecoder::check_events(
   inc : IncJsonState,
   events : Array[IncJsonEvent],
   prune_steps : Ref[Int32],
+  allow_cache_write~ : Bool = true,
 ) -> Result[Unit, String] {
   for ev in events {
     match ev {
@@ -971,14 +1098,19 @@ fn SchemaDecoder::check_events(
         if is_dup {
           return Err("Duplicate object key: \{key}")
         }
-        let schemas = self.resolve_must_hold(obj_path, prune_steps)
+        let schemas = self.resolve_must_hold(
+          obj_path,
+          prune_steps,
+          allow_cache_write~,
+        )
         let seen_keys_opt = inc.seen_keys_at_path(obj_path)
+        let mut key_chars_opt : Array[Char]? = None
         for slot = 0; slot < schemas.length(); slot = slot + 1 {
-          let (schema, base_uri, schema_ptr, can_cache) = schemas[slot]
+          let (schema, res, schema_ptr, in_schema_pos) = schemas[slot]
           match schema {
             False => return Err("boolean schema 'false' rejects object")
             Object(obj) => {
-              let vocab = vocab_for_base_uri(self.validator, base_uri)
+              let vocab = vocab_for_resource(self.validator, res)
               if vocab.validation {
                 match obj.get("maxProperties") {
                   Some(max_props_json) => {
@@ -1060,9 +1192,9 @@ fn SchemaDecoder::check_events(
                         self.run_pruning_subschema(
                           prop_names_schema,
                           Json::string(key),
-                          base_uri,
+                          res,
                           schema_loc(schema_ptr, "propertyNames"),
-                          can_cache,
+                          in_schema_pos,
                           prune_steps,
                         ) {
                         Ok(Some(res)) =>
@@ -1091,60 +1223,82 @@ fn SchemaDecoder::check_events(
                   _ => ()
                 }
                 match obj.get("patternProperties") {
-                  Some(Object(pat_map)) =>
-                    for pat, pat_schema in pat_map {
-                      let rem = max_layer2_prune_steps - prune_steps.val
-                      if rem <= 0 {
-                        // Speculative pruning budget exhausted: assume matched so we never falsely reject via additionalProperties.
-                        matched = true
-                        break
-                      }
-                      let regex_cap = if rem >= 50_000 {
-                        ecma_max_steps
-                      } else {
-                        let s = rem * 4
-                        if s > ecma_max_steps {
-                          ecma_max_steps
-                        } else {
-                          s
-                        }
-                      }
-                      let (outcome, rsteps) = self.validator.eval_regex_with_budget(
-                        pat, key, regex_cap,
-                      )
-                      let charged = if rsteps > 0 {
-                        (rsteps + 3) / 4
-                      } else {
-                        0
-                      }
-                      prune_steps.val += charged
-                      if prune_steps.val > max_layer2_prune_steps {
-                        prune_steps.val = max_layer2_prune_steps
-                      }
-                      match outcome {
-                        EcmaMatched => {
+                  Some(Object(pat_map)) => {
+                    let chars_ready : Array[Char]? = match key_chars_opt {
+                      Some(cs) => Some(cs)
+                      None => {
+                        let prep_cost = key.length() / 64
+                        let rem_prep = max_layer2_prune_steps - prune_steps.val
+                        if prep_cost > rem_prep {
+                          prune_steps.val = max_layer2_prune_steps
                           matched = true
-                          match pat_schema {
-                            False =>
-                              return Err(
-                                "[patternProperties] property '\{key}' matches pattern '\{pat}' with schema 'false'",
-                              )
-                            _ => ()
-                          }
+                          None
+                        } else {
+                          prune_steps.val += prep_cost
+                          let cs = key.to_array()
+                          key_chars_opt = Some(cs)
+                          Some(cs)
                         }
-                        EcmaBudgetExceeded(msg) =>
-                          if regex_cap < ecma_max_steps {
-                            prune_steps.val = max_layer2_prune_steps
-                            matched = true
-                            break
-                          } else {
-                            return Err("EvaluationLimit(\{msg})")
-                          }
-                        EcmaSyntaxError(msg) =>
-                          return Err("InvalidRegex(\{msg})")
-                        EcmaNoMatch => ()
                       }
                     }
+                    match chars_ready {
+                      None => ()
+                      Some(key_chars) =>
+                        for pat, pat_schema in pat_map {
+                          let rem = max_layer2_prune_steps - prune_steps.val
+                          if rem <= 0 {
+                            // Speculative pruning budget exhausted: assume matched so we never falsely reject via additionalProperties.
+                            matched = true
+                            break
+                          }
+                          let regex_cap = if rem >= 50_000 {
+                            ecma_max_steps
+                          } else {
+                            let s = rem * 4
+                            if s > ecma_max_steps {
+                              ecma_max_steps
+                            } else {
+                              s
+                            }
+                          }
+                          let (outcome, rsteps) = self.validator.eval_regex_chars_with_budget(
+                            pat, key_chars, regex_cap,
+                          )
+                          let charged = if rsteps > 0 {
+                            (rsteps + 3) / 4
+                          } else {
+                            0
+                          }
+                          prune_steps.val += charged
+                          if prune_steps.val > max_layer2_prune_steps {
+                            prune_steps.val = max_layer2_prune_steps
+                          }
+                          match outcome {
+                            EcmaMatched => {
+                              matched = true
+                              match pat_schema {
+                                False =>
+                                  return Err(
+                                    "[patternProperties] property '\{key}' matches pattern '\{pat}' with schema 'false'",
+                                  )
+                                _ => ()
+                              }
+                            }
+                            EcmaBudgetExceeded(msg) =>
+                              if regex_cap < ecma_max_steps {
+                                prune_steps.val = max_layer2_prune_steps
+                                matched = true
+                                break
+                              } else {
+                                return Err("EvaluationLimit(\{msg})")
+                              }
+                            EcmaSyntaxError(msg) =>
+                              return Err("InvalidRegex(\{msg})")
+                            EcmaNoMatch => ()
+                          }
+                        }
+                    }
+                  }
                   _ => ()
                 }
                 if !matched {
@@ -1170,7 +1324,9 @@ fn SchemaDecoder::check_events(
             _ => {
               let child_path = append_path_seg(obj_path, PathSeg::Key(key))
               let child_schemas = self.resolve_must_hold(
-                child_path, prune_steps,
+                child_path,
+                prune_steps,
+                allow_cache_write~,
               )
               match self.validate_must_hold(child_schemas, val, prune_steps) {
                 Ok(_) => ()
@@ -1180,14 +1336,18 @@ fn SchemaDecoder::check_events(
           }
         }
       ArrayItemClosed(arr_path, idx, val, items_so_far) => {
-        let arr_schemas = self.resolve_must_hold(arr_path, prune_steps)
+        let arr_schemas = self.resolve_must_hold(
+          arr_path,
+          prune_steps,
+          allow_cache_write~,
+        )
         let mut unique_checked = false
         for slot = 0; slot < arr_schemas.length(); slot = slot + 1 {
-          let (schema, base_uri, schema_ptr, can_cache) = arr_schemas[slot]
+          let (schema, res, schema_ptr, in_schema_pos) = arr_schemas[slot]
           match schema {
             False => return Err("boolean schema 'false' rejects array")
             Object(obj) => {
-              let vocab = vocab_for_base_uri(self.validator, base_uri)
+              let vocab = vocab_for_resource(self.validator, res)
               if vocab.validation {
                 match obj.get("maxItems") {
                   Some(max_items_json) =>
@@ -1228,9 +1388,9 @@ fn SchemaDecoder::check_events(
                         self.run_pruning_subschema(
                           contains_schema,
                           val,
-                          base_uri,
+                          res,
                           schema_loc(schema_ptr, "contains"),
-                          can_cache,
+                          in_schema_pos,
                           prune_steps,
                         ) {
                         Ok(Some(res)) =>
@@ -1270,7 +1430,9 @@ fn SchemaDecoder::check_events(
             _ => {
               let child_path = append_path_seg(arr_path, PathSeg::Index(idx))
               let child_schemas = self.resolve_must_hold(
-                child_path, prune_steps,
+                child_path,
+                prune_steps,
+                allow_cache_write~,
               )
               match self.validate_must_hold(child_schemas, val, prune_steps) {
                 Ok(_) => ()
@@ -1283,7 +1445,11 @@ fn SchemaDecoder::check_events(
       ObjectClosed(obj_path, obj_json) =>
         // Root object closure is immediately followed by `RootClosed` in the same batch.
         if !self.has_dynamic_ref && obj_path.length() > 0 {
-          let schemas = self.resolve_must_hold(obj_path, prune_steps)
+          let schemas = self.resolve_must_hold(
+            obj_path,
+            prune_steps,
+            allow_cache_write~,
+          )
           match self.validate_must_hold(schemas, obj_json, prune_steps) {
             Ok(_) => ()
             Err(reason) => return Err(reason)
@@ -1292,7 +1458,11 @@ fn SchemaDecoder::check_events(
       ArrayClosed(arr_path, arr_json) =>
         // Root array closure is immediately followed by `RootClosed` in the same batch.
         if !self.has_dynamic_ref && arr_path.length() > 0 {
-          let schemas = self.resolve_must_hold(arr_path, prune_steps)
+          let schemas = self.resolve_must_hold(
+            arr_path,
+            prune_steps,
+            allow_cache_write~,
+          )
           match self.validate_must_hold(schemas, arr_json, prune_steps) {
             Ok(_) => ()
             Err(reason) => return Err(reason)
@@ -1317,17 +1487,18 @@ fn SchemaDecoder::active_string_max_length(
   self : SchemaDecoder,
   path : Array[PathSeg],
   prune_steps : Ref[Int32],
+  allow_cache_write~ : Bool = true,
 ) -> Int32? {
   if self.has_dynamic_ref {
     return None
   }
-  let schemas = self.resolve_must_hold(path, prune_steps)
+  let schemas = self.resolve_must_hold(path, prune_steps, allow_cache_write~)
   let mut best : Int32? = None
   for entry in schemas {
-    let (schema, base_uri, _, _) = entry
+    let (schema, res, _, _) = entry
     match schema {
       Object(obj) => {
-        let vocab = vocab_for_base_uri(self.validator, base_uri)
+        let vocab = vocab_for_resource(self.validator, res)
         if vocab.validation {
           match obj.get("maxLength") {
             Some(Number(n, repr~)) =>
@@ -1410,18 +1581,23 @@ fn SchemaDecoder::allowed_value_start_type_mask(
   self : SchemaDecoder,
   val_path : Array[PathSeg],
   prune_steps : Ref[Int32],
+  allow_cache_write~ : Bool = true,
 ) -> Int32 {
-  let schemas = self.resolve_must_hold(val_path, prune_steps)
+  let schemas = self.resolve_must_hold(
+    val_path,
+    prune_steps,
+    allow_cache_write~,
+  )
   let mut mask : Int32 = 63
   for entry in schemas {
     if mask == 0 {
       return 0
     }
-    let (schema, base_uri, _, _) = entry
+    let (schema, res, _, _) = entry
     match schema {
       False => return 0
       Object(obj) => {
-        let vocab = vocab_for_base_uri(self.validator, base_uri)
+        let vocab = vocab_for_resource(self.validator, res)
         if vocab.validation {
           match obj.get("type") {
             Some(String(t)) => mask = mask & json_type_name_bit(t)
@@ -1508,13 +1684,16 @@ fn SchemaDecoder::check_pre_char_pruning(
   inc : IncJsonState,
   c : Char,
   prune_steps : Ref[Int32],
+  allow_cache_write~ : Bool = true,
 ) -> Result[Unit, String] {
   if !is_json_ws(c) {
     match inc.active_expecting_value_info() {
       Some((val_path, allow_close_bracket)) =>
         if !(allow_close_bracket && c == ']') {
           let type_mask = self.allowed_value_start_type_mask(
-            val_path, prune_steps,
+            val_path,
+            prune_steps,
+            allow_cache_write~,
           )
           if type_mask != 63 && !char_allowed_by_value_type_mask(c, type_mask) {
             return Err(
@@ -1528,12 +1707,16 @@ fn SchemaDecoder::check_pre_char_pruning(
   if c == ',' {
     match inc.active_array_comma_info() {
       Some((arr_path, cur_len)) => {
-        let arr_schemas = self.resolve_must_hold(arr_path, prune_steps)
+        let arr_schemas = self.resolve_must_hold(
+          arr_path,
+          prune_steps,
+          allow_cache_write~,
+        )
         for entry in arr_schemas {
-          let (schema, base_uri, _, _) = entry
+          let (schema, res, _, _) = entry
           match schema {
             Object(obj) => {
-              let vocab = vocab_for_base_uri(self.validator, base_uri)
+              let vocab = vocab_for_resource(self.validator, res)
               if vocab.validation {
                 match obj.get("maxItems") {
                   Some(max_items_json) =>
@@ -1557,12 +1740,16 @@ fn SchemaDecoder::check_pre_char_pruning(
     }
     match inc.active_object_comma_info() {
       Some((obj_path, cur_len)) => {
-        let obj_schemas = self.resolve_must_hold(obj_path, prune_steps)
+        let obj_schemas = self.resolve_must_hold(
+          obj_path,
+          prune_steps,
+          allow_cache_write~,
+        )
         for entry in obj_schemas {
-          let (schema, base_uri, _, _) = entry
+          let (schema, res, _, _) = entry
           match schema {
             Object(obj) => {
-              let vocab = vocab_for_base_uri(self.validator, base_uri)
+              let vocab = vocab_for_resource(self.validator, res)
               if vocab.validation {
                 match obj.get("maxProperties") {
                   Some(max_props_json) =>
@@ -1594,10 +1781,12 @@ fn SchemaDecoder::check_post_char_pruning(
   self : SchemaDecoder,
   inc : IncJsonState,
   prune_steps : Ref[Int32],
+  allow_cache_write~ : Bool = true,
 ) -> Result[Unit, String] {
   match inc.active_normal_string_info() {
     Some((false, val_path, cur_cp_len)) =>
-      match self.active_string_max_length(val_path, prune_steps) {
+      match
+        self.active_string_max_length(val_path, prune_steps, allow_cache_write~) {
         Some(limit) if cur_cp_len > limit =>
           return Err(
             "[maxLength] string prefix length \{cur_cp_len} already exceeds maxLength \{limit}",
@@ -1608,12 +1797,16 @@ fn SchemaDecoder::check_post_char_pruning(
   }
   match inc.active_expecting_next_item_info() {
     Some((false, arr_path, cur_len)) if cur_len > 0 => {
-      let arr_schemas = self.resolve_must_hold(arr_path, prune_steps)
+      let arr_schemas = self.resolve_must_hold(
+        arr_path,
+        prune_steps,
+        allow_cache_write~,
+      )
       for entry in arr_schemas {
-        let (schema, base_uri, _, _) = entry
+        let (schema, res, _, _) = entry
         match schema {
           Object(obj) => {
-            let vocab = vocab_for_base_uri(self.validator, base_uri)
+            let vocab = vocab_for_resource(self.validator, res)
             if vocab.validation {
               match obj.get("maxItems") {
                 Some(max_items_json) =>
@@ -1634,12 +1827,16 @@ fn SchemaDecoder::check_post_char_pruning(
       }
     }
     Some((true, obj_path, cur_len)) if cur_len > 0 => {
-      let obj_schemas = self.resolve_must_hold(obj_path, prune_steps)
+      let obj_schemas = self.resolve_must_hold(
+        obj_path,
+        prune_steps,
+        allow_cache_write~,
+      )
       for entry in obj_schemas {
-        let (schema, base_uri, _, _) = entry
+        let (schema, res, _, _) = entry
         match schema {
           Object(obj) => {
-            let vocab = vocab_for_base_uri(self.validator, base_uri)
+            let vocab = vocab_for_resource(self.validator, res)
             if vocab.validation {
               match obj.get("maxProperties") {
                 Some(max_props_json) =>
@@ -1806,7 +2003,8 @@ fn SchemaDecoder::can_accept_str_inc_only(
   let tx_steps : Ref[Int32] = { val: self.prune_eval_steps, }
   let mut ok = true
   for c in s {
-    match self.check_pre_char_pruning(inc, c, tx_steps) {
+    match
+      self.check_pre_char_pruning(inc, c, tx_steps, allow_cache_write=false) {
       Ok(_) => ()
       Err(_) => {
         ok = false
@@ -1819,14 +2017,16 @@ fn SchemaDecoder::can_accept_str_inc_only(
         break
       }
       Ok(events) => {
-        match self.check_events(inc, events, tx_steps) {
+        match
+          self.check_events(inc, events, tx_steps, allow_cache_write=false) {
           Ok(_) => ()
           Err(_) => {
             ok = false
             break
           }
         }
-        match self.check_post_char_pruning(inc, tx_steps) {
+        match
+          self.check_post_char_pruning(inc, tx_steps, allow_cache_write=false) {
           Ok(_) => ()
           Err(_) => {
             ok = false
@@ -1852,6 +2052,9 @@ pub fn SchemaDecoder::accept_char(self : SchemaDecoder, c : Char) -> Bool {
         self.raw_buf.push(c)
         self.last_err = None
         true
+      } else if self.gbnf_state.stack_limit_exceeded() &&
+        self.upgrade_to_layer2() {
+        self.accept_char(c)
       } else {
         self.last_err = Some("rejected by GBNF grammar")
         false
@@ -1931,6 +2134,9 @@ pub fn SchemaDecoder::accept_codepoint(
         }
         self.last_err = None
         true
+      } else if self.gbnf_state.stack_limit_exceeded() &&
+        self.upgrade_to_layer2() {
+        self.accept_codepoint(cp)
       } else {
         self.last_err = Some("rejected by GBNF grammar")
         false
@@ -1963,6 +2169,9 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
         }
         self.last_err = None
         true
+      } else if self.gbnf_state.stack_limit_exceeded() &&
+        self.upgrade_to_layer2() {
+        self.accept_str(s)
       } else {
         self.last_err = Some("rejected by GBNF grammar")
         false
@@ -2038,7 +2247,15 @@ pub fn SchemaDecoder::can_accept_codepoint(
   cp : Int32,
 ) -> Bool {
   match self.mode {
-    PureGbnf => self.gbnf_state.can_accept_codepoint(cp)
+    PureGbnf =>
+      if self.gbnf_state.can_accept_codepoint(cp) {
+        true
+      } else if self.gbnf_state.scratch.overflowed {
+        let tmp = self.clone()
+        tmp.upgrade_to_layer2() && tmp.can_accept_codepoint(cp)
+      } else {
+        false
+      }
     StatefulLayer2 => {
       if self.dead {
         return false
@@ -2056,14 +2273,27 @@ pub fn SchemaDecoder::can_accept_codepoint(
       }
       let tx = inc.begin_tx()
       let tx_steps : Ref[Int32] = { val: self.prune_eval_steps, }
-      let ok = match self.check_pre_char_pruning(inc, c, tx_steps) {
+      let ok = match
+        self.check_pre_char_pruning(inc, c, tx_steps, allow_cache_write=false) {
         Err(_) => false
         Ok(_) =>
           match inc.accept_char(c) {
             Err(_) => false
             Ok(events) =>
-              match self.check_events(inc, events, tx_steps) {
-                Ok(_) => self.check_post_char_pruning(inc, tx_steps) is Ok(_)
+              match
+                self.check_events(
+                  inc,
+                  events,
+                  tx_steps,
+                  allow_cache_write=false,
+                ) {
+                Ok(_) =>
+                  self.check_post_char_pruning(
+                    inc,
+                    tx_steps,
+                    allow_cache_write=false,
+                  )
+                  is Ok(_)
                 Err(_) => false
               }
           }
@@ -2078,7 +2308,15 @@ pub fn SchemaDecoder::can_accept_codepoint(
 /// Non-mutating check whether a multi-character token string `s` can legally be accepted next.
 pub fn SchemaDecoder::can_accept_str(self : SchemaDecoder, s : String) -> Bool {
   match self.mode {
-    PureGbnf => self.gbnf_state.can_accept_str(s)
+    PureGbnf =>
+      if self.gbnf_state.can_accept_str(s) {
+        true
+      } else if self.gbnf_state.scratch.overflowed {
+        let tmp = self.clone()
+        tmp.upgrade_to_layer2() && tmp.can_accept_str(s)
+      } else {
+        false
+      }
     StatefulLayer2 => {
       if self.dead {
         return false
@@ -2141,7 +2379,9 @@ pub fn SchemaDecoder::allowed_ranges(self : SchemaDecoder) -> Array[CharRange] {
           match inc.active_expecting_value_info() {
             Some((val_path, allow_close_bracket)) => {
               let type_mask = self.allowed_value_start_type_mask(
-                val_path, probe_steps,
+                val_path,
+                probe_steps,
+                allow_cache_write=false,
               )
               if type_mask != 63 {
                 return filter_ascii_ranges(base, fn(ch) {
@@ -2153,7 +2393,13 @@ pub fn SchemaDecoder::allowed_ranges(self : SchemaDecoder) -> Array[CharRange] {
             }
             None => ()
           }
-          if self.check_pre_char_pruning(inc, ',', probe_steps) is Err(_) {
+          if self.check_pre_char_pruning(
+              inc,
+              ',',
+              probe_steps,
+              allow_cache_write=false,
+            )
+            is Err(_) {
             return filter_ascii_ranges(base, fn(ch) { ch != ',' })
           }
           base
@@ -2183,7 +2429,19 @@ pub fn SchemaDecoder::mask_vocab(
   eos_token_id~ : Int32 = -1,
 ) -> Array[Bool] {
   match self.mode {
-    PureGbnf => self.gbnf_state.mask_vocab(vocab, eos_token_id~)
+    PureGbnf => {
+      let (mask, saw_overflow) = self.gbnf_state.mask_vocab_checked(
+        vocab,
+        eos_token_id~,
+      )
+      if saw_overflow {
+        let tmp = self.clone()
+        if tmp.upgrade_to_layer2() {
+          return tmp.mask_vocab(vocab, eos_token_id~)
+        }
+      }
+      mask
+    }
     StatefulLayer2 => {
       let n = vocab.length()
       if self.dead {
@@ -2201,7 +2459,11 @@ pub fn SchemaDecoder::mask_vocab(
               let max_len = if is_key {
                 None
               } else {
-                self.active_string_max_length(val_path, fast_probe_steps)
+                self.active_string_max_length(
+                  val_path,
+                  fast_probe_steps,
+                  allow_cache_write=false,
+                )
               }
               Some((is_key, cur_cp_len, max_len))
             }
@@ -2216,7 +2478,11 @@ pub fn SchemaDecoder::mask_vocab(
           match inc.active_expecting_value_info() {
             Some((val_path, _)) =>
               (
-                self.allowed_value_start_type_mask(val_path, fast_probe_steps) &
+                self.allowed_value_start_type_mask(
+                  val_path,
+                  fast_probe_steps,
+                  allow_cache_write=false,
+                ) &
                 8
               ) !=
               0
@@ -2266,19 +2532,14 @@ pub fn SchemaDecoder::allowed_token_ids(
   vocab : Array[String],
   eos_token_id~ : Int32 = -1,
 ) -> Array[Int32] {
-  match self.mode {
-    PureGbnf => self.gbnf_state.allowed_token_ids(vocab, eos_token_id~)
-    StatefulLayer2 => {
-      let mask = self.mask_vocab(vocab, eos_token_id~)
-      let ids : Array[Int32] = []
-      for i = 0; i < mask.length(); i = i + 1 {
-        if mask[i] {
-          ids.push(i)
-        }
-      }
-      ids
+  let mask = self.mask_vocab(vocab, eos_token_id~)
+  let ids : Array[Int32] = []
+  for i = 0; i < mask.length(); i = i + 1 {
+    if mask[i] {
+      ids.push(i)
     }
   }
+  ids
 }
 
 ///|
@@ -2288,6 +2549,11 @@ pub fn SchemaDecoder::clone(self : SchemaDecoder) -> SchemaDecoder {
     Some(inc) => Some(inc.clone())
     None => None
   }
+  let cache_copy : Map[
+    String,
+    (Array[(Json, SchemaResource, String, Bool)], Int32),
+  ] = Map([])
+  self.must_hold_cache.each(fn(k, v) { cache_copy[k] = v })
   {
     mode: self.mode,
     validator: self.validator,
@@ -2301,9 +2567,10 @@ pub fn SchemaDecoder::clone(self : SchemaDecoder) -> SchemaDecoder {
     last_err: self.last_err,
     prune_eval_steps: self.prune_eval_steps,
     root_must_hold: self.root_must_hold,
-    must_hold_cache: self.must_hold_cache,
+    must_hold_cache: cache_copy,
     last_mh_path: self.last_mh_path,
     last_mh_schemas: self.last_mh_schemas,
+    last_mh_cost: self.last_mh_cost,
   }
 }
 
@@ -2319,6 +2586,10 @@ pub fn SchemaDecoder::reset(self : SchemaDecoder) -> Unit {
   self.dead = self.initial_dead
   self.last_err = None
   self.prune_eval_steps = 0
+  self.must_hold_cache.clear()
+  self.last_mh_path = None
+  self.last_mh_schemas = []
+  self.last_mh_cost = 0
 }
 
 ///|

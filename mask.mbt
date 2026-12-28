@@ -50,6 +50,7 @@ priv struct VocabStepCache {
   states : Array[CachedState]
   state_ids : Map[StateKey, Int32]
   scratch : ExpandScratch
+  mut saw_stack_overflow : Bool
 }
 
 ///|
@@ -75,7 +76,13 @@ fn VocabStepCache::new(
     hash: hash_stack_list(initial_stacks),
   }
   state_ids[init_key] = 0
-  { grammar, states, state_ids, scratch: ExpandScratch::new(), }
+  {
+    grammar,
+    states,
+    state_ids,
+    scratch: ExpandScratch::new(),
+    saw_stack_overflow: false,
+  }
 }
 
 ///|
@@ -136,6 +143,9 @@ fn VocabStepCache::step(
         cp,
         self.scratch,
       )
+      if self.scratch.overflowed {
+        self.saw_stack_overflow = true
+      }
       let res = if next_stacks.length() == 0 {
         cache_dead
       } else {
@@ -169,6 +179,9 @@ fn VocabStepCache::step(
             cp,
             self.scratch,
           )
+          if self.scratch.overflowed {
+            self.saw_stack_overflow = true
+          }
           let res = if next_stacks.length() == 0 {
             cache_dead
           } else {
@@ -195,6 +208,9 @@ fn VocabStepCache::step(
       cp,
       self.scratch,
     )
+    if self.scratch.overflowed {
+      self.saw_stack_overflow = true
+    }
     if next_stacks.length() == 0 {
       cache_dead
     } else {
@@ -245,13 +261,17 @@ fn VocabStepCache::step_token(
     return false
   }
   if next0 == cache_overflow {
-    return step_stacks_direct(
+    let ok = step_stacks_direct(
       self.grammar,
       self.states[0].stacks,
       tok,
       0,
       self.scratch,
     )
+    if self.scratch.overflowed {
+      self.saw_stack_overflow = true
+    }
+    return ok
   }
   let mut state_id = next0
   let mut idx = next_idx
@@ -263,13 +283,17 @@ fn VocabStepCache::step_token(
       return false
     }
     if next_id == cache_overflow {
-      return step_stacks_direct(
+      let ok = step_stacks_direct(
         self.grammar,
         self.states[state_id].stacks,
         tok,
         idx,
         self.scratch,
       )
+      if self.scratch.overflowed {
+        self.saw_stack_overflow = true
+      }
+      return ok
     }
     state_id = next_id
     idx = adv_idx
@@ -395,13 +419,14 @@ fn is_vocab_token_allowed(
 }
 
 ///|
-/// Compute a boolean allow-mask over an LLM token vocabulary.
-/// If `eos_token_id` is provided, that token is allowed iff `self.is_complete()`.
-pub fn GrammarState::mask_vocab(
+/// Package-internal `mask_vocab` variant returning `(mask, saw_stack_overflow)` so
+/// `SchemaDecoder` can transparently fall back to Layer 2 if a Layer 1 grammar ever
+/// hits `max_active_stacks` on a speculative vocabulary probe.
+fn GrammarState::mask_vocab_checked(
   self : GrammarState,
   vocab : Array[String],
   eos_token_id~ : Int32 = -1,
-) -> Array[Bool] {
+) -> (Array[Bool], Bool) {
   let first_allowed = self.ensure_allowed_ranges()
   let ascii_ok = self.ensure_ascii_bitmap()
   let complete = self.is_complete()
@@ -421,7 +446,22 @@ pub fn GrammarState::mask_vocab(
       mask[id] = true
     }
   }
-  mask
+  let saw_overflow = match cache_ref.val {
+    Some(c) => c.saw_stack_overflow
+    None => false
+  }
+  (mask, saw_overflow)
+}
+
+///|
+/// Compute a boolean allow-mask over an LLM token vocabulary.
+/// If `eos_token_id` is provided, that token is allowed iff `self.is_complete()`.
+pub fn GrammarState::mask_vocab(
+  self : GrammarState,
+  vocab : Array[String],
+  eos_token_id~ : Int32 = -1,
+) -> Array[Bool] {
+  self.mask_vocab_checked(vocab, eos_token_id~).0
 }
 
 ///|

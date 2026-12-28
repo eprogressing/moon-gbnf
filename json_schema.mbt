@@ -2010,20 +2010,24 @@ fn validate_schema_object_shape_depth(
     }
   }
   match m.get("prefixItems") {
-    Some(Array(vals)) =>
+    Some(Array(vals)) => {
+      if vals.length() == 0 {
+        return Err(UnsupportedSchema("'prefixItems' cannot be empty"))
+      }
       for sub in vals {
         match validate_schema_node_shape(sub, depth + 1, work_steps) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
       }
+    }
     Some(_) => return Err(UnsupportedSchema("'prefixItems' must be an array"))
     None => ()
   }
   for
     kw in [
-      "items", "additionalProperties", "additionalItems", "contains", "propertyNames",
-      "not", "if", "then", "else", "unevaluatedItems", "unevaluatedProperties",
+      "items", "additionalProperties", "contains", "propertyNames", "not", "if",
+      "then", "else", "unevaluatedItems", "unevaluatedProperties", "contentSchema",
     ] {
     match m.get(kw) {
       Some(sub) =>
@@ -2075,14 +2079,23 @@ fn validate_schema_object_shape_depth(
     }
   }
   match m.get("required") {
-    Some(Array(arr)) =>
+    Some(Array(arr)) => {
+      let seen_req : Map[String, Bool] = Map([])
       for item in arr {
         match item {
-          String(_) => ()
+          String(k) =>
+            if seen_req.contains(k) {
+              return Err(
+                UnsupportedSchema("'required' contains duplicate key '\{k}'"),
+              )
+            } else {
+              seen_req[k] = true
+            }
           _ =>
             return Err(UnsupportedSchema("'required' entries must be strings"))
         }
       }
+    }
     Some(_) => return Err(UnsupportedSchema("'required' must be an array"))
     None => ()
   }
@@ -2164,6 +2177,12 @@ fn validate_schema_object_shape_depth(
   match m.get("$ref") {
     None | Some(String(_)) => ()
     Some(_) => return Err(InvalidRef("$ref must be a string"))
+  }
+  for kw in ["$dynamicRef", "$id", "$anchor", "$dynamicAnchor"] {
+    match m.get(kw) {
+      None | Some(String(_)) => ()
+      Some(_) => return Err(UnsupportedSchema("'\{kw}' must be a string"))
+    }
   }
   for
     kw in [
@@ -4257,7 +4276,7 @@ fn compile_json_schema_with_gbnf(
   if GrammarState::new(cg).stack_limit_exceeded() || cg.has_unexpandable_rule() {
     return Err(
       UnsupportedSchema(
-        "compiled Layer 1 grammar exceeds active-stack limit (\{max_active_stacks})",
+        "compiled Layer 1 grammar exceeds safe active-stack threshold (\{max_active_stacks - 64} of \{max_active_stacks} max_active_stacks)",
       ),
     )
   }

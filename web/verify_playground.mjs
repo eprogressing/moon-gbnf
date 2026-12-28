@@ -979,6 +979,120 @@ async function runSuiteA(bridge) {
   assert.equal(r12ThrashStep.accepted, true);
   assert.ok(performance.now() - tThrash0 < 5000);
 
+  // Regression R13: decoupled embedded $id scope, definitions ignored, deterministic must_hold_cache, Layer 1 deep shared prefix & 257-way array, O(N) deep PtrNode preindex, shared patternProperties chars
+  const r13NonSchemaChain = JSON.stringify({
+    $id: "https://example.com/root",
+    $defs: {
+      rule: { const: 0 },
+      wrapper: {
+        $id: "https://example.com/child",
+        $defs: { rule: { const: 1 } },
+        $ref: "#/$defs/rule",
+      },
+    },
+    custom: { $ref: "#/$defs/wrapper" },
+    $ref: "#/custom",
+  });
+  assert.equal(
+    JSON.parse(bridge.step_decode_playground(r13NonSchemaChain, "schema", "1", '["<eos>"]'))
+      .is_complete,
+    true,
+  );
+  assert.equal(
+    JSON.parse(bridge.step_decode_playground(r13NonSchemaChain, "schema", "0", '["<eos>"]'))
+      .is_complete,
+    false,
+  );
+
+  const r13DupEmbedded = JSON.stringify({
+    $id: "https://example.com/root",
+    $defs: {
+      rule: { const: 0 },
+      c1: {
+        $id: "https://example.com/child",
+        $defs: { rule: { const: 1 } },
+        $ref: "#/$defs/rule",
+      },
+      c2: {
+        $id: "https://example.com/child",
+        $defs: { rule: { const: 2 } },
+        $ref: "#/$defs/rule",
+      },
+    },
+    properties: { a: { $ref: "#/$defs/c1" }, b: { $ref: "#/$defs/c2" } },
+  });
+  assert.equal(
+    JSON.parse(bridge.step_decode_playground(r13DupEmbedded, "schema", '{"a":1,"b":2}', '["<eos>"]'))
+      .is_complete,
+    true,
+  );
+  assert.equal(
+    JSON.parse(bridge.step_decode_playground(r13DupEmbedded, "schema", '{"a":0,"b":2}', '["<eos>"]'))
+      .is_complete,
+    false,
+  );
+
+  const r13MhDet = JSON.stringify({
+    type: "object",
+    patternProperties: {
+      "^(a+)+b$": { type: "integer" },
+      "^a+$": { type: "array", items: { type: "integer", maximum: 1 } },
+    },
+  });
+  const r13MhMask = JSON.parse(
+    bridge.step_decode_playground(
+      r13MhDet,
+      "schema",
+      '{"aaaaaaaaaaaaaa":',
+      JSON.stringify(["<eos>", "[1,1,1,2]}", "[1,1,1,2]}", "[1,1,1,2]}"]),
+    ),
+  );
+  assert.equal(r13MhMask.ok, true);
+  assert.equal(r13MhMask.accepted, true);
+  assert.equal(r13MhMask.allowed_token_ids.includes(1), r13MhMask.allowed_token_ids.includes(2));
+  assert.equal(r13MhMask.allowed_token_ids.includes(2), r13MhMask.allowed_token_ids.includes(3));
+
+  const r13Key69 = "a".repeat(69);
+  const r13Big69 = JSON.stringify({
+    anyOf: [
+      {
+        type: "object",
+        properties: { [r13Key69]: { enum: Array.from({ length: 2048 }, (_, i) => i) } },
+        required: [r13Key69],
+        additionalProperties: false,
+      },
+      {
+        type: "object",
+        properties: { [r13Key69]: { enum: Array.from({ length: 2048 }, (_, i) => i + 2048) } },
+        required: [r13Key69],
+        additionalProperties: false,
+      },
+    ],
+  });
+  assert.equal(JSON.parse(bridge.compile_schema_playground(r13Big69)).ok, false);
+
+  const r13Deep4096 = '{"items":'.repeat(4096) + "true" + "}".repeat(4096);
+  const tDeep0 = performance.now();
+  const r13DeepStep = JSON.parse(
+    bridge.step_decode_playground(r13Deep4096, "schema", "1", '["<eos>"]'),
+  );
+  assert.equal(r13DeepStep.is_complete, true);
+  assert.ok(performance.now() - tDeep0 < 2000);
+
+  const r13Pp1536 = JSON.stringify({
+    type: "object",
+    patternProperties: Object.fromEntries(
+      Array.from({ length: 1536 }, (_, i) => [`^p${i}_`, { type: "integer" }]),
+    ),
+  });
+  const r13LongKeyDoc = JSON.stringify({ ["z".repeat(32768)]: 1 });
+  const tPpm0 = performance.now();
+  const r13PpmVal = JSON.parse(
+    bridge.validate_draft2020_playground(r13Pp1536, r13LongKeyDoc, false),
+  );
+  assert.equal(r13PpmVal.valid, true);
+  assert.ok(performance.now() - tPpm0 < 2000);
+
   // Regression R5: EvaluationLimit in Playground step_decode_playground populates eos_block_reason & layer2_error
   const selfRefStep = JSON.parse(
     bridge.step_decode_playground('{"$ref":"#"}', "schema", "1", '["<eos>"]'),
