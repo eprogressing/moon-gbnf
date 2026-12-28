@@ -513,19 +513,17 @@ fn is_valid_schema_node(schema_json : Json) -> Bool {
 }
 
 ///|
-/// Eagerly pre-index large `enum` sets (`length >= 16`) across `root_schema` and
-/// caller-supplied `parsed_remotes` keyed by canonical `(canonical_uri, json_pointer)`.
-///
-/// Uses O(1) linked `PtrNode` paths so schemas with zero enums allocate zero pointer
-/// strings (O(N) even at depth 4,096+), bounded by `max_preindex_nodes = 16_384`.
+/// Eagerly pre-index large `enum` sets (`length >= 16`) strictly per canonical,
+/// uncollided `SchemaResource` directly from `registry.resources` (plus `root_res`
+/// if uncollided), walking each resource exclusively on its own `res.schema` and
+/// stopping at embedded `$id` boundaries (since every uncollided embedded `$id`
+/// is already its own canonical entry in `registry.resources`). Eliminates
+/// cross-document enum cache poisoning and unbudgeted `json_deep_equal` by construction.
 fn preindex_enum_cache(
   registry : SchemaRegistry,
   root_res : SchemaResource,
-  parsed_remotes : Map[String, Json],
 ) -> Map[String, Map[String, Bool]] {
   let cache : Map[String, Map[String, Bool]] = Map([])
-  let visited_enums : Map[String, Json] = Map([])
-  let ambiguous_keys : Map[String, Bool] = Map([])
   let max_tables : Int32 = 512
   let max_single_enum : Int32 = 16_384
   let max_total_items : Int32 = 100_000
@@ -536,12 +534,6 @@ fn preindex_enum_cache(
   let mut total_nodes : Int32 = 0
   let mut total_ptr_chars : Int32 = 0
 
-  let step_trie = fn(t : EmbeddedTrieNode?, seg : String) -> EmbeddedTrieNode? {
-    match t {
-      Some(node) => node.children.get(seg)
-      None => None
-    }
-  }
   let add_seg_ptr_len = fn(base_len : Int32, seg : String) -> Int32 {
     let cap = max_total_ptr_chars + 1
     if base_len >= cap {
@@ -562,113 +554,66 @@ fn preindex_enum_cache(
     len
   }
 
-  let index_tree = fn(start_res : SchemaResource, start_doc : Json) -> Unit {
-    let work : Array[
-      (SchemaResource, Json, PtrNode, Int32, EmbeddedTrieNode?, Bool, Bool),
-    ] = [
-      (
-        start_res,
-        start_doc,
-        PtrNode::PtrRoot,
-        0,
-        Some(start_res.embedded_trie),
-        true,
-        !registry.collided_uris.contains(start_res.canonical_uri),
-      ),
+  let index_resource_own_schema = fn(res : SchemaResource) -> Unit {
+    if registry.collided_uris.contains(res.canonical_uri) {
+      return
+    }
+    let (has_app, has_uneval, has_content) = lookup_dialect_schema_flags(
+      registry.dialect_vocab_flags,
+      res.dialect_schema_uri,
+    )
+    let work : Array[(Json, PtrNode, Int32, Bool)] = [
+      (res.schema, PtrNode::PtrRoot, 0, true),
     ]
     let mut head = 0
     while head < work.length() &&
           cache.length() < max_tables &&
           total_nodes < max_preindex_nodes {
-      let (
-        current_res,
-        node,
-        pointer_node,
-        ptr_char_len,
-        cur_trie,
-        is_resource_root,
-        can_index,
-      ) = work[head]
+      let (node, pointer_node, ptr_char_len, is_resource_root) = work[head]
       head += 1
       total_nodes += 1
       let obj = match node {
         Object(m) => m
         _ => continue
       }
-      // O(1) incremental trie transition for embedded `$id` boundaries (O(D + K) total).
-      let (active_res, active_ptr, active_ptr_len, active_trie, active_can_index
-      ) = if !is_resource_root {
+      // Stop at embedded `$id` boundaries: each uncollided embedded resource is
+      // indexed independently from its own canonical entry in `registry.resources`.
+      if !is_resource_root {
         match obj.get("$id") {
-          Some(String(id_str)) if is_valid_id_value(id_str) =>
-            match cur_trie {
-              Some(tnode) =>
-                match tnode.resource {
-                  Some(embedded_res) =>
-                    (
-                      embedded_res,
-                      PtrNode::PtrRoot,
-                      0,
-                      Some(embedded_res.embedded_trie),
-                      !registry.collided_uris.contains(
-                        embedded_res.canonical_uri,
-                      ),
-                    )
-                  None =>
-                    (current_res, pointer_node, ptr_char_len, cur_trie, false)
-                }
-              None => (current_res, pointer_node, ptr_char_len, cur_trie, false)
-            }
-          _ => (current_res, pointer_node, ptr_char_len, cur_trie, can_index)
+          Some(String(id_str)) if is_valid_id_value(id_str) => continue
+          _ => ()
         }
-      } else {
-        (current_res, pointer_node, ptr_char_len, cur_trie, can_index)
       }
 
-      // Only materialize the JSON Pointer string when this node actually declares a
-      // cacheable large `enum` AND adding its exact pointer length stays <= `max_total_ptr_chars`.
-      if active_can_index &&
-        cache.length() < max_tables &&
-        active_ptr_len <= max_total_ptr_chars - total_ptr_chars &&
-        !registry.collided_uris.contains(active_res.canonical_uri) {
+      if cache.length() < max_tables &&
+        ptr_char_len <= max_total_ptr_chars - total_ptr_chars {
         match obj.get("enum") {
-          Some(Array(allowed) as enum_json) if allowed.length() >= 16 => {
-            let ptr_str = active_ptr.to_pointer_string()
+          Some(Array(allowed)) if allowed.length() >= 16 => {
+            let ptr_str = pointer_node.to_pointer_string()
             total_ptr_chars += ptr_str.length()
-            let node_key = "\{active_res.canonical_uri}\u0000\{ptr_str}"
-            match visited_enums.get(node_key) {
-              Some(prev_enum_json) =>
-                // Identical preloaded/duplicated resource retains its immutable enum table;
-                // only genuinely differing enum definitions at the same key mark ambiguity.
-                if !json_deep_equal(prev_enum_json, enum_json) {
-                  ambiguous_keys[node_key] = true
-                  cache.remove(node_key)
-                }
-              None => {
-                visited_enums[node_key] = enum_json
-                if !ambiguous_keys.contains(node_key) &&
-                  allowed.length() <= max_single_enum &&
-                  cache.length() < max_tables &&
-                  total_items + allowed.length() <= max_total_items {
-                  let built : Map[String, Bool] = Map([])
-                  let mut all_ok = true
-                  for candidate in allowed {
-                    let item_steps : Ref[Int32] = { val: 0, }
-                    match
-                      json_canonical_key_budgeted(
-                        candidate, item_steps, max_item_key_steps,
-                      ) {
-                      Ok(ck) => built[ck] = true
-                      Err(_) => {
-                        all_ok = false
-                        break
-                      }
-                    }
-                  }
-                  if all_ok {
-                    cache[node_key] = built
-                    total_items += allowed.length()
+            let node_key = "\{res.canonical_uri}\u0000\{ptr_str}"
+            if !cache.contains(node_key) &&
+              allowed.length() <= max_single_enum &&
+              cache.length() < max_tables &&
+              total_items + allowed.length() <= max_total_items {
+              let built : Map[String, Bool] = Map([])
+              let mut all_ok = true
+              for candidate in allowed {
+                let item_steps : Ref[Int32] = { val: 0, }
+                match
+                  json_canonical_key_budgeted(
+                    candidate, item_steps, max_item_key_steps,
+                  ) {
+                  Ok(ck) => built[ck] = true
+                  Err(_) => {
+                    all_ok = false
+                    break
                   }
                 }
+              }
+              if all_ok {
+                cache[node_key] = built
+                total_items += allowed.length()
               }
             }
           }
@@ -676,62 +621,53 @@ fn preindex_enum_cache(
         }
       }
 
-      // Enqueue Draft 2020-12 schema-position children in O(1) per child via `PtrNode` + trie cursor.
       obj.each(fn(k, v) {
-        if is_single_subschema_keyword(k) {
+        if is_single_subschema_keyword_for_vocab(
+            k, has_app, has_uneval, has_content,
+          ) {
           work.push(
             (
-              active_res,
               v,
-              ptr_seg(active_ptr, k),
-              add_seg_ptr_len(active_ptr_len, k),
-              step_trie(active_trie, k),
+              ptr_seg(pointer_node, k),
+              add_seg_ptr_len(ptr_char_len, k),
               false,
-              active_can_index,
             ),
           )
-        } else if is_array_subschema_keyword(k) {
+        } else if is_array_subschema_keyword_for_vocab(k, has_app) {
           match v {
             Array(arr) => {
-              let base_ptr = ptr_seg(active_ptr, k)
-              let base_len = add_seg_ptr_len(active_ptr_len, k)
-              let base_trie = step_trie(active_trie, k)
+              let base_ptr = ptr_seg(pointer_node, k)
+              let base_len = add_seg_ptr_len(ptr_char_len, k)
               for i = 0; i < arr.length(); i = i + 1 {
                 let iseg = i.to_string()
                 work.push(
                   (
-                    active_res,
                     arr[i],
                     ptr_seg(base_ptr, iseg),
                     add_seg_ptr_len(base_len, iseg),
-                    step_trie(base_trie, iseg),
                     false,
-                    active_can_index,
                   ),
                 )
               }
             }
             _ => ()
           }
-        } else if is_map_subschema_keyword_for_dialect(
+        } else if is_map_subschema_keyword_for_vocab(
             k,
-            active_res.dialect_schema_uri,
+            res.dialect_schema_uri,
+            has_app,
           ) {
           match v {
             Object(submap) => {
-              let base_ptr = ptr_seg(active_ptr, k)
-              let base_len = add_seg_ptr_len(active_ptr_len, k)
-              let base_trie = step_trie(active_trie, k)
+              let base_ptr = ptr_seg(pointer_node, k)
+              let base_len = add_seg_ptr_len(ptr_char_len, k)
               submap.each(fn(subk, subv) {
                 work.push(
                   (
-                    active_res,
                     subv,
                     ptr_seg(base_ptr, subk),
                     add_seg_ptr_len(base_len, subk),
-                    step_trie(base_trie, subk),
                     false,
-                    active_can_index,
                   ),
                 )
               })
@@ -743,13 +679,24 @@ fn preindex_enum_cache(
     }
   }
 
-  index_tree(root_res, root_res.schema)
-  let remote_uris : Array[String] = []
-  parsed_remotes.each(fn(uri, _) { remote_uris.push(uri) })
-  remote_uris.sort()
-  for uri in remote_uris {
-    match (registry.lookup_resource(uri), parsed_remotes.get(uri)) {
-      (Some(rem_res), Some(doc)) => index_tree(rem_res, doc)
+  let seen_res_ids : Map[Int32, Bool] = Map([])
+  if !registry.collided_uris.contains(root_res.canonical_uri) {
+    seen_res_ids[root_res.res_id] = true
+    index_resource_own_schema(root_res)
+  }
+  let canonical_uris : Array[String] = []
+  registry.resources.each(fn(u, res) {
+    if res.canonical_uri == u && !registry.collided_uris.contains(u) {
+      canonical_uris.push(u)
+    }
+  })
+  canonical_uris.sort()
+  for u in canonical_uris {
+    match registry.resources.get(u) {
+      Some(res) if !seen_res_ids.contains(res.res_id) => {
+        seen_res_ids[res.res_id] = true
+        index_resource_own_schema(res)
+      }
       _ => ()
     }
   }
@@ -804,7 +751,7 @@ pub fn Draft202012Validator::new(
     Err(e) => return Err(e)
     Ok(_) => ()
   }
-  let enum_cache = preindex_enum_cache(registry, root_res, parsed_remotes)
+  let enum_cache = preindex_enum_cache(registry, root_res)
   Ok({
     root_schema,
     registry,
@@ -1019,7 +966,7 @@ fn Draft202012Validator::eval_schema(
                     self.registry,
                     embedded_res,
                     self.format_assertion,
-                    current_vocab,
+                    default_vocab_config(self.format_assertion),
                   ) {
                   Ok(v) => active_vocab = v
                   Err(e) => {

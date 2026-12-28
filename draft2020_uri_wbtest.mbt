@@ -602,3 +602,59 @@ test "builtin Draft 2020-12 metaschemas are pre-loaded and resolvable offline" {
     None => abort("expected #meta dynamicAnchor on meta/applicator")
   }
 }
+
+///|
+/// Test-only helper delegating to budgeted `json_deep_equal_budgeted`.
+fn json_deep_equal(a : Json, b : Json) -> Bool {
+  let steps : Ref[Int32] = { val: 0, }
+  match json_deep_equal_budgeted(a, b, steps, 10_000_000) {
+    Ok(eq) => eq
+    Err(_) => false
+  }
+}
+
+///|
+test "whitebox R23-P2-02 & P2-03: dangling 65537-slash $ref allocates 0 trie nodes & shape traversal charges every trie allocation" {
+  let slashes = StringBuilder()
+  slashes.write_string("{\"type\":\"string\",\"$defs\":{\"foo\":{\"$ref\":\"#")
+  for _i = 0; _i < 65537; _i = _i + 1 {
+    slashes.write_char('/')
+  }
+  slashes.write_string("\"}}}")
+  let doc = parse_json_exact(slashes.to_string()).unwrap()
+  let root_trie = ShapePtrTrie::new()
+  let trie_nodes : Ref[Int32] = { val: 1, }
+  let work : Array[(Json, ShapePtrTrie, Bool)] = []
+  let foo_obj = match resolve_rfc6901_pointer(doc, "/$defs/foo") {
+    Some(Object(m)) => m
+    _ => abort("expected /$defs/foo object")
+  }
+  assert_true(
+    enqueue_internal_ref_target_trie(doc, foo_obj, root_trie, work, trie_nodes),
+  )
+  assert_eq(trie_nodes.val, 1)
+  assert_eq(work.length(), 0)
+
+  // Shape pass budgets descendant trie allocations (3,334 entries × 3 nodes = 10,002 > 10,000)
+  let defs = StringBuilder()
+  defs.write_string(
+    "{\"$ref\":\"#/default\",\"default\":{\"type\":\"string\",\"$defs\":{",
+  )
+  for i = 0; i < 3334; i = i + 1 {
+    if i > 0 {
+      defs.write_char(',')
+    }
+    defs.write_string(
+      "\"d" + i.to_string() + "\":{\"properties\":{},\"$defs\":{}}",
+    )
+  }
+  defs.write_string("}}}")
+  let bomb = parse_json_exact(defs.to_string()).unwrap()
+  let steps : Ref[Int32] = { val: 0, }
+  let shape_trie = ShapePtrTrie::new()
+  assert_true(
+    validate_schema_node_shape(bomb, bomb, 0, steps, shape_trie, None)
+    is Err(UnsupportedSchema(_)),
+  )
+  assert_true(steps.val <= max_schema_compile_steps + 1)
+}

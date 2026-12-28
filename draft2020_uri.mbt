@@ -884,6 +884,7 @@ priv struct SchemaRegistry {
   resources : Map[String, SchemaResource]
   collided_uris : Map[String, Bool]
   dialect_collided_uris : Map[String, Bool]
+  dialect_vocab_flags : Map[String, (Bool, Bool, Bool)]
   root_uri : String
   root_res : SchemaResource
 }
@@ -949,12 +950,100 @@ fn is_default_draft2020_dialect(dialect_uri : String?) -> Bool {
 }
 
 ///|
-fn is_map_subschema_keyword_for_dialect(
+/// Extract `(applicator, unevaluated, content)` schema-position vocabulary flags
+/// from a metaschema document declaring `$vocabulary`.
+fn extract_metaschema_vocab_flags(doc : Json) -> (Bool, Bool, Bool)? {
+  match doc {
+    Object(obj) =>
+      match obj.get("$vocabulary") {
+        Some(Object(vm)) =>
+          Some(
+            (
+              vm.contains(
+                "https://json-schema.org/draft/2020-12/vocab/applicator",
+              ),
+              vm.contains(
+                "https://json-schema.org/draft/2020-12/vocab/unevaluated",
+              ),
+              vm.contains("https://json-schema.org/draft/2020-12/vocab/content"),
+            ),
+          )
+        _ => None
+      }
+    _ => None
+  }
+}
+
+///|
+/// Look up `(applicator, unevaluated, content)` schema-position vocabulary flags
+/// for `dialect_uri`, defaulting to `(true, true, true)` when the metaschema is
+/// unknown or omits `$vocabulary` (matching `default_vocab_config`).
+fn lookup_dialect_schema_flags(
+  dialect_vocab_flags : Map[String, (Bool, Bool, Bool)],
+  dialect_uri : String?,
+) -> (Bool, Bool, Bool) {
+  match dialect_uri {
+    Some(d) =>
+      dialect_vocab_flags
+      .get(strip_empty_fragment(d))
+      .unwrap_or((true, true, true))
+    None => (true, true, true)
+  }
+}
+
+///|
+/// Vocabulary-gated single-subschema keyword check (Draft 2020-12 §§6.5, 8.1.2).
+fn is_single_subschema_keyword_for_vocab(
+  key : String,
+  has_applicator : Bool,
+  has_unevaluated : Bool,
+  has_content : Bool,
+) -> Bool {
+  if key == "additionalProperties" ||
+    key == "items" ||
+    key == "contains" ||
+    key == "propertyNames" ||
+    key == "not" ||
+    key == "if" ||
+    key == "then" ||
+    key == "else" {
+    has_applicator
+  } else if key == "unevaluatedProperties" || key == "unevaluatedItems" {
+    has_unevaluated
+  } else if key == "contentSchema" {
+    has_content
+  } else {
+    false
+  }
+}
+
+///|
+/// Vocabulary-gated array-of-subschemas keyword check (Applicator vocabulary).
+fn is_array_subschema_keyword_for_vocab(
+  key : String,
+  has_applicator : Bool,
+) -> Bool {
+  has_applicator && is_array_subschema_keyword(key)
+}
+
+///|
+/// Vocabulary-gated map-of-subschemas keyword check (`$defs` is always Core;
+/// `properties`/`patternProperties`/`dependentSchemas` require Applicator;
+/// legacy `definitions` applies under the default Draft 2020-12 dialect).
+fn is_map_subschema_keyword_for_vocab(
   key : String,
   dialect_uri : String?,
+  has_applicator : Bool,
 ) -> Bool {
-  is_map_subschema_keyword(key) ||
-  (key == "definitions" && is_default_draft2020_dialect(dialect_uri))
+  if key == "$defs" {
+    true
+  } else if key == "properties" ||
+    key == "patternProperties" ||
+    key == "dependentSchemas" {
+    has_applicator
+  } else {
+    key == "definitions" && is_default_draft2020_dialect(dialect_uri)
+  }
 }
 
 ///|
@@ -1088,6 +1177,7 @@ fn index_subschema(
   collided_uris : Map[String, Bool],
   dialect_collided_uris : Map[String, Bool],
   seen_dialects_by_uri : Map[String, String],
+  dialect_vocab_flags : Map[String, (Bool, Bool, Bool)],
   next_res_id : Ref[Int32],
   eq_steps : Ref[Int32],
   initial_res : SchemaResource,
@@ -1199,10 +1289,15 @@ fn index_subschema(
       _ => ()
     }
 
-    // Enqueue Draft 2020-12 schema-position children (never const/enum/unknown keywords).
-    // Under the default Draft 2020-12 metaschema (Validation Appendix A), push
-    // legacy `definitions` BEFORE `$defs` on the LIFO stack so `$defs` is always
-    // processed first regardless of JSON object key order.
+    // Enqueue Draft 2020-12 schema-position children gated strictly by the
+    // active resource's declared/inherited vocabulary (never const/enum/disabled
+    // vocabulary keywords). Under the default Draft 2020-12 metaschema
+    // (Validation Appendix A), push legacy `definitions` BEFORE `$defs` on the
+    // LIFO stack so `$defs` is always processed first regardless of key order.
+    let (has_app, has_uneval, has_content) = lookup_dialect_schema_flags(
+      dialect_vocab_flags,
+      active_res.dialect_schema_uri,
+    )
     if is_default_draft2020_dialect(active_res.dialect_schema_uri) {
       match obj.get("definitions") {
         Some(Object(submap)) => {
@@ -1224,7 +1319,9 @@ fn index_subschema(
       }
     }
     obj.each(fn(k, v) {
-      if is_single_subschema_keyword(k) {
+      if is_single_subschema_keyword_for_vocab(
+          k, has_app, has_uneval, has_content,
+        ) {
         work.push(
           (
             active_res,
@@ -1234,7 +1331,7 @@ fn index_subschema(
             false,
           ),
         )
-      } else if is_array_subschema_keyword(k) {
+      } else if is_array_subschema_keyword_for_vocab(k, has_app) {
         match v {
           Array(arr) => {
             let base_ptr = ptr_seg(active_ptr, k)
@@ -1254,7 +1351,12 @@ fn index_subschema(
           }
           _ => ()
         }
-      } else if is_map_subschema_keyword(k) {
+      } else if k != "definitions" &&
+        is_map_subschema_keyword_for_vocab(
+          k,
+          active_res.dialect_schema_uri,
+          has_app,
+        ) {
         match v {
           Object(submap) => {
             let base_ptr = ptr_seg(active_ptr, k)
@@ -1301,6 +1403,7 @@ fn index_document(
   collided_uris : Map[String, Bool],
   dialect_collided_uris : Map[String, Bool],
   seen_dialects_by_uri : Map[String, String],
+  dialect_vocab_flags : Map[String, (Bool, Bool, Bool)],
   top_level_uris : Map[String, Bool],
   next_res_id : Ref[Int32],
   eq_steps : Ref[Int32],
@@ -1378,6 +1481,7 @@ fn index_document(
       collided_uris,
       dialect_collided_uris,
       seen_dialects_by_uri,
+      dialect_vocab_flags,
       next_res_id,
       eq_steps,
       res,
@@ -1394,16 +1498,20 @@ fn index_document(
 ///|
 /// Build a `SchemaRegistry` in two frozen-snapshot phases so every registered
 /// `SchemaResource` has a concrete `Some(dialect_uri)` and canonical-base identity
-/// with zero speculative `definitions` indexing or post-hoc undo:
-/// 1. Phase 1: built-in Draft 2020-12 standard metaschemas, explicit-`$schema`
+/// with vocabulary-aware schema-position discovery and zero speculative
+/// `definitions` indexing or post-hoc undo:
+/// 1. Pre-scan metaschema `$vocabulary` declarations (built-ins, explicit remotes,
+///    root, and bare remotes) so schema-position indexing respects disabled
+///    vocabularies (e.g., `meta/core` excludes Applicator/Unevaluated keywords).
+/// 2. Phase 1: built-in Draft 2020-12 standard metaschemas, explicit-`$schema`
 ///    caller remotes (sorted URI order), and `root_schema` (`default` when `$schema`
 ///    is omitted). At the end of Phase 1, freeze `phase1_eligible` containing only
 ///    canonical (`res.canonical_uri == uri`), uncollided (`!collided_uris` and
 ///    `!dialect_collided_uris`) Phase-1 resources.
-/// 2. Phase 2a: match bare caller remotes without `$schema` read-only against
+/// 3. Phase 2a: match bare caller remotes without `$schema` read-only against
 ///    frozen `phase1_eligible` — binding identical preloads as aliases without
 ///    observing Phase-2 mutations or touching `definitions`.
-/// 3. Phase 2b: index all remaining standalone bare remotes under the uniform
+/// 4. Phase 2b: index all remaining standalone bare remotes under the uniform
 ///    default Draft 2020-12 dialect (`Some(default_draft2020_metaschema_uri)`).
 ///    Top-level document URIs (`top_level_uris`) take precedence over colliding
 ///    embedded `$id` subschemas, and resource reuse requires matching both
@@ -1419,24 +1527,41 @@ fn SchemaRegistry::new(
   let collided_uris : Map[String, Bool] = Map([])
   let dialect_collided_uris : Map[String, Bool] = Map([])
   let seen_dialects_by_uri : Map[String, String] = Map([])
+  let dialect_vocab_flags : Map[String, (Bool, Bool, Bool)] = Map([])
   let top_level_uris : Map[String, Bool] = Map([])
   let next_res_id : Ref[Int32] = { val: 1, }
   let eq_steps : Ref[Int32] = { val: 0, }
 
-  // Phase 1a: Pre-load official Draft 2020-12 standard metaschemas offline.
-  let metas = builtin_draft2020_12_metaschemas()
-  metas.each(fn(uri, json_str) {
-    let parsed : Json? = Some(@json.parse(json_str)) catch { _ => None }
-    match parsed {
-      Some(doc) => {
-        let _ = index_document(
-          resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri,
-          top_level_uris, next_res_id, eq_steps, doc, uri,
-        )
+  let record_vocab_flags = fn(
+    doc : Json,
+    initial_base : String,
+    override_existing : Bool,
+  ) {
+    match extract_metaschema_vocab_flags(doc) {
+      Some(flags) => {
+        let base_norm = strip_empty_fragment(initial_base)
+        let canonical_uri = match doc {
+          Object(obj) =>
+            match obj.get("$id") {
+              Some(String(id_str)) if is_valid_id_value(id_str) =>
+                strip_empty_fragment(resolve_uri_ref(base_norm, id_str))
+              _ => base_norm
+            }
+          _ => base_norm
+        }
+        if canonical_uri.length() > 0 &&
+          (override_existing || !dialect_vocab_flags.contains(canonical_uri)) {
+          dialect_vocab_flags[canonical_uri] = flags
+        }
+        if base_norm.length() > 0 &&
+          base_norm != canonical_uri &&
+          (override_existing || !dialect_vocab_flags.contains(base_norm)) {
+          dialect_vocab_flags[base_norm] = flags
+        }
       }
       None => ()
     }
-  })
+  }
 
   // Partition caller-supplied remotes into explicit-`$schema` (Phase 1b) and
   // bare no-`$schema` (Phase 2), each processed in deterministic sorted URI order.
@@ -1452,6 +1577,50 @@ fn SchemaRegistry::new(
   explicit_remote_uris.sort()
   bare_remote_uris.sort()
 
+  // Pre-collect metaschema `$vocabulary` flags before indexing any document so
+  // `index_subschema` knows each dialect's active schema-position vocabularies.
+  let metas = builtin_draft2020_12_metaschemas()
+  let parsed_metas : Array[(String, Json)] = []
+  metas.each(fn(uri, json_str) {
+    let parsed : Json? = Some(@json.parse(json_str)) catch { _ => None }
+    match parsed {
+      Some(doc) => {
+        parsed_metas.push((uri, doc))
+        record_vocab_flags(doc, uri, false)
+      }
+      None => ()
+    }
+  })
+  for uri in explicit_remote_uris {
+    match remotes.get(uri) {
+      Some(doc) => record_vocab_flags(doc, uri, false)
+      None => ()
+    }
+  }
+  record_vocab_flags(root_schema, "", true)
+  for uri in bare_remote_uris {
+    match remotes.get(uri) {
+      Some(doc) => record_vocab_flags(doc, uri, false)
+      None => ()
+    }
+  }
+
+  // Phase 1a: Pre-load official Draft 2020-12 standard metaschemas offline.
+  for pair in parsed_metas {
+    let _ = index_document(
+      resources,
+      collided_uris,
+      dialect_collided_uris,
+      seen_dialects_by_uri,
+      dialect_vocab_flags,
+      top_level_uris,
+      next_res_id,
+      eq_steps,
+      pair.1,
+      pair.0,
+    )
+  }
+
   // Phase 1b: Index all explicit-`$schema` remotes before `root_schema`.
   for uri in explicit_remote_uris {
     match remotes.get(uri) {
@@ -1459,7 +1628,7 @@ fn SchemaRegistry::new(
         match
           index_document(
             resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri,
-            top_level_uris, next_res_id, eq_steps, doc, uri,
+            dialect_vocab_flags, top_level_uris, next_res_id, eq_steps, doc, uri,
           ) {
           Ok(_) => ()
           Err(msg) => return Err(msg)
@@ -1475,6 +1644,7 @@ fn SchemaRegistry::new(
       collided_uris,
       dialect_collided_uris,
       seen_dialects_by_uri,
+      dialect_vocab_flags,
       top_level_uris,
       next_res_id,
       eq_steps,
@@ -1564,7 +1734,7 @@ fn SchemaRegistry::new(
         match
           index_document(
             resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri,
-            top_level_uris, next_res_id, eq_steps, doc, uri,
+            dialect_vocab_flags, top_level_uris, next_res_id, eq_steps, doc, uri,
           ) {
           Ok(_) => ()
           Err(msg) => return Err(msg)
@@ -1573,7 +1743,14 @@ fn SchemaRegistry::new(
     }
   }
 
-  Ok({ resources, collided_uris, dialect_collided_uris, root_uri, root_res, })
+  Ok({
+    resources,
+    collided_uris,
+    dialect_collided_uris,
+    dialect_vocab_flags,
+    root_uri,
+    root_res,
+  })
 }
 
 ///|
@@ -1601,7 +1778,7 @@ priv enum PointerSchemaState {
 /// `SchemaResource` whenever traversal enters an embedded `$id` subschema.
 /// Returns `(active_res, target_node, rel_ptr, in_schema_pos)`.
 fn SchemaRegistry::traverse_pointer_with_resources(
-  _self : SchemaRegistry,
+  self : SchemaRegistry,
   start_res : SchemaResource,
   decoded_ptr : String,
 ) -> (SchemaResource, Json, String, Bool)? {
@@ -1637,15 +1814,22 @@ fn SchemaRegistry::traverse_pointer_with_resources(
       _ => return None
     }
 
+    let (has_app, has_uneval, has_content) = lookup_dialect_schema_flags(
+      self.dialect_vocab_flags,
+      active_res.dialect_schema_uri,
+    )
     let next_state = match state {
       AtSchema =>
-        if is_single_subschema_keyword(key) {
+        if is_single_subschema_keyword_for_vocab(
+            key, has_app, has_uneval, has_content,
+          ) {
           PointerSchemaState::AtSchema
-        } else if is_array_subschema_keyword(key) {
+        } else if is_array_subschema_keyword_for_vocab(key, has_app) {
           PointerSchemaState::AtSchemaArray
-        } else if is_map_subschema_keyword_for_dialect(
+        } else if is_map_subschema_keyword_for_vocab(
             key,
             active_res.dialect_schema_uri,
+            has_app,
           ) {
           PointerSchemaState::AtSchemaMap
         } else {

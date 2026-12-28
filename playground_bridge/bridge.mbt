@@ -401,8 +401,6 @@ fn detect_eos_token_id(tokens : Array[String]) -> Int32 {
 }
 
 ///|
-
-///|
 fn parse_exact_eos_int32(n : Double, repr : String?) -> Int32? {
   match repr {
     Some(r) => {

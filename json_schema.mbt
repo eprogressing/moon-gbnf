@@ -1920,18 +1920,6 @@ fn ShapePtrTrie::new() -> ShapePtrTrie {
 }
 
 ///|
-fn ShapePtrTrie::step(self : ShapePtrTrie, seg : String) -> ShapePtrTrie {
-  match self.children.get(seg) {
-    Some(child) => child
-    None => {
-      let created = ShapePtrTrie::new()
-      self.children[seg] = created
-      created
-    }
-  }
-}
-
-///|
 fn ShapePtrTrie::step_budgeted(
   self : ShapePtrTrie,
   seg : String,
@@ -1953,13 +1941,23 @@ fn ShapePtrTrie::step_budgeted(
 }
 
 ///|
-fn step_shape_trie_opt(
+fn step_shape_trie_opt_budgeted(
   cur_trie_opt : ShapePtrTrie?,
   seg : String,
-) -> ShapePtrTrie? {
+  work_steps : Ref[Int32],
+) -> Result[ShapePtrTrie?, SchemaError] {
   match cur_trie_opt {
-    Some(tn) => Some(tn.step(seg))
-    None => None
+    Some(tn) =>
+      match tn.step_budgeted(seg, work_steps, max_schema_compile_steps) {
+        Some(child) => Ok(Some(child))
+        None =>
+          Err(
+            UnsupportedSchema(
+              "schema compilation exceeds maximum complexity step budget (\{max_schema_compile_steps})",
+            ),
+          )
+      }
+    None => Ok(None)
   }
 }
 
@@ -2172,8 +2170,17 @@ fn validate_schema_object_shape_depth(
   }
   match m.get("allOf") {
     Some(Array(vals)) => {
-      let base_t = step_shape_trie_opt(cur_trie_opt, "allOf")
+      let base_t = match
+        step_shape_trie_opt_budgeted(cur_trie_opt, "allOf", work_steps) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
       for i = 0; i < vals.length(); i = i + 1 {
+        let child_t = match
+          step_shape_trie_opt_budgeted(base_t, i.to_string(), work_steps) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
         match
           validate_schema_node_shape(
             root_doc,
@@ -2181,7 +2188,7 @@ fn validate_schema_object_shape_depth(
             depth + 1,
             work_steps,
             root_trie,
-            step_shape_trie_opt(base_t, i.to_string()),
+            child_t,
           ) {
           Ok(_) => ()
           Err(e) => return Err(e)
@@ -2197,8 +2204,17 @@ fn validate_schema_object_shape_depth(
         if vals.length() == 0 {
           return Err(UnsupportedSchema("\{kw} cannot be empty"))
         }
-        let base_t = step_shape_trie_opt(cur_trie_opt, kw)
+        let base_t = match
+          step_shape_trie_opt_budgeted(cur_trie_opt, kw, work_steps) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
         for i = 0; i < vals.length(); i = i + 1 {
+          let child_t = match
+            step_shape_trie_opt_budgeted(base_t, i.to_string(), work_steps) {
+            Ok(t) => t
+            Err(e) => return Err(e)
+          }
           match
             validate_schema_node_shape(
               root_doc,
@@ -2206,7 +2222,7 @@ fn validate_schema_object_shape_depth(
               depth + 1,
               work_steps,
               root_trie,
-              step_shape_trie_opt(base_t, i.to_string()),
+              child_t,
             ) {
             Ok(_) => ()
             Err(e) => return Err(e)
@@ -2222,8 +2238,17 @@ fn validate_schema_object_shape_depth(
       if vals.length() == 0 {
         return Err(UnsupportedSchema("'prefixItems' cannot be empty"))
       }
-      let base_t = step_shape_trie_opt(cur_trie_opt, "prefixItems")
+      let base_t = match
+        step_shape_trie_opt_budgeted(cur_trie_opt, "prefixItems", work_steps) {
+        Ok(t) => t
+        Err(e) => return Err(e)
+      }
       for i = 0; i < vals.length(); i = i + 1 {
+        let child_t = match
+          step_shape_trie_opt_budgeted(base_t, i.to_string(), work_steps) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
         match
           validate_schema_node_shape(
             root_doc,
@@ -2231,7 +2256,7 @@ fn validate_schema_object_shape_depth(
             depth + 1,
             work_steps,
             root_trie,
-            step_shape_trie_opt(base_t, i.to_string()),
+            child_t,
           ) {
           Ok(_) => ()
           Err(e) => return Err(e)
@@ -2247,7 +2272,12 @@ fn validate_schema_object_shape_depth(
       "then", "else", "unevaluatedItems", "unevaluatedProperties", "contentSchema",
     ] {
     match m.get(kw) {
-      Some(sub) =>
+      Some(sub) => {
+        let child_t = match
+          step_shape_trie_opt_budgeted(cur_trie_opt, kw, work_steps) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
         match
           validate_schema_node_shape(
             root_doc,
@@ -2255,11 +2285,12 @@ fn validate_schema_object_shape_depth(
             depth + 1,
             work_steps,
             root_trie,
-            step_shape_trie_opt(cur_trie_opt, kw),
+            child_t,
           ) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
+      }
       None => ()
     }
   }
@@ -2269,7 +2300,11 @@ fn validate_schema_object_shape_depth(
     ] {
     match m.get(kw) {
       Some(Object(submap)) => {
-        let base_t = step_shape_trie_opt(cur_trie_opt, kw)
+        let base_t = match
+          step_shape_trie_opt_budgeted(cur_trie_opt, kw, work_steps) {
+          Ok(t) => t
+          Err(e) => return Err(e)
+        }
         let mut first_err : SchemaError? = None
         submap.each(fn(k, sub) {
           if first_err is None {
@@ -2288,17 +2323,21 @@ fn validate_schema_object_shape_depth(
               }
             }
             if first_err is None {
-              match
-                validate_schema_node_shape(
-                  root_doc,
-                  sub,
-                  depth + 1,
-                  work_steps,
-                  root_trie,
-                  step_shape_trie_opt(base_t, k),
-                ) {
-                Ok(_) => ()
+              match step_shape_trie_opt_budgeted(base_t, k, work_steps) {
                 Err(e) => first_err = Some(e)
+                Ok(child_t) =>
+                  match
+                    validate_schema_node_shape(
+                      root_doc,
+                      sub,
+                      depth + 1,
+                      work_steps,
+                      root_trie,
+                      child_t,
+                    ) {
+                    Ok(_) => ()
+                    Err(e) => first_err = Some(e)
+                  }
               }
             }
           }

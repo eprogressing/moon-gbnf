@@ -1220,6 +1220,9 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let var_len_span : FixedArray[Int32] = FixedArray::make(num_rules, 0)
   let multi_states : FixedArray[Int32] = FixedArray::make(num_rules, 1)
   let has_var_chain : FixedArray[Bool] = FixedArray::make(num_rules, false)
+  let alt_has_peak_exceed : FixedArray[Bool] = FixedArray::make(
+    num_rules, false,
+  )
   let tail_entry : FixedArray[Int32] = FixedArray::make(num_rules, 0)
   let tail_peak : FixedArray[Int32] = FixedArray::make(num_rules, 0)
   let tail_lo : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
@@ -1392,12 +1395,35 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let bucket_max_len : FixedArray[Int32] = FixedArray::make(129, 0)
   let bucket_tail_entry : FixedArray[Int32] = FixedArray::make(129, 0)
   let bucket_tail_peak : FixedArray[Int32] = FixedArray::make(129, 0)
+  let bucket_non_tail : FixedArray[Int32] = FixedArray::make(129, 0)
   let clamp_cap = fn(v : Int32) -> Int32 {
     if v > fanout_cap {
       fanout_cap
     } else {
       v
     }
+  }
+  // When comparing two character masks for variable-length synchronization,
+  // ignore the synthetic JSON escape backslash (`'\\'`, ASCII 92 = bit 28 of
+  // `hi`) whenever both sides have non-backslash literal terminals (e.g.
+  // `("a"|"\\u0061")` vs `("b"|"\\u0062")`), while preserving `'\\'` for rules
+  // whose only terminal is a literal backslash.
+  let bs_bit : UInt64 = 1UL << 28
+  let masks_overlap_var_sync = fn(
+    a_lo : UInt64,
+    a_hi : UInt64,
+    a_na : Bool,
+    b_lo : UInt64,
+    b_hi : UInt64,
+    b_na : Bool,
+  ) -> Bool {
+    let a_hi_nb = a_hi & bs_bit.lnot()
+    let b_hi_nb = b_hi & bs_bit.lnot()
+    let a_has_nb = a_lo != 0UL || a_hi_nb != 0UL || a_na
+    let b_has_nb = b_lo != 0UL || b_hi_nb != 0UL || b_na
+    let eff_a_hi = if a_has_nb && b_has_nb { a_hi_nb } else { a_hi }
+    let eff_b_hi = if a_has_nb && b_has_nb { b_hi_nb } else { b_hi }
+    (a_lo & b_lo) != 0UL || (eff_a_hi & eff_b_hi) != 0UL || (a_na && b_na)
   }
   for sid = scc_members.length() - 1; sid >= 0; sid = sid - 1 {
     let members = scc_members[sid]
@@ -1409,6 +1435,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
     let mut scc_span : Int32 = 0
     let mut scc_multi : Int32 = 0
     let mut scc_has_var_chain = false
+    let mut scc_alt_peak_exceed = false
     let mut scc_min_len : Int32 = fanout_cap
     let mut scc_has_empty = false
     let mut scc_max_eff_len : Int32 = 0
@@ -1418,7 +1445,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
     let mut scc_tail_hi : UInt64 = 0UL
     let mut scc_tail_na = false
     let mut scc_tail_cyclic = false
-    let mut non_tail_scc_refs : Int32 = 0
+    let mut has_recursive_mult = false
     let mut null_peak_sum : Int32 = 0
     let mut null_multi_sum : Int32 = 0
     let mut max_bucket_sum : Int32 = 0
@@ -1433,6 +1460,11 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         bucket_max_len[b] = 0
         bucket_tail_entry[b] = 0
         bucket_tail_peak[b] = 0
+      }
+    }
+    if in_cycle[members[0]] {
+      for b = 0; b < 129; b = b + 1 {
+        bucket_non_tail[b] = 0
       }
     }
     for r in members {
@@ -1499,6 +1531,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         let mut alt_min_len : Int32 = 0
         let mut alt_multi : Int32 = 0
         let mut alt_has_ref = false
+        let mut alt_non_tail_refs : Int32 = 0
         let mut lit_first_lo : UInt64 = 0UL
         let mut lit_first_hi : UInt64 = 0UL
         let mut lit_first_na = false
@@ -1596,7 +1629,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                   }
                 }
                 if has_non_null_tail {
-                  non_tail_scc_refs += 1
+                  alt_non_tail_refs += 1
                 }
               }
               let contrib : Int32 = if is_same_scc {
@@ -1611,8 +1644,18 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
               alt_min_len = clamp_cap(alt_min_len + t_min)
               alt_multi = clamp_cap(alt_multi + t_ms)
               if nullable[t] {
+                let null_overlaps_cyclic = run_cyclic &&
+                  peak_run > 0 &&
+                  !is_same_scc &&
+                  (
+                    (first_lo[t] & run_lo.val) != 0UL ||
+                    (first_hi[t] & run_hi.val) != 0UL ||
+                    (first_non_ascii[t] && run_na.val)
+                  )
                 entry_run = clamp_cap(entry_run + t_entry)
-                peak_run = clamp_cap(peak_run + contrib)
+                peak_run = clamp_cap(
+                  peak_run + (if null_overlaps_cyclic { t_ms } else { contrib }),
+                )
                 if is_same_scc || in_cycle[t] || tail_cyclic[t] {
                   run_cyclic = true
                 }
@@ -1659,8 +1702,13 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                 if overlaps && run_cyclic {
                   let add_te = if is_same_scc { 0 } else { tail_entry[t] }
                   let add_tp = if is_same_scc { 0 } else { tail_peak[t] }
+                  let add_ms = if is_same_scc { 1 } else { t_ms }
+                  let next_peak = clamp_cap(peak_run + add_ms + add_tp)
+                  if next_peak > alt_peak {
+                    alt_peak = next_peak
+                  }
                   entry_run = clamp_cap(entry_run + t_entry + add_te)
-                  peak_run = clamp_cap(peak_run + contrib + add_tp)
+                  peak_run = next_peak
                   if !is_same_scc {
                     run_lo.val = run_lo.val | tail_lo[t]
                     run_hi.val = run_hi.val | tail_hi[t]
@@ -1708,9 +1756,14 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                   first_non_ascii[t]
                 }
                 if prefix_span > 0 {
-                  let vt_ov = (first_lo[t] & vt_lo) != 0UL ||
-                    (first_hi[t] & vt_hi) != 0UL ||
-                    (first_non_ascii[t] && vt_na)
+                  let vt_ov = masks_overlap_var_sync(
+                    first_lo[t],
+                    first_hi[t],
+                    first_non_ascii[t],
+                    vt_lo,
+                    vt_hi,
+                    vt_na,
+                  )
                   if vt_ov {
                     let mult64 = (1 + prefix_span).to_int64() *
                       contrib.to_int64()
@@ -1764,11 +1817,51 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
           }
         }
         let alt_span = prefix_span
+        if alt_non_tail_refs >= 2 {
+          has_recursive_mult = true
+        } else if alt_non_tail_refs == 1 && in_cycle[members[0]] {
+          if alt_is_null {
+            has_recursive_mult = true
+          }
+          let mut nt_lo = tmp_lo.val
+          let mut b_idx = 0
+          while nt_lo != 0UL {
+            if (nt_lo & 1UL) != 0UL {
+              bucket_non_tail[b_idx] += 1
+              if bucket_non_tail[b_idx] >= 2 {
+                has_recursive_mult = true
+              }
+            }
+            nt_lo = nt_lo >> 1
+            b_idx += 1
+          }
+          let mut nt_hi = tmp_hi.val
+          b_idx = 64
+          while nt_hi != 0UL {
+            if (nt_hi & 1UL) != 0UL {
+              bucket_non_tail[b_idx] += 1
+              if bucket_non_tail[b_idx] >= 2 {
+                has_recursive_mult = true
+              }
+            }
+            nt_hi = nt_hi >> 1
+            b_idx += 1
+          }
+          if tmp_na.val {
+            bucket_non_tail[128] += 1
+            if bucket_non_tail[128] >= 2 {
+              has_recursive_mult = true
+            }
+          }
+        }
         if entry_run >= 2 {
           let end_peak = clamp_cap(entry_run + 1)
           if end_peak > alt_peak {
             alt_peak = end_peak
           }
+        }
+        if alt_peak > safe_cap {
+          scc_alt_peak_exceed = true
         }
         if !alt_has_ref && !lit_self_overlap {
           alt_multi = 1
@@ -1898,7 +1991,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
     } else if scc_has_empty && scc_max_eff_len > scc_span {
       scc_span = scc_max_eff_len
     }
-    if non_tail_scc_refs >= 2 {
+    if has_recursive_mult {
       scc_sum = fanout_cap
       scc_multi = fanout_cap
     }
@@ -1909,6 +2002,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
       var_len_span[r] = scc_span
       multi_states[r] = scc_multi
       has_var_chain[r] = scc_has_var_chain
+      alt_has_peak_exceed[r] = scc_alt_peak_exceed
       tail_entry[r] = scc_tail_entry
       tail_peak[r] = scc_tail_peak
       tail_lo[r] = scc_tail_lo
@@ -1971,23 +2065,46 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         return true
       }
     }
-    if has_var_chain[rule_id] ||
-      (alts.length() == 1 && alts[0].length() >= 2 && rule_can_exceed) {
+    if rule_can_exceed &&
+      (
+        has_var_chain[rule_id] ||
+        alt_has_peak_exceed[rule_id] ||
+        (alts.length() == 1 && alts[0].length() >= 2)
+      ) {
       for alt_i = 0; alt_i < alts.length(); alt_i = alt_i + 1 {
         let alt = alts[alt_i]
         if alt.length() < 2 {
           continue
         }
+        // Priority 1: skip fixed single-char escapes (e.g. `\n`, `\t`) and start
+        // directly at the first variable-length, trailing-nullable, cyclic-nullable,
+        // or high-fanout element in `alt`.
         let mut start_pos : Int32 = -1
+        let mut start_is_var_or_tail = false
         for elem_i = 0; elem_i < alt.length(); elem_i = elem_i + 1 {
           match alt[elem_i] {
             RuleRef(t) if var_len_span[t] > 0 ||
-              branch_sum_alts[t] > 1 ||
-              nullable[t] => {
+              tail_entry[t] > 1 ||
+              branch_sum_alts[t] > safe_cap ||
+              has_var_chain[t] ||
+              (nullable[t] && in_cycle[t] && branch_sum_alts[t] >= 2) => {
               start_pos = elem_i
+              start_is_var_or_tail = has_var_chain[t] ||
+                (!nullable[t] && tail_entry[t] > 1)
               break
             }
             _ => ()
+          }
+        }
+        if start_pos < 0 {
+          for elem_i = 0; elem_i < alt.length(); elem_i = elem_i + 1 {
+            match alt[elem_i] {
+              RuleRef(t) if branch_sum_alts[t] > 1 || nullable[t] => {
+                start_pos = elem_i
+                break
+              }
+              _ => ()
+            }
           }
         }
         if start_pos < 0 {
@@ -2009,7 +2126,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
             scratch,
             global_steps,
             can_exceed_cap=true,
-            probe_all_starts=has_var_chain[rule_id],
+            probe_all_starts=has_var_chain[rule_id] || start_is_var_or_tail,
           ) {
           return true
         }
@@ -2022,14 +2139,31 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         match alt[elem_i] {
           RuleRef(t) if nullable[t] ||
             elem_i == 1 ||
-            branch_sum_alts[t] > safe_cap => {
+            branch_sum_alts[t] > safe_cap ||
+            (
+              rule_can_exceed &&
+              (
+                tail_entry[t] > 1 ||
+                var_len_span[t] > 0 ||
+                (nullable[t] && in_cycle[t] && branch_sum_alts[t] >= 2)
+              )
+            ) => {
             scratch.work.clear()
             scratch.work.push([{ rule_id, alt_idx: alt_i, elem_idx: elem_i, }])
             let sub_stacks = expand_work(self, scratch)
             if scratch.overflowed || sub_stacks.length() > safe_cap {
               return true
             }
-            if elem_i == 1 || branch_sum_alts[t] > safe_cap {
+            let sub_can_exceed = branch_sum_alts[t] > safe_cap ||
+              (
+                rule_can_exceed &&
+                (
+                  tail_entry[t] > 1 ||
+                  var_len_span[t] > 0 ||
+                  (nullable[t] && in_cycle[t] && branch_sum_alts[t] >= 2)
+                )
+              )
+            if elem_i == 1 || sub_can_exceed {
               let mut sub_non_empty : Int32 = 0
               for st in sub_stacks {
                 if st.length() > 0 {
@@ -2042,7 +2176,12 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                   safe_cap,
                   scratch,
                   global_steps,
-                  can_exceed_cap=branch_sum_alts[t] > safe_cap,
+                  can_exceed_cap=sub_can_exceed,
+                  probe_all_starts=rule_can_exceed &&
+                    (
+                      has_var_chain[rule_id] ||
+                      (!nullable[t] && tail_entry[t] > 1)
+                    ),
                 ) {
                 return true
               }

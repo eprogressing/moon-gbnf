@@ -4484,16 +4484,24 @@ test "adversarial R22: frozen Phase-1 snapshot & canonical-base identity (all 4 
     "}," +
     outer.unsafe_substring(start=1, end=outer.length())
   }
-  assert_true(
-    @moon-gbnf.compile_json_schema(build_nest_email(40))
-    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
-  )
-  assert_true(
+  // Verify exact feasibility rejection reason (not compiler step budget) on nestEmail(40) & 600×k70×pattern:"a"
+  match @moon-gbnf.compile_json_schema(build_nest_email(40)) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("safe active-stack threshold"))
+    _ =>
+      abort("expected safe active-stack threshold rejection on nestEmail(40)")
+  }
+  match
     @moon-gbnf.compile_json_schema(
       build_k70_union(600, "{\"type\":\"string\",\"pattern\":\"a\"}"),
-    )
-    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
-  )
+    ) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("safe active-stack threshold"))
+    _ =>
+      abort(
+        "expected safe active-stack threshold rejection on 600×k70×pattern:a",
+      )
+  }
   let tail_pat = StringBuilder()
   tail_pat.write_string("^(?:x|a(?:")
   for i = 0; i <= 1025; i = i + 1 {
@@ -4564,4 +4572,224 @@ test "adversarial R22: frozen Phase-1 snapshot & canonical-base identity (all 4 
   slashes.write_string("\"}}}")
   let cg_dangling = @moon-gbnf.compile_json_schema(slashes.to_string()).unwrap()
   assert_true(cg_dangling.matches("\"ok\""))
+}
+
+///|
+test "adversarial R23: vocab-gated indexing, unified embedded vocab fallback, canonical-only enum_cache, cyclic-prefix & escape-prefix feasibility, and benign (a{1,99}b){22}" {
+  // 1. Codex R23-P0-01: Disabled Applicator keyword (`not`) under `meta/core`
+  //    must NOT register an embedded `$id` or contaminate Phase-1 alias eligibility.
+  let u_core = "https://x.test/u"
+  let child_core = "{\"$id\":\"https://x.test/u\",\"type\":\"string\"}"
+  let rems_core : Map[String, String] = Map([(u_core, child_core)])
+  for
+    root_s in [
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/meta/core\",\"$ref\":\"https://x.test/u\",\"not\":" +
+      child_core +
+      "}",
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/meta/core\",\"$ref\":\"https://x.test/u\"}",
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/meta/core\",\"$ref\":\"https://x.test/u\",\"x\":" +
+      child_core +
+      "}",
+    ] {
+    let v = @moon-gbnf.Draft202012Validator::new(root_s, remotes=rems_core).unwrap()
+    assert_false(v.is_valid("false"))
+    assert_true(v.is_valid("\"ok\""))
+    for force_l2 in [false, true] {
+      let d = @moon-gbnf.SchemaDecoder::new(
+        root_s,
+        remotes=rems_core,
+        force_layer2=force_l2,
+      ).unwrap()
+      assert_false(d.matches("false"))
+      assert_true(d.matches("\"ok\""))
+      d.reset()
+      let _ = d.accept_str("false")
+      assert_false(d.is_complete())
+      assert_eq(d.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+    }
+  }
+
+  // 2. Codex R23-P0-02: Embedded resource declaring its own `$schema` (without
+  //    `$vocabulary`) uses uniform default_vocab_config across allOf/anyOf/$ref
+  //    and across Draft202012Validator, default SchemaDecoder, and force_layer2.
+  let m_uri = "https://x.test/meta"
+  let child_m = "{\"$id\":\"https://x.test/u\",\"$schema\":\"https://x.test/meta\",\"type\":\"string\"}"
+  let rems_m : Map[String, String] = Map([
+    (
+      m_uri, "{\"$id\":\"https://x.test/meta\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\"}",
+    ),
+  ])
+  for
+    root_m in [
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/meta/applicator\",\"allOf\":[" +
+      child_m +
+      "]}",
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/meta/applicator\",\"anyOf\":[" +
+      child_m +
+      "]}",
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/meta/applicator\",\"$defs\":{\"c\":" +
+      child_m +
+      "},\"$ref\":\"https://x.test/u\"}",
+    ] {
+    let v = @moon-gbnf.Draft202012Validator::new(root_m, remotes=rems_m).unwrap()
+    assert_false(v.is_valid("false"))
+    assert_true(v.is_valid("\"ok\""))
+    for force_l2 in [false, true] {
+      let d = @moon-gbnf.SchemaDecoder::new(
+        root_m,
+        remotes=rems_m,
+        force_layer2=force_l2,
+      ).unwrap()
+      assert_false(d.matches("false"))
+      assert_true(d.matches("\"ok\""))
+      d.reset()
+      let _ = d.accept_str("false")
+      assert_false(d.is_complete())
+      assert_eq(d.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+    }
+  }
+
+  // 3. Gemini R23-P0-01: Cross-document `enum_cache` poisoning (both embedded `$id`
+  //    and empty-fragment retrieval alias variants) prevented by canonical-only preindexing.
+  let doc1_enum =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/a","$defs":{"c":{"$id":"https://x.test/c","properties":{"x":{"enum":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}}}}}
+  let filler = StringBuilder()
+  for i = 0; i < 512; i = i + 1 {
+    if i > 0 {
+      filler.write_char(',')
+    }
+    filler.write_string(
+      "\"f" +
+      i.to_string() +
+      "\":{\"enum\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}",
+    )
+  }
+  let doc2_enum = "{\"$id\":\"https://x.test/other\",\"$defs\":{\"c\":{\"$id\":\"https://x.test/any\",\"properties\":{\"x\":{\"enum\":[100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115]}},\"$defs\":{" +
+    filler.to_string() +
+    "}}}}"
+  let rems_enum_a : Map[String, String] = Map([
+    ("https://x.test/z", doc1_enum),
+    ("https://x.test/a", doc2_enum),
+  ])
+  let root_enum_a = "{\"$ref\":\"https://x.test/c\"}"
+  let v_ea = @moon-gbnf.Draft202012Validator::new(
+    root_enum_a,
+    remotes=rems_enum_a,
+  ).unwrap()
+  assert_true(v_ea.is_valid("{\"x\":0}"))
+  assert_false(v_ea.is_valid("{\"x\":100}"))
+  let d_ea = @moon-gbnf.SchemaDecoder::new(root_enum_a, remotes=rems_enum_a).unwrap()
+  assert_true(d_ea.matches("{\"x\":0}"))
+  assert_false(d_ea.matches("{\"x\":100}"))
+
+  // Variant B: empty-fragment retrieval alias ("a#" vs "a") without embedded $id
+  let doc1_frag =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/u","properties":{"x":{"enum":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}}}
+  let doc2_frag = "{\"$id\":\"https://x.test/v\",\"properties\":{\"x\":{\"enum\":[100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115]}},\"$defs\":{" +
+    filler.to_string() +
+    "}}"
+  let rems_enum_b : Map[String, String] = Map([
+    ("https://x.test/a#", doc1_frag),
+    ("https://x.test/a", doc2_frag),
+  ])
+  let root_enum_b = "{\"$ref\":\"https://x.test/u\"}"
+  let v_eb = @moon-gbnf.Draft202012Validator::new(
+    root_enum_b,
+    remotes=rems_enum_b,
+  ).unwrap()
+  assert_true(v_eb.is_valid("{\"x\":0}"))
+  assert_false(v_eb.is_valid("{\"x\":100}"))
+  let d_eb = @moon-gbnf.SchemaDecoder::new(root_enum_b, remotes=rems_enum_b).unwrap()
+  assert_true(d_eb.matches("{\"x\":0}"))
+  assert_false(d_eb.matches("{\"x\":100}"))
+
+  // 4. Codex R23-P1-01: Cyclic prefix multiplying fixed-length / union suffixes
+  match
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"string\",\"pattern\":\"^a*?(?:a{64}){32}$\"}",
+    ) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("safe active-stack threshold"))
+    _ =>
+      abort(
+        "expected safe active-stack threshold rejection on ^a*?(?:a{64}){32}$",
+      )
+  }
+  match
+    @moon-gbnf.compile_json_schema(
+      "{\"anyOf\":[{\"type\":\"string\",\"pattern\":\"^a*?a{1,700}$\"},{\"type\":\"string\",\"pattern\":\"^a*?a{1,701}$\"},{\"type\":\"string\",\"pattern\":\"^a*?a{1,702}$\"}]}",
+    ) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("safe active-stack threshold"))
+    _ =>
+      abort(
+        "expected safe active-stack threshold rejection on 3-branch a*?a{1,70x}",
+      )
+  }
+
+  // 5. Gemini R23-P1-01: Control-escape prefixes (`\n\n\n`, `\t\t\t`, `^(?:z|\n\n...)`)
+  for
+    pat in [
+      "^\\\\n\\\\n\\\\n(?:a{1,350}){7}$", "^\\\\t\\\\t\\\\t(?:a{1,350}){7}$", "^(?:z|\\\\n\\\\n\\\\n(?:a{1,350}){7})$",
+    ] {
+    match
+      @moon-gbnf.compile_json_schema(
+        "{\"type\":\"string\",\"pattern\":\"" + pat + "\"}",
+      ) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+        assert_true(msg.contains("safe active-stack threshold"))
+      _ => abort("expected safe active-stack threshold rejection on " + pat)
+    }
+  }
+  let esc_tail = StringBuilder()
+  esc_tail.write_string("^\\\\n\\\\n(?:y|a(?:")
+  for i = 0; i <= 1024; i = i + 1 {
+    if i > 0 {
+      esc_tail.write_char('|')
+    }
+    esc_tail.write_string("b" + i.to_string())
+  }
+  esc_tail.write_string(")?)(?:")
+  for i = 0; i <= 1024; i = i + 1 {
+    if i > 0 {
+      esc_tail.write_char('|')
+    }
+    esc_tail.write_string("b" + i.to_string())
+  }
+  esc_tail.write_string(")$")
+  for
+    p in [
+      esc_tail.to_string(),
+      "^(?:z|" +
+      esc_tail
+      .to_string()
+      .unsafe_substring(start=1, end=esc_tail.to_string().length() - 1) +
+      ")$",
+    ] {
+    match
+      @moon-gbnf.compile_json_schema(
+        "{\"type\":\"string\",\"pattern\":\"" + p + "\"}",
+      ) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+        assert_true(msg.contains("safe active-stack threshold"))
+      _ =>
+        abort(
+          "expected safe active-stack threshold rejection on escape-prefixed tail",
+        )
+    }
+  }
+
+  // 6. Codex R23-P2-01: Benign delimited repetition `^(?:a{1,99}b){22}$` compiles cleanly
+  let cg_99b = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:a{1,99}b){22}$\"}",
+  ).unwrap()
+  assert_true(
+    cg_99b.matches("\"abababababababababababababababababababababab\""),
+  )
+  let cg_99x = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:a{1,99}x){22}$\"}",
+  ).unwrap()
+  assert_true(
+    cg_99x.matches("\"axaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxax\""),
+  )
 }

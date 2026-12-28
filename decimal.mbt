@@ -422,57 +422,10 @@ fn parse_json_exact(s : String) -> Result[Json, String] {
 }
 
 ///|
-/// JSON Schema Draft 2020-12 structural equality (`Number` compared by exact decimal value,
-/// `True != 1`, `False != 0`, `Object` key-order independent, `Array` order dependent).
-/// Uses an explicit heap pair-stack (O(1) call stack even on deeply nested JSON values).
-fn json_deep_equal(a : Json, b : Json) -> Bool {
-  let work : Array[(Json, Json)] = [(a, b)]
-  while work.length() > 0 {
-    let (lhs, rhs) = match work.pop() {
-      Some(pair) => pair
-      None => break
-    }
-    match (lhs, rhs) {
-      (Null, Null) | (True, True) | (False, False) => ()
-      (String(sa), String(sb)) => if sa != sb { return false }
-      (Number(na, repr=ra), Number(nb, repr=rb)) => {
-        let eq = match
-          (dec_from_json_number(na, ra), dec_from_json_number(nb, rb)) {
-          (Some(da), Some(db)) => da.eq(db)
-          _ => na == nb
-        }
-        if !eq {
-          return false
-        }
-      }
-      (Array(aa), Array(ab)) => {
-        if aa.length() != ab.length() {
-          return false
-        }
-        for i = 0; i < aa.length(); i = i + 1 {
-          work.push((aa[i], ab[i]))
-        }
-      }
-      (Object(ma), Object(mb)) => {
-        if ma.length() != mb.length() {
-          return false
-        }
-        for k, va in ma {
-          match mb.get(k) {
-            Some(vb) => work.push((va, vb))
-            None => return false
-          }
-        }
-      }
-      _ => return false
-    }
-  }
-  true
-}
-
-///|
-/// Budgeted variant of `json_deep_equal` charging every compared JSON node pair
-/// against `steps` (returning `Err(())` immediately if `steps.val > max_steps`).
+/// Budgeted JSON Schema Draft 2020-12 structural equality (`Number` compared by
+/// exact decimal value, `True != 1`, `False != 0`, `Object` key-order independent,
+/// `Array` order dependent) using an explicit heap pair-stack and charging every
+/// compared JSON node pair against `steps` (`Err(())` if `steps.val > max_steps`).
 fn json_deep_equal_budgeted(
   a : Json,
   b : Json,

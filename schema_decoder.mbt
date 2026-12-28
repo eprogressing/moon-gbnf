@@ -94,45 +94,6 @@ fn map_draft2020_error(e : Draft202012Error) -> SchemaError {
 }
 
 ///|
-/// Push all direct schema-position child nodes of `obj` onto `work` iteratively (O(1) call stack).
-fn enqueue_schema_children(
-  obj : Map[String, Json],
-  work : Array[Json],
-  include_dependencies : Bool,
-) -> Unit {
-  obj.each(fn(k, v) {
-    if is_single_subschema_keyword(k) {
-      work.push(v)
-    } else if is_array_subschema_keyword(k) {
-      match v {
-        Array(arr) =>
-          for item in arr {
-            work.push(item)
-          }
-        _ => ()
-      }
-    } else if is_map_subschema_keyword(k) ||
-      (include_dependencies && k == "definitions") {
-      match v {
-        Object(submap) => submap.each(fn(_, subv) { work.push(subv) })
-        _ => ()
-      }
-    } else if include_dependencies && k == "dependencies" {
-      match v {
-        Object(submap) =>
-          submap.each(fn(_, subv) {
-            match subv {
-              Object(_) => work.push(subv)
-              _ => ()
-            }
-          })
-        _ => ()
-      }
-    }
-  })
-}
-
-///|
 /// Push schema-position children of `obj` onto `work` with their corresponding
 /// `ShapePtrTrie` nodes so every reachable schema location is visited at most
 /// once across both direct tree traversal and differently percent-encoded `$ref`
@@ -532,13 +493,26 @@ fn is_layer1_exact_draft2020_node(node : Json, depth : Int32) -> Bool {
 }
 
 ///|
-/// Check whether any schema-position node inside `root` references an external or metaschema URI.
+/// Check whether any schema-position or reachable internal `$ref` target inside
+/// `root` references an external or metaschema URI (single-pass budgeted
+/// `ShapePtrTrie` deduplication, failing conservatively `true` on budget exhaustion).
 fn schema_has_external_ref(root : Json) -> Bool {
-  let work : Array[Json] = [root]
+  let root_trie = ShapePtrTrie::new()
+  let trie_nodes : Ref[Int32] = { val: 1, }
+  let work : Array[(Json, ShapePtrTrie, Bool)] = [(root, root_trie, true)]
+  let mut visited_count : Int32 = 0
   while work.length() > 0 {
-    let node = match work.pop() {
-      Some(n) => n
+    let (node, trie_node, _) = match work.pop() {
+      Some(item) => item
       None => break
+    }
+    if trie_node.visited {
+      continue
+    }
+    trie_node.visited = true
+    visited_count += 1
+    if visited_count > max_routing_scan_nodes {
+      return true
     }
     let obj = match node {
       Object(m) => m
@@ -548,7 +522,12 @@ fn schema_has_external_ref(root : Json) -> Bool {
       Some(String(r)) if !r.has_prefix("#") => return true
       _ => ()
     }
-    enqueue_schema_children(obj, work, false)
+    if !enqueue_internal_ref_target_trie(root, obj, root_trie, work, trie_nodes) {
+      return true
+    }
+    if !enqueue_schema_children_trie(obj, trie_node, work, true, trie_nodes) {
+      return true
+    }
   }
   false
 }
