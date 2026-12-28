@@ -775,23 +775,25 @@ fn PtrNode::to_pointer_string(self : PtrNode) -> String {
 
 ///|
 /// A single JSON Schema resource identified by its canonical base URI, along
-/// with its effective (declared or inherited) `$schema` dialect URI and maps of
-/// plain-name `$anchor` and `$dynamicAnchor` subschemas.
+/// with its effective (declared or inherited) `$schema` dialect URI, its own
+/// resource-local embedded `$id` children map (keyed by local JSON Pointer),
+/// and lazy `PtrNode`-indexed maps of plain-name `$anchor` and `$dynamicAnchor`
+/// subschemas.
 priv struct SchemaResource {
   canonical_uri : String
   schema : Json
   dialect_schema_uri : String?
-  anchors : Map[String, (Json, String)]
-  dynamic_anchors : Map[String, (Json, String)]
+  embedded_children : Map[String, SchemaResource]
+  anchors : Map[String, (Json, PtrNode)]
+  dynamic_anchors : Map[String, (Json, PtrNode)]
 }
 
 ///|
 /// Registry of indexed JSON Schema resources (root schema, embedded `$id`
-/// resources indexed both by URI and by `(parent_uri, parent_ptr)`, caller-provided
+/// resources owned directly by their parent `SchemaResource`, caller-provided
 /// remote schemas, and embedded Draft 2020-12 standard metaschemas).
 priv struct SchemaRegistry {
   resources : Map[String, SchemaResource]
-  embedded_resources : Map[String, SchemaResource]
   collided_uris : Map[String, Bool]
   root_uri : String
   root_res : SchemaResource
@@ -842,12 +844,49 @@ fn is_map_subschema_keyword(key : String) -> Bool {
 }
 
 ///|
+/// Register a `SchemaResource` into `resources[uri]` while preserving inherited
+/// dialects across identical preloaded/embedded resources and marking `collided_uris`
+/// only on genuinely conflicting bodies or conflicting explicit dialects.
+fn register_resource_uri(
+  resources : Map[String, SchemaResource],
+  collided_uris : Map[String, Bool],
+  uri : String,
+  candidate : SchemaResource,
+  prefer_override : Bool,
+) -> Unit {
+  match resources.get(uri) {
+    None => resources[uri] = candidate
+    Some(existing) =>
+      if !json_deep_equal(existing.schema, candidate.schema) {
+        collided_uris[uri] = true
+        if prefer_override {
+          resources[uri] = candidate
+        }
+      } else {
+        match (existing.dialect_schema_uri, candidate.dialect_schema_uri) {
+          (None, Some(_)) => resources[uri] = candidate
+          (Some(_), None) => ()
+          (Some(d1), Some(d2)) =>
+            if d1 != d2 {
+              collided_uris[uri] = true
+              if prefer_override {
+                resources[uri] = candidate
+              }
+            } else if prefer_override {
+              resources[uri] = candidate
+            }
+          (None, None) => if prefer_override { resources[uri] = candidate }
+        }
+      }
+  }
+}
+
+///|
 /// Index a subschema object and its known Draft 2020-12 schema-position descendants
 /// using an explicit heap work-stack and O(1) linked `PtrNode` paths (eliminating
-/// quadratic pointer string construction on deep schemas).
+/// quadratic pointer string construction on deep and anchor-heavy schemas).
 fn index_subschema(
   resources : Map[String, SchemaResource],
-  embedded_resources : Map[String, SchemaResource],
   collided_uris : Map[String, Bool],
   initial_res : SchemaResource,
   initial_node : Json,
@@ -857,23 +896,24 @@ fn index_subschema(
   let work : Array[(SchemaResource, Json, PtrNode, Bool)] = [
     (initial_res, initial_node, initial_ptr, initial_is_root),
   ]
-  while work.length() > 0 {
+  let max_index_nodes : Int32 = 65_536
+  let mut visited_nodes : Int32 = 0
+  while work.length() > 0 && visited_nodes < max_index_nodes {
     let (current_res, node, pointer_node, is_resource_root) = match work.pop() {
       Some(item) => item
       None => break
     }
+    visited_nodes += 1
     let obj = match node {
       Object(m) => m
       _ => continue
     }
 
-    // If this non-root subschema declares a valid `$id`, start a new embedded resource.
-    // Per Draft 2020-12 Core §9.3, EVERY schema-position embedded resource receives its
-    // own `SchemaResource` recorded at `embedded_resources["parent_uri\0parent_ptr"]`
-    // so evaluation scope (`active_res`, `$schema` dialect, `$dynamicAnchor`) is NEVER
-    // broken by remote preloading or duplicate `$id` declarations.
-    // Only genuinely non-identical conflicting URIs mark `collided_uris[new_uri] = true`
-    // (which disables `enum_cache` lookup for that URI without breaking resource scope).
+    // If this non-root subschema declares a valid `$id`, start a new embedded resource
+    // owned directly by `current_res.embedded_children[parent_ptr_str]`.
+    // Because embedded children live on their parent `SchemaResource` instance (never a
+    // flat URI-keyed global map), distinct parents sharing a `canonical_uri` (such as an
+    // unused `{"$id":""}` or duplicate sibling `$id`) can never hijack each other's children.
     let (active_res, active_ptr) = if !is_resource_root {
       match obj.get("$id") {
         Some(String(id_str)) if is_valid_id_value(id_str) => {
@@ -888,18 +928,15 @@ fn index_subschema(
             canonical_uri: new_uri,
             schema: node,
             dialect_schema_uri: child_dialect,
+            embedded_children: Map([]),
             anchors: Map([]),
             dynamic_anchors: Map([]),
           }
           let parent_ptr_str = pointer_node.to_pointer_string()
-          embedded_resources["\{current_res.canonical_uri}\u0000\{parent_ptr_str}"] = new_res
-          match resources.get(new_uri) {
-            Some(existing) =>
-              if !json_deep_equal(existing.schema, node) {
-                collided_uris[new_uri] = true
-              }
-            None => resources[new_uri] = new_res
-          }
+          current_res.embedded_children[parent_ptr_str] = new_res
+          register_resource_uri(
+            resources, collided_uris, new_uri, new_res, false,
+          )
           (new_res, PtrNode::PtrRoot)
         }
         _ => (current_res, pointer_node)
@@ -908,18 +945,15 @@ fn index_subschema(
       (current_res, pointer_node)
     }
 
-    // Register plain-name `$anchor` and `$dynamicAnchor` on the active resource.
+    // Register plain-name `$anchor` and `$dynamicAnchor` lazily in O(1) using `PtrNode`.
     match obj.get("$anchor") {
       Some(String(anchor_name)) if is_valid_anchor_name(anchor_name) =>
-        active_res.anchors[anchor_name] = (node, active_ptr.to_pointer_string())
+        active_res.anchors[anchor_name] = (node, active_ptr)
       _ => ()
     }
     match obj.get("$dynamicAnchor") {
       Some(String(dyn_name)) if is_valid_anchor_name(dyn_name) =>
-        active_res.dynamic_anchors[dyn_name] = (
-          node,
-          active_ptr.to_pointer_string(),
-        )
+        active_res.dynamic_anchors[dyn_name] = (node, active_ptr)
       _ => ()
     }
 
@@ -966,7 +1000,6 @@ fn index_subschema(
 /// if declared). Returns `(canonical_uri, root_resource)`.
 fn index_document(
   resources : Map[String, SchemaResource],
-  embedded_resources : Map[String, SchemaResource],
   collided_uris : Map[String, Bool],
   doc : Json,
   initial_base : String,
@@ -994,52 +1027,30 @@ fn index_document(
     canonical_uri,
     schema: doc,
     dialect_schema_uri,
+    embedded_children: Map([]),
     anchors: Map([]),
     dynamic_anchors: Map([]),
   }
-  match resources.get(canonical_uri) {
-    Some(existing) =>
-      if !json_deep_equal(existing.schema, doc) {
-        collided_uris[canonical_uri] = true
-        if prefer_override {
-          resources[canonical_uri] = res
-        }
-      } else if prefer_override {
-        resources[canonical_uri] = res
-      }
-    None => resources[canonical_uri] = res
-  }
-  if base_norm.length() > 0 && base_norm != canonical_uri {
-    match resources.get(base_norm) {
-      Some(existing) =>
-        if !json_deep_equal(existing.schema, doc) {
-          collided_uris[base_norm] = true
-        }
-      None => resources[base_norm] = res
-    }
-  }
-  index_subschema(
-    resources,
-    embedded_resources,
-    collided_uris,
-    res,
-    doc,
-    PtrNode::PtrRoot,
-    true,
+  register_resource_uri(
+    resources, collided_uris, canonical_uri, res, prefer_override,
   )
+  if base_norm.length() > 0 && base_norm != canonical_uri {
+    register_resource_uri(resources, collided_uris, base_norm, res, false)
+  }
+  index_subschema(resources, collided_uris, res, doc, PtrNode::PtrRoot, true)
   (canonical_uri, res)
 }
 
 ///|
 /// Build a `SchemaRegistry` pre-loaded with the 9 official Draft 2020-12
-/// standard metaschemas, all caller-supplied `remotes` (in deterministic URI
-/// order), and `root_schema`.
+/// standard metaschemas, `root_schema` (so embedded resources retain inherited
+/// dialects even when byte-identical remotes are preloaded), and all
+/// caller-supplied `remotes` (in deterministic URI order).
 fn SchemaRegistry::new(
   root_schema : Json,
   remotes : Map[String, Json],
 ) -> SchemaRegistry {
   let resources : Map[String, SchemaResource] = Map([])
-  let embedded_resources : Map[String, SchemaResource] = Map([])
   let collided_uris : Map[String, Bool] = Map([])
 
   // 1. Pre-load official Draft 2020-12 standard metaschemas offline.
@@ -1048,39 +1059,39 @@ fn SchemaRegistry::new(
     let parsed : Json? = Some(@json.parse(json_str)) catch { _ => None }
     match parsed {
       Some(doc) => {
-        let _ = index_document(
-          resources, embedded_resources, collided_uris, doc, uri,
-        )
+        let _ = index_document(resources, collided_uris, doc, uri)
       }
       None => ()
     }
   })
 
-  // 2. Index caller-supplied remote schemas in deterministic sorted URI order.
+  // 2. Index caller-supplied remote schemas in deterministic sorted URI order
+  //    before `root_schema` so explicit remotes take precedence over conflicting
+  //    unused embedded `$id`s inside `root_schema`, while `register_resource_uri`
+  //    still upgrades any byte-identical preloaded remote's `None` dialect to the
+  //    enclosing resource's inherited `$schema` dialect during step 3.
   let remote_uris : Array[String] = []
   remotes.each(fn(uri, _) { remote_uris.push(uri) })
   remote_uris.sort()
   for uri in remote_uris {
     match remotes.get(uri) {
       Some(doc) => {
-        let _ = index_document(
-          resources, embedded_resources, collided_uris, doc, uri,
-        )
+        let _ = index_document(resources, collided_uris, doc, uri)
       }
       None => ()
     }
   }
 
-  // 3. Index the root schema itself (preserving root resource identity).
+  // 3. Index the root schema itself (preserving root resource identity and
+  //    inheriting dialects onto byte-identical embedded `$id` resources).
   let (root_uri, root_res) = index_document(
     resources,
-    embedded_resources,
     collided_uris,
     root_schema,
     "",
     prefer_override=true,
   )
-  { resources, embedded_resources, collided_uris, root_uri, root_res, }
+  { resources, collided_uris, root_uri, root_res, }
 }
 
 ///|
@@ -1090,17 +1101,6 @@ fn SchemaRegistry::lookup_resource(
   uri : String,
 ) -> SchemaResource? {
   self.resources.get(strip_empty_fragment(uri))
-}
-
-///|
-/// Look up the exact embedded `SchemaResource` registered at Draft 2020-12
-/// schema position `(parent_uri, ptr)`, independent of `enum_cache` collision flags.
-fn SchemaRegistry::lookup_embedded_resource(
-  self : SchemaRegistry,
-  parent_uri : String,
-  ptr : String,
-) -> SchemaResource? {
-  self.embedded_resources.get("\{strip_empty_fragment(parent_uri)}\u0000\{ptr}")
 }
 
 ///|
@@ -1119,7 +1119,7 @@ priv enum PointerSchemaState {
 /// `SchemaResource` whenever traversal enters an embedded `$id` subschema.
 /// Returns `(active_res, target_node, rel_ptr, in_schema_pos)`.
 fn SchemaRegistry::traverse_pointer_with_resources(
-  self : SchemaRegistry,
+  _self : SchemaRegistry,
   start_res : SchemaResource,
   decoded_ptr : String,
 ) -> (SchemaResource, Json, String, Bool)? {
@@ -1175,13 +1175,12 @@ fn SchemaRegistry::traverse_pointer_with_resources(
     rel_ptr = append_pointer_segment(rel_ptr, key)
 
     // If we landed on a Draft 2020-12 schema-position embedded `$id`, switch active resource
-    // using the exact `(parent_uri, rel_ptr)` embedded resource record.
+    // using `active_res.embedded_children` (strictly local to this resource instance).
     match (state, cur) {
       (AtSchema, Object(obj)) =>
         match obj.get("$id") {
           Some(String(id_str)) if is_valid_id_value(id_str) =>
-            match
-              self.lookup_embedded_resource(active_res.canonical_uri, rel_ptr) {
+            match active_res.embedded_children.get(rel_ptr) {
               Some(embedded_res) => {
                 active_res = embedded_res
                 rel_ptr = ""
@@ -1236,10 +1235,12 @@ fn SchemaRegistry::resolve_ref_from_checked(
             }
           } else {
             match res.dynamic_anchors.get(decoded) {
-              Some((sub, ptr)) => Some((res, sub, ptr, true, true))
+              Some((sub, ptr_node)) =>
+                Some((res, sub, ptr_node.to_pointer_string(), true, true))
               None =>
                 match res.anchors.get(decoded) {
-                  Some((sub, ptr)) => Some((res, sub, ptr, false, true))
+                  Some((sub, ptr_node)) =>
+                    Some((res, sub, ptr_node.to_pointer_string(), false, true))
                   None => None
                 }
             }

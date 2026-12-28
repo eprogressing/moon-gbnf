@@ -680,8 +680,6 @@ pub fn step_decode_playground(
         Ok(v) => v
         Err(msg) => return step_error_response(msg)
       }
-      let dec_mode = decoder.mode()
-      let is_layer2 = dec_mode == @gbnf.DecoderMode::StatefulLayer2
       let mut valid_prefix_len : Int32 = 0
       let mut accepted = true
       let mut rejection_index : Int32 = -1
@@ -694,7 +692,9 @@ pub fn step_decode_playground(
           accepted = false
           rejection_index = valid_prefix_len
           let desc = format_single_codepoint(c.to_int())
-          if is_layer2 {
+          let err_is_layer2 = decoder.mode() ==
+            @gbnf.DecoderMode::StatefulLayer2
+          if err_is_layer2 {
             match decoder.last_error() {
               Some(reason) => {
                 layer2_err = Json::string(reason)
@@ -715,6 +715,8 @@ pub fn step_decode_playground(
           break
         }
       }
+      let dec_mode = decoder.mode()
+      let is_layer2 = dec_mode == @gbnf.DecoderMode::StatefulLayer2
       let prefix_is_complete = decoder.is_complete()
       let is_complete = accepted && prefix_is_complete
       let mut eos_block_reason : Json = Json::null()

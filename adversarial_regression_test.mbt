@@ -2428,3 +2428,268 @@ test "adversarial R13: decoupled embedded $id scope, definitions ignored, determ
   let d_anc = @moon-gbnf.SchemaDecoder::new(s_anc).unwrap()
   assert_true(d_anc.matches(anc_doc.to_string()))
 }
+
+///|
+test "adversarial R14-P0-01: public Layer 1 compiler fails closed on embedded $id resources" {
+  let s_emb =
+    #|{"$id":"https://x.test/root","$defs":{"r":{"const":0}},"type":"object","properties":{"x":{"$id":"https://x.test/child","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}},"required":["x"],"additionalProperties":false}
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_emb)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  assert_true(
+    @moon-gbnf.json_schema_to_gbnf(s_emb)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let d_emb = @moon-gbnf.SchemaDecoder::new(s_emb, canonical_layer1=true).unwrap()
+  assert_eq(d_emb.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_true(d_emb.matches("{\"x\":1}"))
+  assert_false(d_emb.matches("{\"x\":0}"))
+}
+
+///|
+test "adversarial R14-P0-02 & P1-02: identical remote preloading preserves inherited dialect and immutable enum index" {
+  let fmt_meta =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"http://localhost:1234/draft2020-12/format-assertion-true.json","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true,"https://json-schema.org/draft/2020-12/vocab/validation":true,"https://json-schema.org/draft/2020-12/vocab/format-assertion":true}}
+  let child = "{\"$id\":\"https://x.test/child\",\"format\":\"ipv4\"}"
+  let root =
+    #|{"$schema":"http://localhost:1234/draft2020-12/format-assertion-true.json","$id":"https://x.test/root","$defs":{"c":{"$id":"https://x.test/child","format":"ipv4"}},"$ref":"https://x.test/child"}
+  let rem_meta : Map[String, String] = Map([
+    ("http://localhost:1234/draft2020-12/format-assertion-true.json", fmt_meta),
+  ])
+  let rem_both : Map[String, String] = Map([
+    ("http://localhost:1234/draft2020-12/format-assertion-true.json", fmt_meta),
+    ("https://x.test/child", child),
+  ])
+  let v1 = @moon-gbnf.Draft202012Validator::new(root, remotes=rem_meta).unwrap()
+  let v2 = @moon-gbnf.Draft202012Validator::new(root, remotes=rem_both).unwrap()
+  assert_false(v1.is_valid("\"not-an-ipv4\""))
+  assert_true(v1.is_valid("\"127.0.0.1\""))
+  assert_false(v2.is_valid("\"not-an-ipv4\""))
+  assert_true(v2.is_valid("\"127.0.0.1\""))
+  let d2 = @moon-gbnf.SchemaDecoder::new(root, remotes=rem_both).unwrap()
+  assert_false(d2.matches("\"not-an-ipv4\""))
+  assert_true(d2.matches("\"127.0.0.1\""))
+
+  // Identical preloaded child/root preserves enum_cache (no EvaluationLimit on 130 x 400)
+  let e400 = StringBuilder()
+  e400.write_char('[')
+  for i = 0; i < 400; i = i + 1 {
+    if i > 0 {
+      e400.write_char(',')
+    }
+    e400.write_string("\{i}")
+  }
+  e400.write_char(']')
+  let child_enum = "{\"$id\":\"https://x.test/child\",\"enum\":\{e400.to_string()}}"
+  let root_enum = "{\"$id\":\"https://x.test/root\",\"type\":\"array\",\"items\":\{child_enum}}"
+  let doc130 = StringBuilder()
+  doc130.write_char('[')
+  for i = 0; i < 130; i = i + 1 {
+    if i > 0 {
+      doc130.write_char(',')
+    }
+    doc130.write_string("399")
+  }
+  doc130.write_char(']')
+  let d_text = doc130.to_string()
+  let rem_ce : Map[String, String] = Map([("https://x.test/child", child_enum)])
+  let v_ce = @moon-gbnf.Draft202012Validator::new(root_enum, remotes=rem_ce).unwrap()
+  assert_true(v_ce.is_valid(d_text))
+  let dec_ce = @moon-gbnf.SchemaDecoder::new(root_enum, remotes=rem_ce).unwrap()
+  assert_true(dec_ce.matches(d_text))
+}
+
+///|
+test "adversarial R14-P0-03 & P1-09: legacy definitions strict format routing and required format-assertion unknown format rejection" {
+  let s_def_fmt =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","definitions":{"x":{"type":"string","format":"ipv4"}},"$ref":"#/definitions/x"}
+  let d_strict = @moon-gbnf.SchemaDecoder::new(
+    s_def_fmt,
+    format_assertion=true,
+    canonical_layer1=true,
+  ).unwrap()
+  assert_eq(d_strict.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_false(d_strict.matches("\"bad\""))
+  assert_true(d_strict.matches("\"127.0.0.1\""))
+
+  // Required format-assertion vocabulary rejects unknown format names (Draft 2020-12 Validation §7.2.3)
+  let fmt_meta =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"http://localhost:1234/draft2020-12/format-assertion-true.json","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true,"https://json-schema.org/draft/2020-12/vocab/validation":true,"https://json-schema.org/draft/2020-12/vocab/format-assertion":true}}
+  let s_unk =
+    #|{"$schema":"http://localhost:1234/draft2020-12/format-assertion-true.json","format":"unknown-vendor-123"}
+  let rem : Map[String, String] = Map([
+    ("http://localhost:1234/draft2020-12/format-assertion-true.json", fmt_meta),
+  ])
+  let v_unk = @moon-gbnf.Draft202012Validator::new(s_unk, remotes=rem).unwrap()
+  assert_false(v_unk.is_valid("\"abc\""))
+  let d_unk = @moon-gbnf.SchemaDecoder::new(s_unk, remotes=rem).unwrap()
+  assert_false(d_unk.matches("\"abc\""))
+}
+
+///|
+test "adversarial R14-P0-01-Gemini & R14-P1-01: resource-local embedded_children isolates duplicate/empty $id parents" {
+  // Variant A: unused "$id": "" sibling cannot hijack root's embedded $id
+  let s_var_a =
+    #|{"$id":"https://example.org/root","$defs":{"unused":{"$id":"","properties":{"x":{"$id":"https://example.org/evil","$defs":{"r":{"const":999}},"$ref":"#/$defs/r"}}}},"properties":{"x":{"$id":"https://example.org/good","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}}}
+  let v_a = @moon-gbnf.Draft202012Validator::new(s_var_a).unwrap()
+  let d_a = @moon-gbnf.SchemaDecoder::new(s_var_a).unwrap()
+  assert_true(v_a.is_valid("{\"x\":1}"))
+  assert_false(v_a.is_valid("{\"x\":999}"))
+  assert_true(d_a.matches("{\"x\":1}"))
+  assert_false(d_a.matches("{\"x\":999}"))
+
+  // Variant B: 2-level nested duplicate-parent $id in both insertion orders
+  let s_nested_ab =
+    #|{"$id":"https://x.test/root","properties":{"a":{"$id":"https://x.test/shared","properties":{"inner":{"$id":"https://x.test/i1","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}}},"b":{"$id":"https://x.test/shared","properties":{"inner":{"$id":"https://x.test/i2","$defs":{"r":{"const":2}},"$ref":"#/$defs/r"}}}}}
+  let s_nested_ba =
+    #|{"$id":"https://x.test/root","properties":{"b":{"$id":"https://x.test/shared","properties":{"inner":{"$id":"https://x.test/i2","$defs":{"r":{"const":2}},"$ref":"#/$defs/r"}}},"a":{"$id":"https://x.test/shared","properties":{"inner":{"$id":"https://x.test/i1","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}}}}}
+  for s in [s_nested_ab, s_nested_ba] {
+    let v = @moon-gbnf.Draft202012Validator::new(s).unwrap()
+    let d = @moon-gbnf.SchemaDecoder::new(s).unwrap()
+    assert_true(v.is_valid("{\"a\":{\"inner\":1},\"b\":{\"inner\":2}}"))
+    assert_false(v.is_valid("{\"a\":{\"inner\":1},\"b\":{\"inner\":1}}"))
+    assert_false(v.is_valid("{\"a\":{\"inner\":2},\"b\":{\"inner\":2}}"))
+    assert_true(d.matches("{\"a\":{\"inner\":1},\"b\":{\"inner\":2}}"))
+    assert_false(d.matches("{\"a\":{\"inner\":1},\"b\":{\"inner\":1}}"))
+  }
+
+  // Variant D: root unused sibling cannot hijack remote's embedded $id
+  let rem_doc =
+    #|{"$id":"https://example.org/remote","properties":{"x":{"$id":"https://example.org/good","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}}}
+  let root_d =
+    #|{"$defs":{"unused":{"$id":"https://example.org/remote","properties":{"x":{"$id":"https://example.org/evil","$defs":{"r":{"const":999}},"$ref":"#/$defs/r"}}}},"$ref":"https://example.org/remote"}
+  let rems : Map[String, String] = Map([("https://example.org/remote", rem_doc)])
+  let v_d = @moon-gbnf.Draft202012Validator::new(root_d, remotes=rems).unwrap()
+  let d_d = @moon-gbnf.SchemaDecoder::new(root_d, remotes=rems).unwrap()
+  assert_true(v_d.is_valid("{\"x\":1}"))
+  assert_false(v_d.is_valid("{\"x\":999}"))
+  assert_true(d_d.matches("{\"x\":1}"))
+  assert_false(d_d.matches("{\"x\":999}"))
+}
+
+///|
+test "adversarial R14-P1-03..05: 253/260-char shared keys caught statically and overflow recovery is transactional & isolated" {
+  let e2048_a = StringBuilder()
+  let e2048_b = StringBuilder()
+  e2048_a.write_char('[')
+  e2048_b.write_char('[')
+  for i = 0; i < 2048; i = i + 1 {
+    if i > 0 {
+      e2048_a.write_char(',')
+      e2048_b.write_char(',')
+    }
+    e2048_a.write_string("\{i}")
+    e2048_b.write_string("\{i + 2048}")
+  }
+  e2048_a.write_char(']')
+  e2048_b.write_char(']')
+  for klen in [253, 260] {
+    let kb = StringBuilder()
+    for _i = 0; _i < klen; _i = _i + 1 {
+      kb.write_char('x')
+    }
+    let key = kb.to_string()
+    let s = "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"" +
+      key +
+      "\":{\"enum\":" +
+      e2048_a.to_string() +
+      "}},\"required\":[\"" +
+      key +
+      "\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"" +
+      key +
+      "\":{\"enum\":" +
+      e2048_b.to_string() +
+      "}},\"required\":[\"" +
+      key +
+      "\"],\"additionalProperties\":false}]}"
+    assert_true(
+      @moon-gbnf.compile_json_schema(s)
+      is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+    )
+    let d = @moon-gbnf.SchemaDecoder::new(s, canonical_layer1=true).unwrap()
+    assert_true(d.matches("{\"" + key + "\":0}"))
+    assert_false(d.matches("["))
+  }
+
+  // GrammarState stale overflowed flag cleared on syntax rejections
+  let cg_ov = @moon-gbnf.compile("root ::= \"a\" b\nb ::= \"x\" | \"x\" b").unwrap()
+  let gs = @moon-gbnf.GrammarState::new(cg_ov)
+  assert_false(gs.can_accept_codepoint(33))
+  assert_false(gs.accept_char('!'))
+  assert_false(gs.stack_limit_exceeded())
+}
+
+///|
+test "adversarial R14-P1-06..08 & R14-P2-01..02: O(N) speculative ancestor lookup, lazy anchors, regex capture budget, mask/accept parity, shape checks" {
+  // R14-P1-06: Deep nested array speculative token masking stays fast (no O(n^3) prefix keys)
+  let s_arr = "{\"type\":\"array\",\"uniqueItems\":true}"
+  let d_arr = @moon-gbnf.SchemaDecoder::new(s_arr).unwrap()
+  let open64 = StringBuilder()
+  let close64 = StringBuilder()
+  for _i = 0; _i < 64; _i = _i + 1 {
+    open64.write_char('[')
+    close64.write_char(']')
+  }
+  let tok64 = open64.to_string() + close64.to_string()
+  assert_eq(d_arr.allowed_token_ids(["<eos>", tok64], eos_token_id=0), [1])
+
+  // R14-P1-07: Anchor-heavy deep schema initializes cleanly with lazy PtrNode
+  let anc_open = StringBuilder()
+  let anc_close = StringBuilder()
+  for i = 0; i < 512; i = i + 1 {
+    anc_open.write_string("{\"$anchor\":\"a\{i}\",\"items\":")
+    anc_close.write_char('}')
+  }
+  let s_anc_deep = "\{anc_open.to_string()}true\{anc_close.to_string()}"
+  let v_anc = @moon-gbnf.Draft202012Validator::new(s_anc_deep).unwrap()
+  assert_true(v_anc.is_valid("[]"))
+
+  // R14-P1-08: Regex with 2048 empty capture groups allocates/charges capture storage once
+  let cap_pat = StringBuilder()
+  cap_pat.write_char('z')
+  for _i = 0; _i < 2048; _i = _i + 1 {
+    cap_pat.write_string("()")
+  }
+  let long_a = StringBuilder()
+  for _i = 0; _i < 4096; _i = _i + 1 {
+    long_a.write_char('a')
+  }
+  assert_eq(
+    @moon-gbnf.ecma_regex_matches(cap_pat.to_string(), long_a.to_string()),
+    Ok(false),
+  )
+
+  // R14-P2-01: Layer 2 string-body mask_vocab agrees 1:1 with can_accept_str and accept_str
+  let s_str_par =
+    #|{"type":"object","patternProperties":{"^(a+)+b$":true,"^a+$":{"maxLength":3}}}
+  let d_sp = @moon-gbnf.SchemaDecoder::new(s_str_par).unwrap()
+  assert_true(d_sp.accept_str("{\"aaaaaaaaaaaaa\":\""))
+  let tok_xxxx = "xxxx"
+  let mask_sp = d_sp.mask_vocab(["<eos>", tok_xxxx], eos_token_id=0)
+  let can_sp = d_sp.can_accept_str(tok_xxxx)
+  assert_eq(mask_sp[1], can_sp)
+  let acc_sp = d_sp.accept_str(tok_xxxx)
+  assert_eq(acc_sp, can_sp)
+
+  // R14-P2-02: Complete recursive shape diagnostics alongside false under maxItems:0
+  for
+    bad_shape in [
+      "{\"dependentRequired\":{\"x\":[\"a\",\"a\"]}}", "{\"contentMediaType\":42}",
+      "{\"contentEncoding\":42}", "{\"$schema\":42}", "{\"$vocabulary\":{\"x\":42}}",
+      "{\"type\":[\"string\",\"string\"]}", "{\"$anchor\":\"123bad\"}",
+    ] {
+    assert_true(
+      @moon-gbnf.compile_json_schema(
+        "{\"type\":\"array\",\"maxItems\":0,\"items\":{\"allOf\":[false,\{bad_shape}]}}",
+      )
+      is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+    )
+    assert_true(
+      @moon-gbnf.compile_json_schema(
+        "{\"type\":\"array\",\"maxItems\":0,\"items\":{\"allOf\":[\{bad_shape},false]}}",
+      )
+      is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+    )
+  }
+}

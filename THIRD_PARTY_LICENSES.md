@@ -150,3 +150,58 @@ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+---
+
+## Unicode Character Database (UCD) 16.0.0 Property Range Tables
+
+- **Component**: 69 compact inclusive `[start, end]` Unicode scalar value range tables derived from the Unicode Character Database 16.0.0 (`General_Category` 30 categories, key binary properties such as `White_Space`/`ASCII_Hex_Digit`/`ID_Start`/`ID_Continue`/`Alphabetic`/`Uppercase`/`Lowercase`/`Default_Ignorable_Code_Point`/`Noncharacter_Code_Point`/`Emoji`, and distinct `Script` / `Script_Extensions` tables) for offline zero-FFI ECMAScript RegExp Unicode (`/u`) property escapes `\p{...}` / `\P{...}`
+- **Upstream Source**: <https://www.unicode.org/Public/16.0.0/ucd/> (`UnicodeData.txt`, `PropList.txt`, `DerivedCoreProperties.txt`, `Scripts.txt`, `ScriptExtensions.txt`, `emoji/emoji-data.txt`)
+- **License**: **Unicode License v3** (OSI-approved `Unicode-3.0`; verbatim copy distributed at [`licenses/LICENSE-unicode-v3.txt`](licenses/LICENSE-unicode-v3.txt))
+- **File in `moon-gbnf` containing derived tables**:
+  - `ecma_unicode_tables.mbt`
+- **Scope Note**: The numeric code-point range data arrays in `ecma_unicode_tables.mbt` are derived from Unicode Character Database 16.0.0 Data Files and are distributed under the Unicode License v3 notice below. All surrounding MoonBit binary-search and regex engine code is original work licensed under the Apache License, Version 2.0 (`LICENSE` and `NOTICE`).
+
+### Verbatim Upstream Copyright Notice and Unicode License v3 Text
+
+```text
+UNICODE LICENSE V3
+
+COPYRIGHT AND PERMISSION NOTICE
+
+Copyright © 1991-2026 Unicode, Inc.
+
+NOTICE TO USER: Carefully read the following legal agreement. BY
+DOWNLOADING, INSTALLING, COPYING OR OTHERWISE USING DATA FILES, AND/OR
+SOFTWARE, YOU UNEQUIVOCALLY ACCEPT, AND AGREE TO BE BOUND BY, ALL OF THE
+TERMS AND CONDITIONS OF THIS AGREEMENT. IF YOU DO NOT AGREE, DO NOT
+DOWNLOAD, INSTALL, COPY, DISTRIBUTE OR USE THE DATA FILES OR SOFTWARE.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of data files and any associated documentation (the "Data Files") or
+software and any associated documentation (the "Software") to deal in the
+Data Files or Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, and/or sell
+copies of the Data Files or Software, and to permit persons to whom the
+Data Files or Software are furnished to do so, provided that either (a)
+this copyright and permission notice appear with all copies of the Data
+Files or Software, or (b) this copyright and permission notice appear in
+associated Documentation.
+
+THE DATA FILES AND SOFTWARE ARE PROVIDED "AS IS", WITHOUT WARRANTY OF ANY
+KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+THIRD PARTY RIGHTS.
+
+IN NO EVENT SHALL THE COPYRIGHT HOLDER OR HOLDERS INCLUDED IN THIS NOTICE
+BE LIABLE FOR ANY CLAIM, OR ANY SPECIAL INDIRECT OR CONSEQUENTIAL DAMAGES,
+OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THE
+DATA FILES OR SOFTWARE.
+
+Except as contained in this notice, the name of a copyright holder shall
+not be used in advertising or otherwise to promote the sale, use or other
+dealings in these Data Files or Software without prior written
+authorization of the copyright holder.
+```

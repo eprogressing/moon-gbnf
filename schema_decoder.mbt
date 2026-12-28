@@ -34,6 +34,8 @@ let max_layer2_prune_steps : Int32 = 100_000
 /// Unified dual-layer JSON Schema constrained decoder supporting zero-FFI incremental
 /// token masking, beam-search cloning, transactional rollback, and full Draft 2020-12 semantics.
 struct SchemaDecoder {
+  initial_mode : DecoderMode
+  initial_gbnf_grammar : CompiledGrammar
   mut mode : DecoderMode
   validator : Draft202012Validator
   mut gbnf_state : GrammarState
@@ -50,6 +52,7 @@ struct SchemaDecoder {
     String,
     (Array[(Json, SchemaResource, String, Bool)], Int32),
   ]
+  mut max_cached_path_len : Int32
   mut last_mh_path : Array[PathSeg]?
   mut last_mh_schemas : Array[(Json, SchemaResource, String, Bool)]
   mut last_mh_cost : Int32
@@ -85,7 +88,8 @@ fn enqueue_schema_children(
           }
         _ => ()
       }
-    } else if is_map_subschema_keyword(k) {
+    } else if is_map_subschema_keyword(k) ||
+      (include_dependencies && k == "definitions") {
       match v {
         Object(submap) => submap.each(fn(_, subv) { work.push(subv) })
         _ => ()
@@ -391,6 +395,8 @@ pub fn SchemaDecoder::new(
     match compile_json_schema(schema_str) {
       Ok(cg) =>
         return Ok({
+          initial_mode: DecoderMode::PureGbnf,
+          initial_gbnf_grammar: cg,
           mode: DecoderMode::PureGbnf,
           validator,
           gbnf_state: GrammarState::new(cg),
@@ -404,6 +410,7 @@ pub fn SchemaDecoder::new(
           prune_eval_steps: 0,
           root_must_hold: [],
           must_hold_cache: Map([]),
+          max_cached_path_len: 0,
           last_mh_path: None,
           last_mh_schemas: [],
           last_mh_cost: 0,
@@ -443,6 +450,8 @@ pub fn SchemaDecoder::new(
     (root_schema, root_res, "", true, true),
   ])
   Ok({
+    initial_mode: DecoderMode::StatefulLayer2,
+    initial_gbnf_grammar: domain_cg,
     mode: DecoderMode::StatefulLayer2,
     validator,
     gbnf_state: GrammarState::new(domain_cg),
@@ -456,6 +465,7 @@ pub fn SchemaDecoder::new(
     prune_eval_steps: 0,
     root_must_hold,
     must_hold_cache: Map([]),
+    max_cached_path_len: 0,
     last_mh_path: None,
     last_mh_schemas: [],
     last_mh_cost: 0,
@@ -463,12 +473,9 @@ pub fn SchemaDecoder::new(
 }
 
 ///|
-/// Lazily upgrade a `PureGbnf` decoder to `StatefulLayer2` (replaying `self.raw_buf`)
-/// if a canonical Layer 1 automaton ever hits `max_active_stacks` at runtime.
-fn SchemaDecoder::upgrade_to_layer2(self : SchemaDecoder) -> Bool {
-  if self.mode is StatefulLayer2 {
-    return true
-  }
+/// Build a standalone staged `StatefulLayer2` decoder replayed to `self.raw_buf`
+/// WITHOUT mutating `self` (enabling transactional fallback and isolated per-token probes).
+fn SchemaDecoder::build_staged_layer2(self : SchemaDecoder) -> SchemaDecoder? {
   let root_schema = self.validator.root_schema()
   let root_res = self.validator.registry().root_res
   let root_vocab = vocab_for_resource(self.validator, root_res)
@@ -478,36 +485,67 @@ fn SchemaDecoder::upgrade_to_layer2(self : SchemaDecoder) -> Bool {
   )
   let domain_cg = match compile(domain_gbnf) {
     Ok(cg) => cg
-    Err(_) => return false
+    Err(_) => return None
   }
   let has_dyn = schema_uses_dynamic_scope(root_schema) ||
     schema_has_external_ref(root_schema)
   let root_must_hold = expand_unconditional_schemas(self.validator, [
     (root_schema, root_res, "", true, true),
   ])
-  let replay = self.raw_buf.copy()
-  self.mode = DecoderMode::StatefulLayer2
-  self.gbnf_state = GrammarState::new(domain_cg)
-  self.inc_json = Some(IncJsonState::new_internal())
-  self.domain_gbnf_text = Some(domain_gbnf)
-  self.has_dynamic_ref = has_dyn
-  self.root_must_hold = root_must_hold
-  self.must_hold_cache.clear()
-  self.last_mh_path = None
-  self.last_mh_schemas = []
-  self.last_mh_cost = 0
-  self.prune_eval_steps = 0
-  self.dead = match root_schema {
+  let is_false_root = match root_schema {
     False => true
     _ => false
   }
-  self.last_err = None
-  for ch in replay {
-    if !self.accept_char(ch) {
-      return false
+  let staged : SchemaDecoder = {
+    initial_mode: self.initial_mode,
+    initial_gbnf_grammar: self.initial_gbnf_grammar,
+    mode: DecoderMode::StatefulLayer2,
+    validator: self.validator,
+    gbnf_state: GrammarState::new(domain_cg),
+    inc_json: Some(IncJsonState::new_internal()),
+    raw_buf: [],
+    domain_gbnf_text: Some(domain_gbnf),
+    has_dynamic_ref: has_dyn,
+    initial_dead: is_false_root,
+    dead: is_false_root,
+    last_err: None,
+    prune_eval_steps: 0,
+    root_must_hold,
+    must_hold_cache: Map([]),
+    max_cached_path_len: 0,
+    last_mh_path: None,
+    last_mh_schemas: [],
+    last_mh_cost: 0,
+  }
+  for ch in self.raw_buf {
+    if !staged.accept_char(ch) {
+      return None
     }
   }
-  true
+  Some(staged)
+}
+
+///|
+/// Commit a successfully advanced staged `StatefulLayer2` decoder into `self`.
+fn SchemaDecoder::commit_staged_layer2(
+  self : SchemaDecoder,
+  staged : SchemaDecoder,
+) -> Unit {
+  self.mode = staged.mode
+  self.gbnf_state = staged.gbnf_state
+  self.inc_json = staged.inc_json
+  self.domain_gbnf_text = staged.domain_gbnf_text
+  self.has_dynamic_ref = staged.has_dynamic_ref
+  self.dead = staged.dead
+  self.last_err = staged.last_err
+  self.prune_eval_steps = staged.prune_eval_steps
+  self.root_must_hold = staged.root_must_hold
+  self.must_hold_cache.clear()
+  staged.must_hold_cache.each(fn(k, v) { self.must_hold_cache[k] = v })
+  self.max_cached_path_len = staged.max_cached_path_len
+  self.last_mh_path = staged.last_mh_path
+  self.last_mh_schemas = staged.last_mh_schemas
+  self.last_mh_cost = staged.last_mh_cost
 }
 
 ///|
@@ -532,9 +570,8 @@ pub fn SchemaDecoder::last_error(self : SchemaDecoder) -> String? {
 ///|
 /// Determine the effective `(res, schema_ptr, in_schema_pos)` for `schema`
 /// entered under `(res, schema_ptr, in_schema_pos)`, switching embedded `$id`
-/// resources independently of `collided_uris` / enum caching.
+/// resources via `res.embedded_children` independently of `collided_uris` / enum caching.
 fn effective_res_and_ptr_for_schema(
-  reg : SchemaRegistry,
   schema : Json,
   res : SchemaResource,
   schema_ptr : String,
@@ -550,7 +587,7 @@ fn effective_res_and_ptr_for_schema(
   }
   match obj.get("$id") {
     Some(String(id_str)) if is_valid_id_value(id_str) =>
-      match reg.lookup_embedded_resource(res.canonical_uri, schema_ptr) {
+      match res.embedded_children.get(schema_ptr) {
         Some(embedded) => (embedded, "", true)
         None => (res, schema_ptr, false)
       }
@@ -602,7 +639,7 @@ fn expand_unconditional_schemas(
       continue
     }
     let (eff_res, eff_ptr, eff_in_schema_pos) = effective_res_and_ptr_for_schema(
-      reg, schema, raw_res, raw_ptr, is_res_root, raw_in_schema_pos,
+      schema, raw_res, raw_ptr, is_res_root, raw_in_schema_pos,
     )
     out.push((schema, eff_res, eff_ptr, eff_in_schema_pos))
 
@@ -658,9 +695,16 @@ fn expand_unconditional_schemas(
 }
 
 ///|
-fn path_prefix_cache_key(path : Array[PathSeg], len : Int32) -> String {
+/// Build all prefix cache keys `keys[0..plen]` in a single O(plen) forward pass
+/// (avoiding O(plen^2) repeated prefix reconstruction).
+fn build_path_prefix_keys(
+  path : Array[PathSeg],
+  max_len : Int32,
+) -> Array[String] {
+  let limit = if max_len < path.length() { max_len } else { path.length() }
+  let keys : Array[String] = Array(capacity=limit)
   let buf = StringBuilder()
-  for i = 0; i < len; i = i + 1 {
+  for i = 0; i < limit; i = i + 1 {
     match path[i] {
       PathSeg::Key(k) => {
         buf.write_string("K:")
@@ -673,13 +717,37 @@ fn path_prefix_cache_key(path : Array[PathSeg], len : Int32) -> String {
         buf.write_char('\u0000')
       }
     }
+    keys.push(buf.to_string())
   }
-  buf.to_string()
+  keys
 }
 
 ///|
-fn path_cache_key(path : Array[PathSeg]) -> String {
-  path_prefix_cache_key(path, path.length())
+/// Evict stale entries from `must_hold_cache` when reaching capacity while preserving
+/// active ancestor prefixes of the currently evaluated path.
+fn SchemaDecoder::evict_must_hold_cache_keeping_ancestors(
+  self : SchemaDecoder,
+  keep_keys : Array[String],
+) -> Unit {
+  let saved : Array[
+    (String, (Array[(Json, SchemaResource, String, Bool)], Int32), Int32),
+  ] = []
+  for i = 0; i < keep_keys.length(); i = i + 1 {
+    let k = keep_keys[i]
+    match self.must_hold_cache.get(k) {
+      Some(v) => saved.push((k, v, i + 1))
+      None => ()
+    }
+  }
+  self.must_hold_cache.clear()
+  let mut new_max_len : Int32 = 0
+  for item in saved {
+    self.must_hold_cache[item.0] = item.1
+    if item.2 > new_max_len {
+      new_max_len = item.2
+    }
+  }
+  self.max_cached_path_len = new_max_len
 }
 
 ///|
@@ -690,9 +758,9 @@ fn path_cache_key(path : Array[PathSeg]) -> String {
 /// - Every cached entry records its exact cumulative logical regex cost (`Int32`)
 ///   and charges that cost on hit (falling through if `prune_steps + cost` exceeds
 ///   `max_layer2_prune_steps`), guaranteeing cache-warming never alters pruning outcomes.
-/// - Speculative probes pass `allow_cache_write=false` so probing never mutates caches.
-/// - Ancestor prefixes are looked up longest-first in `must_hold_cache` so sibling
-///   items inside arrays/objects never re-run ancestor `patternProperties` regexes.
+/// - Speculative probes pass `allow_cache_write=false` so probing never mutates caches
+///   and skips prefix-key materialization completely when `must_hold_cache` is empty.
+/// - Ancestor prefixes are built in a single O(plen) pass and preserved across eviction.
 fn SchemaDecoder::resolve_must_hold(
   self : SchemaDecoder,
   path : Array[PathSeg],
@@ -711,25 +779,37 @@ fn SchemaDecoder::resolve_must_hold(
     }
     _ => ()
   }
-  let cache_key = path_cache_key(path)
-  match self.must_hold_cache.get(cache_key) {
-    Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
-      max_layer2_prune_steps => {
-      prune_steps.val += cached_cost
-      if allow_cache_write {
-        self.last_mh_path = Some(path)
-        self.last_mh_schemas = cached
-        self.last_mh_cost = cached_cost
+  let has_cache = !self.must_hold_cache.is_empty()
+  // Only materialize prefix keys when needed (either writing to cache or probing a
+  // non-empty cache up to `min(plen, max_cached_path_len)`), keeping speculative probes O(plen).
+  let prefix_keys : Array[String] = if allow_cache_write {
+    build_path_prefix_keys(path, plen)
+  } else if has_cache && self.max_cached_path_len > 0 {
+    build_path_prefix_keys(path, self.max_cached_path_len)
+  } else {
+    []
+  }
+  if has_cache && prefix_keys.length() >= plen {
+    let cache_key = prefix_keys[plen - 1]
+    match self.must_hold_cache.get(cache_key) {
+      Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
+        max_layer2_prune_steps => {
+        prune_steps.val += cached_cost
+        if allow_cache_write {
+          self.last_mh_path = Some(path)
+          self.last_mh_schemas = cached
+          self.last_mh_cost = cached_cost
+        }
+        return cached
       }
-      return cached
+      _ => ()
     }
-    _ => ()
   }
   let mut current = self.root_must_hold
   let mut start_idx = 0
   let mut total_cost : Int32 = 0
   // Reuse the longest cached ancestor prefix (checking `last_mh_path` first,
-  // then searching `must_hold_cache` backwards from `plen - 1` down to `start_idx + 1`).
+  // then searching `prefix_keys` backwards in O(1) per level with zero extra allocations).
   match self.last_mh_path {
     Some(prev) if prev.length() < plen &&
       prune_steps.val + self.last_mh_cost <= max_layer2_prune_steps => {
@@ -748,18 +828,23 @@ fn SchemaDecoder::resolve_must_hold(
     }
     _ => ()
   }
-  let mut prefix_len = plen - 1
-  while prefix_len > start_idx {
-    let pk = path_prefix_cache_key(path, prefix_len)
-    match self.must_hold_cache.get(pk) {
-      Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
-        max_layer2_prune_steps => {
-        current = cached
-        start_idx = prefix_len
-        total_cost = cached_cost
-        break
+  if has_cache && prefix_keys.length() > 0 {
+    let mut prefix_len = if prefix_keys.length() < plen - 1 {
+      prefix_keys.length()
+    } else {
+      plen - 1
+    }
+    while prefix_len > start_idx {
+      match self.must_hold_cache.get(prefix_keys[prefix_len - 1]) {
+        Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
+          max_layer2_prune_steps => {
+          current = cached
+          start_idx = prefix_len
+          total_cost = cached_cost
+          break
+        }
+        _ => prefix_len -= 1
       }
-      _ => prefix_len -= 1
     }
   }
   if total_cost > 0 {
@@ -950,10 +1035,12 @@ fn SchemaDecoder::resolve_must_hold(
     current = expand_unconditional_schemas(self.validator, next_seeds)
     if allow_cache_write && !deferred_regex && seg_i + 1 < plen {
       if self.must_hold_cache.length() >= 512 {
-        self.must_hold_cache.clear()
+        self.evict_must_hold_cache_keeping_ancestors(prefix_keys)
       }
-      let inter_key = path_prefix_cache_key(path, seg_i + 1)
-      self.must_hold_cache[inter_key] = (current, total_cost)
+      self.must_hold_cache[prefix_keys[seg_i]] = (current, total_cost)
+      if seg_i + 1 > self.max_cached_path_len {
+        self.max_cached_path_len = seg_i + 1
+      }
     }
     if current.length() == 0 {
       break
@@ -964,9 +1051,12 @@ fn SchemaDecoder::resolve_must_hold(
     self.last_mh_schemas = current
     self.last_mh_cost = total_cost
     if self.must_hold_cache.length() >= 512 {
-      self.must_hold_cache.clear()
+      self.evict_must_hold_cache_keeping_ancestors(prefix_keys)
     }
-    self.must_hold_cache[cache_key] = (current, total_cost)
+    self.must_hold_cache[prefix_keys[plen - 1]] = (current, total_cost)
+    if plen > self.max_cached_path_len {
+      self.max_cached_path_len = plen
+    }
   }
   current
 }
@@ -1018,6 +1108,7 @@ fn SchemaDecoder::run_pruning_subschema(
       val,
       res,
       schema_ptr~,
+      is_resource_root=schema_ptr.length() == 0,
       in_schema_pos~,
       use_enum_cache~,
       step_limit=budget,
@@ -2052,9 +2143,24 @@ pub fn SchemaDecoder::accept_char(self : SchemaDecoder, c : Char) -> Bool {
         self.raw_buf.push(c)
         self.last_err = None
         true
-      } else if self.gbnf_state.stack_limit_exceeded() &&
-        self.upgrade_to_layer2() {
-        self.accept_char(c)
+      } else if self.gbnf_state.stack_limit_exceeded() {
+        self.gbnf_state.limit_exceeded = false
+        self.gbnf_state.scratch.overflowed = false
+        match self.build_staged_layer2() {
+          Some(staged) =>
+            if staged.accept_char(c) {
+              self.commit_staged_layer2(staged)
+              self.raw_buf.push(c)
+              true
+            } else {
+              self.last_err = staged.last_err
+              false
+            }
+          None => {
+            self.last_err = Some("rejected by GBNF grammar")
+            false
+          }
+        }
       } else {
         self.last_err = Some("rejected by GBNF grammar")
         false
@@ -2134,9 +2240,27 @@ pub fn SchemaDecoder::accept_codepoint(
         }
         self.last_err = None
         true
-      } else if self.gbnf_state.stack_limit_exceeded() &&
-        self.upgrade_to_layer2() {
-        self.accept_codepoint(cp)
+      } else if self.gbnf_state.stack_limit_exceeded() {
+        self.gbnf_state.limit_exceeded = false
+        self.gbnf_state.scratch.overflowed = false
+        match self.build_staged_layer2() {
+          Some(staged) =>
+            if staged.accept_codepoint(cp) {
+              self.commit_staged_layer2(staged)
+              match cp.to_char() {
+                Some(c) => self.raw_buf.push(c)
+                None => ()
+              }
+              true
+            } else {
+              self.last_err = staged.last_err
+              false
+            }
+          None => {
+            self.last_err = Some("rejected by GBNF grammar")
+            false
+          }
+        }
       } else {
         self.last_err = Some("rejected by GBNF grammar")
         false
@@ -2169,9 +2293,26 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
         }
         self.last_err = None
         true
-      } else if self.gbnf_state.stack_limit_exceeded() &&
-        self.upgrade_to_layer2() {
-        self.accept_str(s)
+      } else if self.gbnf_state.stack_limit_exceeded() {
+        self.gbnf_state.limit_exceeded = false
+        self.gbnf_state.scratch.overflowed = false
+        match self.build_staged_layer2() {
+          Some(staged) =>
+            if staged.accept_str(s) {
+              self.commit_staged_layer2(staged)
+              for c in s {
+                self.raw_buf.push(c)
+              }
+              true
+            } else {
+              self.last_err = staged.last_err
+              false
+            }
+          None => {
+            self.last_err = Some("rejected by GBNF grammar")
+            false
+          }
+        }
       } else {
         self.last_err = Some("rejected by GBNF grammar")
         false
@@ -2251,8 +2392,11 @@ pub fn SchemaDecoder::can_accept_codepoint(
       if self.gbnf_state.can_accept_codepoint(cp) {
         true
       } else if self.gbnf_state.scratch.overflowed {
-        let tmp = self.clone()
-        tmp.upgrade_to_layer2() && tmp.can_accept_codepoint(cp)
+        self.gbnf_state.scratch.overflowed = false
+        match self.build_staged_layer2() {
+          Some(staged) => staged.can_accept_codepoint(cp)
+          None => false
+        }
       } else {
         false
       }
@@ -2312,8 +2456,11 @@ pub fn SchemaDecoder::can_accept_str(self : SchemaDecoder, s : String) -> Bool {
       if self.gbnf_state.can_accept_str(s) {
         true
       } else if self.gbnf_state.scratch.overflowed {
-        let tmp = self.clone()
-        tmp.upgrade_to_layer2() && tmp.can_accept_str(s)
+        self.gbnf_state.scratch.overflowed = false
+        match self.build_staged_layer2() {
+          Some(staged) => staged.can_accept_str(s)
+          None => false
+        }
       } else {
         false
       }
@@ -2430,14 +2577,17 @@ pub fn SchemaDecoder::mask_vocab(
 ) -> Array[Bool] {
   match self.mode {
     PureGbnf => {
-      let (mask, saw_overflow) = self.gbnf_state.mask_vocab_checked(
+      let (mask, overflowed_ids) = self.gbnf_state.mask_vocab_checked(
         vocab,
         eos_token_id~,
       )
-      if saw_overflow {
-        let tmp = self.clone()
-        if tmp.upgrade_to_layer2() {
-          return tmp.mask_vocab(vocab, eos_token_id~)
+      if overflowed_ids.length() > 0 {
+        match self.build_staged_layer2() {
+          Some(staged) =>
+            for id in overflowed_ids {
+              mask[id] = staged.can_accept_str(vocab[id])
+            }
+          None => ()
         }
       }
       mask
@@ -2451,6 +2601,8 @@ pub fn SchemaDecoder::mask_vocab(
       let complete = self.is_complete()
       // Zero-clone fast path #1: inside a normal string body (plain OR complete escape tokens
       // such as `\u0071123` that do not close the string cannot fire any `IncJsonEvent`).
+      // Only enable when `active_string_max_length` incurs zero regex step cost so multi-char
+      // string tokens match `can_accept_str`/`accept_str` 100% under pruning-budget exhaustion.
       let fast_probe_steps : Ref[Int32] = { val: self.prune_eval_steps, }
       let fast_str_info : (Bool, Int32, Int32?)? = match self.inc_json {
         Some(inc) =>
@@ -2465,7 +2617,11 @@ pub fn SchemaDecoder::mask_vocab(
                   allow_cache_write=false,
                 )
               }
-              Some((is_key, cur_cp_len, max_len))
+              if fast_probe_steps.val == self.prune_eval_steps {
+                Some((is_key, cur_cp_len, max_len))
+              } else {
+                None
+              }
             }
             None => None
           }
@@ -2555,6 +2711,8 @@ pub fn SchemaDecoder::clone(self : SchemaDecoder) -> SchemaDecoder {
   ] = Map([])
   self.must_hold_cache.each(fn(k, v) { cache_copy[k] = v })
   {
+    initial_mode: self.initial_mode,
+    initial_gbnf_grammar: self.initial_gbnf_grammar,
     mode: self.mode,
     validator: self.validator,
     gbnf_state: self.gbnf_state.clone(),
@@ -2568,6 +2726,7 @@ pub fn SchemaDecoder::clone(self : SchemaDecoder) -> SchemaDecoder {
     prune_eval_steps: self.prune_eval_steps,
     root_must_hold: self.root_must_hold,
     must_hold_cache: cache_copy,
+    max_cached_path_len: self.max_cached_path_len,
     last_mh_path: self.last_mh_path,
     last_mh_schemas: self.last_mh_schemas,
     last_mh_cost: self.last_mh_cost,
@@ -2575,18 +2734,31 @@ pub fn SchemaDecoder::clone(self : SchemaDecoder) -> SchemaDecoder {
 }
 
 ///|
-/// Reset this decoder back to its initial state ready to decode a fresh JSON document.
+/// Reset this decoder back to its initial state (and initial execution layer)
+/// ready to decode a fresh JSON document.
 pub fn SchemaDecoder::reset(self : SchemaDecoder) -> Unit {
-  self.gbnf_state.reset()
-  match self.inc_json {
-    Some(inc) => inc.reset()
-    None => ()
+  if self.mode != self.initial_mode {
+    self.mode = self.initial_mode
+    self.gbnf_state = GrammarState::new(self.initial_gbnf_grammar)
+    if self.initial_mode is PureGbnf {
+      self.inc_json = None
+      self.domain_gbnf_text = None
+      self.has_dynamic_ref = false
+      self.root_must_hold = []
+    }
+  } else {
+    self.gbnf_state.reset()
+    match self.inc_json {
+      Some(inc) => inc.reset()
+      None => ()
+    }
   }
   self.raw_buf.clear()
   self.dead = self.initial_dead
   self.last_err = None
   self.prune_eval_steps = 0
   self.must_hold_cache.clear()
+  self.max_cached_path_len = 0
   self.last_mh_path = None
   self.last_mh_schemas = []
   self.last_mh_cost = 0

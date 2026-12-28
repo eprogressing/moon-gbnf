@@ -1093,6 +1093,119 @@ async function runSuiteA(bridge) {
   assert.equal(r13PpmVal.valid, true);
   assert.ok(performance.now() - tPpm0 < 2000);
 
+  // Regression R14: Layer 1 fail-closed embedded $id, resource-local embedded_children, definitions strict format routing, 253-char key, deep speculative mask, anchor-heavy & capture-heavy bounds
+  const r14EmbId = JSON.stringify({
+    $id: "https://x.test/root",
+    $defs: { r: { const: 0 } },
+    type: "object",
+    properties: {
+      x: {
+        $id: "https://x.test/child",
+        $defs: { r: { const: 1 } },
+        $ref: "#/$defs/r",
+      },
+    },
+    required: ["x"],
+    additionalProperties: false,
+  });
+  assert.equal(JSON.parse(bridge.compile_schema_playground(r14EmbId)).ok, false);
+  assert.equal(
+    JSON.parse(bridge.step_decode_playground(r14EmbId, "schema", '{"x":1}', '["<eos>"]'))
+      .is_complete,
+    true,
+  );
+  assert.equal(
+    JSON.parse(bridge.step_decode_playground(r14EmbId, "schema", '{"x":0}', '["<eos>"]'))
+      .is_complete,
+    false,
+  );
+
+  const r14EmptyIdHijack = JSON.stringify({
+    $id: "https://example.org/root",
+    $defs: {
+      unused: {
+        $id: "",
+        properties: {
+          x: {
+            $id: "https://example.org/evil",
+            $defs: { r: { const: 999 } },
+            $ref: "#/$defs/r",
+          },
+        },
+      },
+    },
+    properties: {
+      x: {
+        $id: "https://example.org/good",
+        $defs: { r: { const: 1 } },
+        $ref: "#/$defs/r",
+      },
+    },
+  });
+  assert.equal(
+    JSON.parse(bridge.validate_draft2020_playground(r14EmptyIdHijack, '{"x":1}', false)).valid,
+    true,
+  );
+  assert.equal(
+    JSON.parse(bridge.validate_draft2020_playground(r14EmptyIdHijack, '{"x":999}', false)).valid,
+    false,
+  );
+
+  const r14DefFmt = JSON.stringify({
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    definitions: { x: { type: "string", format: "ipv4" } },
+    $ref: "#/definitions/x",
+  });
+  assert.equal(
+    JSON.parse(bridge.step_decode_playground(r14DefFmt, "schema_strict_format", '"bad"', '["<eos>"]'))
+      .is_complete,
+    false,
+  );
+
+  const r14Key253 = "x".repeat(253);
+  const r14Big253 = JSON.stringify({
+    anyOf: [0, 2048].map((start) => ({
+      type: "object",
+      properties: { [r14Key253]: { enum: Array.from({ length: 2048 }, (_, i) => start + i) } },
+      required: [r14Key253],
+      additionalProperties: false,
+    })),
+  });
+  assert.equal(JSON.parse(bridge.compile_schema_playground(r14Big253)).ok, false);
+
+  const r14DeepTok = "[".repeat(256) + "]".repeat(256);
+  const tR14Arr0 = performance.now();
+  const r14ArrMask = JSON.parse(
+    bridge.step_decode_playground(
+      JSON.stringify({ type: "array", uniqueItems: true }),
+      "schema",
+      "",
+      JSON.stringify(["<eos>", r14DeepTok]),
+    ),
+  );
+  assert.deepEqual(r14ArrMask.allowed_token_ids, [1]);
+  assert.ok(performance.now() - tR14Arr0 < 2000);
+
+  const r14Anc2048 =
+    Array.from({ length: 2048 }, (_, i) => `{"$anchor":"a${i}","items":`).join("") +
+    "true" +
+    "}".repeat(2048);
+  const tR14Anc0 = performance.now();
+  assert.equal(
+    JSON.parse(bridge.validate_draft2020_playground(r14Anc2048, "[]", false)).valid,
+    true,
+  );
+  assert.ok(performance.now() - tR14Anc0 < 2000);
+
+  const r14Cap8192 = JSON.stringify({ type: "string", pattern: "z" + "()".repeat(8192) });
+  const tR14Cap0 = performance.now();
+  assert.equal(
+    JSON.parse(bridge.validate_draft2020_playground(r14Cap8192, JSON.stringify("a".repeat(24000)), false))
+      .valid,
+    false,
+  );
+  assert.ok(performance.now() - tR14Cap0 < 2000);
+
   // Regression R5: EvaluationLimit in Playground step_decode_playground populates eos_block_reason & layer2_error
   const selfRefStep = JSON.parse(
     bridge.step_decode_playground('{"$ref":"#"}', "schema", "1", '["<eos>"]'),

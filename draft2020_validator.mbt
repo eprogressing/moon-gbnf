@@ -204,6 +204,7 @@ priv struct VocabConfig {
   unevaluated : Bool
   validation : Bool
   format_assertion : Bool
+  format_assertion_required : Bool
 }
 
 ///|
@@ -264,7 +265,13 @@ fn is_known_draft2020_vocab(uri : String) -> Bool {
 
 ///|
 fn default_vocab_config(format_assertion : Bool) -> VocabConfig {
-  { applicator: true, unevaluated: true, validation: true, format_assertion, }
+  {
+    applicator: true,
+    unevaluated: true,
+    validation: true,
+    format_assertion,
+    format_assertion_required: false,
+  }
 }
 
 ///|
@@ -305,12 +312,17 @@ fn resolve_dialect_vocab_uri(
       }
     }
   }
+  let fmt_assert_req = match vocab_map.get(vocab_uri_format_assertion) {
+    Some(True) => true
+    _ => false
+  }
   Ok({
     applicator: vocab_map.contains(vocab_uri_applicator),
     unevaluated: vocab_map.contains(vocab_uri_unevaluated),
     validation: vocab_map.contains(vocab_uri_validation),
     format_assertion: global_format_assertion ||
     vocab_map.contains(vocab_uri_format_assertion),
+    format_assertion_required: fmt_assert_req,
   })
 }
 
@@ -516,7 +528,7 @@ fn preindex_enum_cache(
   parsed_remotes : Map[String, Json],
 ) -> Map[String, Map[String, Bool]] {
   let cache : Map[String, Map[String, Bool]] = Map([])
-  let visited_enums : Map[String, Bool] = Map([])
+  let visited_enums : Map[String, Json] = Map([])
   let ambiguous_keys : Map[String, Bool] = Map([])
   let max_tables : Int32 = 512
   let max_single_enum : Int32 = 16_384
@@ -551,11 +563,7 @@ fn preindex_enum_cache(
         match obj.get("$id") {
           Some(String(id_str)) if is_valid_id_value(id_str) => {
             let parent_ptr_str = pointer_node.to_pointer_string()
-            match
-              registry.lookup_embedded_resource(
-                current_res.canonical_uri,
-                parent_ptr_str,
-              ) {
+            match current_res.embedded_children.get(parent_ptr_str) {
               Some(embedded_res) =>
                 (
                   embedded_res,
@@ -576,36 +584,42 @@ fn preindex_enum_cache(
       if active_can_index &&
         !registry.collided_uris.contains(active_res.canonical_uri) {
         match obj.get("enum") {
-          Some(Array(allowed)) if allowed.length() >= 16 => {
+          Some(Array(allowed) as enum_json) if allowed.length() >= 16 => {
             let ptr_str = active_ptr.to_pointer_string()
             let node_key = "\{active_res.canonical_uri}\u0000\{ptr_str}"
-            if visited_enums.contains(node_key) {
-              ambiguous_keys[node_key] = true
-              cache.remove(node_key)
-            } else {
-              visited_enums[node_key] = true
-              if !ambiguous_keys.contains(node_key) &&
-                allowed.length() <= max_single_enum &&
-                cache.length() < max_tables &&
-                total_items + allowed.length() <= max_total_items {
-                let built : Map[String, Bool] = Map([])
-                let mut all_ok = true
-                for candidate in allowed {
-                  let item_steps : Ref[Int32] = { val: 0, }
-                  match
-                    json_canonical_key_budgeted(
-                      candidate, item_steps, max_item_key_steps,
-                    ) {
-                    Ok(ck) => built[ck] = true
-                    Err(_) => {
-                      all_ok = false
-                      break
+            match visited_enums.get(node_key) {
+              Some(prev_enum_json) =>
+                // Identical preloaded/duplicated resource retains its immutable enum table;
+                // only genuinely differing enum definitions at the same key mark ambiguity.
+                if !json_deep_equal(prev_enum_json, enum_json) {
+                  ambiguous_keys[node_key] = true
+                  cache.remove(node_key)
+                }
+              None => {
+                visited_enums[node_key] = enum_json
+                if !ambiguous_keys.contains(node_key) &&
+                  allowed.length() <= max_single_enum &&
+                  cache.length() < max_tables &&
+                  total_items + allowed.length() <= max_total_items {
+                  let built : Map[String, Bool] = Map([])
+                  let mut all_ok = true
+                  for candidate in allowed {
+                    let item_steps : Ref[Int32] = { val: 0, }
+                    match
+                      json_canonical_key_budgeted(
+                        candidate, item_steps, max_item_key_steps,
+                      ) {
+                      Ok(ck) => built[ck] = true
+                      Err(_) => {
+                        all_ok = false
+                        break
+                      }
                     }
                   }
-                }
-                if all_ok {
-                  cache[node_key] = built
-                  total_items += allowed.length()
+                  if all_ok {
+                    cache[node_key] = built
+                    total_items += allowed.length()
+                  }
                 }
               }
             }
@@ -785,6 +799,7 @@ pub fn Draft202012Validator::validate_json(
     val,
     self.registry().root_res,
     schema_ptr="",
+    is_resource_root=true,
     in_schema_pos=true,
     use_enum_cache=!self.registry().collided_uris.contains(
       self.registry().root_uri,
@@ -808,28 +823,21 @@ pub fn Draft202012Validator::is_valid(
 ///|
 /// Validate a parsed `Json` value against a subschema inside an explicit active
 /// `SchemaResource`, preserving independent `in_schema_pos` (resource-switching)
-/// and `use_enum_cache` (cache-lookup) semantics.
+/// and `use_enum_cache` (cache-lookup) semantics with O(1) `is_resource_root`
+/// tracking (avoiding uncharged `json_deep_equal` comparisons).
 fn Draft202012Validator::validate_subschema_in_resource(
   self : Draft202012Validator,
   subschema : Json,
   val : Json,
   res : SchemaResource,
   schema_ptr~ : String = "",
+  is_resource_root~ : Bool = false,
   in_schema_pos~ : Bool = false,
   use_enum_cache~ : Bool = false,
   step_limit~ : Int32 = draft2020_max_eval_steps,
 ) -> Result[Draft202012Result, Draft202012Error] {
   let reg = self.registry()
   let fmt_assert = self.format_assertion_enabled()
-  let has_id = match subschema {
-    Object(obj) => obj.contains("$id")
-    _ => false
-  }
-  let is_res_root = if has_id {
-    schema_ptr.length() == 0 && json_deep_equal(res.schema, subschema)
-  } else {
-    false
-  }
   let vocab = match
     resolve_schema_resource_vocab(
       reg,
@@ -856,7 +864,8 @@ fn Draft202012Validator::validate_subschema_in_resource(
     !reg.collided_uris.contains(res.canonical_uri)
   match
     self.eval_schema(
-      subschema, val, "", schema_ptr, res, vocab, dynamic_scope, is_res_root, 0,
+      subschema, val, "", schema_ptr, res, vocab, dynamic_scope, is_resource_root,
+      0,
     ) {
     Ok(ev) => Ok({ valid: ev.valid, errors: ev.errors, })
     Err(e) => Err(e)
@@ -931,11 +940,7 @@ fn Draft202012Validator::eval_schema(
       if !entered_as_resource_root && self.in_schema_pos.val {
         match obj.get("$id") {
           Some(String(id_str)) if is_valid_id_value(id_str) =>
-            match
-              self.registry.lookup_embedded_resource(
-                current_res.canonical_uri,
-                schema_ptr,
-              ) {
+            match current_res.embedded_children.get(schema_ptr) {
               Some(embedded_res) => {
                 active_res = embedded_res
                 active_ptr = ""
@@ -1090,10 +1095,10 @@ fn Draft202012Validator::eval_schema_object(
                   Ok(decoded_frag) =>
                     for scope_res in dynamic_scope {
                       match scope_res.dynamic_anchors.get(decoded_frag) {
-                        Some((dyn_schema, dyn_ptr)) => {
+                        Some((dyn_schema, dyn_ptr_node)) => {
                           target_res = scope_res
                           target_schema = dyn_schema
-                          target_ptr = dyn_ptr
+                          target_ptr = dyn_ptr_node.to_pointer_string()
                           target_in_schema = true
                           break
                         }
@@ -2300,7 +2305,11 @@ fn Draft202012Validator::eval_schema_object(
   if vocab.format_assertion {
     match (val, obj.get("format")) {
       (String(s), Some(String(fmt_name))) =>
-        if !validate_format_value(fmt_name, s) {
+        if !validate_format_value_with_policy(
+            fmt_name,
+            s,
+            vocab.format_assertion_required,
+          ) {
           all_valid = false
           errors.push({
             instance_path,

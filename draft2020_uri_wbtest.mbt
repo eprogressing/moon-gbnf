@@ -19,6 +19,7 @@ fn SchemaRegistry::resolve_ref(
         canonical_uri: norm_base,
         schema: Json::object(Map([])),
         dialect_schema_uri: None,
+        embedded_children: Map([]),
         anchors: Map([]),
         dynamic_anchors: Map([]),
       }

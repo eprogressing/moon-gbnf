@@ -1,8 +1,13 @@
 // Copyright 2026 eprogressing
 //
-// Licensed under the Apache License, Version 2.0 (see LICENSE and NOTICE).
+// Original MoonBit lookup code is licensed under the Apache License, Version 2.0
+// (see LICENSE and NOTICE).
 //
-// Generated Unicode 16.0.0 property range tables (ECMAScript RegExp `u` mode).
+// Derived Unicode Character Database (UCD) 16.0.0 property range tables
+// (https://www.unicode.org/Public/16.0.0/ucd/) are distributed under the
+// Unicode License v3 (Copyright © 1991-2026 Unicode, Inc.; see
+// licenses/LICENSE-unicode-v3.txt and THIRD_PARTY_LICENSES.md).
+//
 // Each table stores sorted inclusive `[start, end]` pairs in a flat `FixedArray[Int32]`.
 
 ///|

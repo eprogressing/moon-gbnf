@@ -1393,8 +1393,31 @@ fn ecma_match_class_charged(
 }
 
 ///|
-fn ecma_clone_caps(caps : Array[(Int32, Int32)?]) -> Array[(Int32, Int32)?] {
-  let out : Array[(Int32, Int32)?] = []
+fn ecma_charge_caps_work(
+  len : Int32,
+  steps : Ref[Int32],
+  budget_exceeded : Ref[Bool],
+) -> Unit {
+  if len > 0 {
+    let cost = (len + 7) / 8
+    steps.val += cost
+    if steps.val > ecma_max_steps {
+      budget_exceeded.val = true
+    }
+  }
+}
+
+///|
+fn ecma_clone_caps_charged(
+  caps : Array[(Int32, Int32)?],
+  steps : Ref[Int32],
+  budget_exceeded : Ref[Bool],
+) -> Array[(Int32, Int32)?] {
+  ecma_charge_caps_work(caps.length(), steps, budget_exceeded)
+  if budget_exceeded.val {
+    return []
+  }
+  let out : Array[(Int32, Int32)?] = Array(capacity=caps.length())
   for c in caps {
     out.push(c)
   }
@@ -1406,6 +1429,9 @@ fn ecma_restore_caps(
   dst : Array[(Int32, Int32)?],
   src : Array[(Int32, Int32)?],
 ) -> Unit {
+  if src.length() != dst.length() {
+    return
+  }
   for i = 0; i < dst.length(); i = i + 1 {
     dst[i] = src[i]
   }
@@ -1948,7 +1974,15 @@ fn ecma_match_repeat(
       Some(atoms) => {
         let stride = atoms.length()
         let has_caps = outer_gids.length() > 0
-        let saved = if has_caps { Some(ecma_clone_caps(caps)) } else { None }
+        let saved = if has_caps {
+          Some(ecma_clone_caps_charged(caps, steps, budget_exceeded))
+        } else {
+          None
+        }
+        if budget_exceeded.val {
+          live_frames.val -= 1
+          return false
+        }
         let try_k = fn(k : Int32) -> Bool {
           let end_pos = pos + dir * (k * stride)
           if has_caps {
@@ -2059,11 +2093,23 @@ fn ecma_match_repeat(
     if dir == 1 && unique_body {
       let has_inner_caps = g_lo <= g_hi
       let saved_caps = if has_inner_caps {
-        Some(ecma_clone_caps(caps))
+        Some(ecma_clone_caps_charged(caps, steps, budget_exceeded))
       } else {
         None
       }
-      let work_caps = if has_inner_caps { ecma_clone_caps(caps) } else { caps }
+      if budget_exceeded.val {
+        live_frames.val -= 1
+        return false
+      }
+      let work_caps = if has_inner_caps {
+        ecma_clone_caps_charged(caps, steps, budget_exceeded)
+      } else {
+        caps
+      }
+      if budget_exceeded.val {
+        live_frames.val -= 1
+        return false
+      }
       if !greedy {
         // Lazy quantifier: test `cont` incrementally at each `matched_k >= min_v`
         let mut cur_pos = pos
@@ -2139,7 +2185,11 @@ fn ecma_match_repeat(
       let positions : Array[Int32] = [pos]
       let cap_snaps : Array[Array[(Int32, Int32)?]] = []
       if has_inner_caps {
-        cap_snaps.push(ecma_clone_caps(caps))
+        cap_snaps.push(ecma_clone_caps_charged(caps, steps, budget_exceeded))
+        if budget_exceeded.val {
+          live_frames.val -= 1
+          return false
+        }
       }
       let mut cur_pos = pos
       let mut matched_k = 0
@@ -2187,7 +2237,17 @@ fn ecma_match_repeat(
         matched_k += 1
         positions.push(cur_pos)
         if has_inner_caps {
-          cap_snaps.push(ecma_clone_caps(work_caps))
+          cap_snaps.push(
+            ecma_clone_caps_charged(work_caps, steps, budget_exceeded),
+          )
+          if budget_exceeded.val {
+            match saved_caps {
+              Some(s) => ecma_restore_caps(caps, s)
+              None => ()
+            }
+            live_frames.val -= 1
+            return false
+          }
         }
       }
       if matched_k < min_v {
@@ -2247,7 +2307,14 @@ fn ecma_match_repeat(
     Some(m) => count < m
   }
   let try_more = fn() -> Bool {
-    let saved = if g_lo <= g_hi { Some(ecma_clone_caps(caps)) } else { None }
+    let saved = if g_lo <= g_hi {
+      Some(ecma_clone_caps_charged(caps, steps, budget_exceeded))
+    } else {
+      None
+    }
+    if budget_exceeded.val {
+      return false
+    }
     if g_lo <= g_hi {
       for g = g_lo; g <= g_hi; g = g + 1 {
         caps[g - 1] = None
@@ -2440,22 +2507,26 @@ fn ecma_match_node(
       )
     }
     EAlt(branches, _) => {
-      let saved = ecma_clone_caps(caps)
-      let mut matched_br = false
-      for br in branches {
-        if ecma_match_node(
-            br, text, pos, dir, caps, steps, budget_exceeded, live_frames, cont,
-          ) {
-          matched_br = true
-          break
-        }
-        if budget_exceeded.val {
+      let saved = ecma_clone_caps_charged(caps, steps, budget_exceeded)
+      if budget_exceeded.val {
+        false
+      } else {
+        let mut matched_br = false
+        for br in branches {
+          if ecma_match_node(
+              br, text, pos, dir, caps, steps, budget_exceeded, live_frames, cont,
+            ) {
+            matched_br = true
+            break
+          }
+          if budget_exceeded.val {
+            ecma_restore_caps(caps, saved)
+            break
+          }
           ecma_restore_caps(caps, saved)
-          break
         }
-        ecma_restore_caps(caps, saved)
+        matched_br
       }
-      matched_br
     }
     EGroup(gid, inner) =>
       if gid == 0 {
@@ -2497,72 +2568,80 @@ fn ecma_match_node(
         steps, budget_exceeded, live_frames, cont,
       )
     ELookahead(positive, sub) => {
-      let saved = ecma_clone_caps(caps)
-      let matched = ecma_match_node(
-        sub,
-        text,
-        pos,
-        1,
-        caps,
-        steps,
-        budget_exceeded,
-        live_frames,
-        fn(_, _) { true },
-      )
+      let saved = ecma_clone_caps_charged(caps, steps, budget_exceeded)
       if budget_exceeded.val {
-        ecma_restore_caps(caps, saved)
         false
-      } else if positive {
-        if !matched {
-          ecma_restore_caps(caps, saved)
-          false
-        } else if cont(pos, caps) {
-          true
-        } else {
-          ecma_restore_caps(caps, saved)
-          false
-        }
       } else {
-        ecma_restore_caps(caps, saved)
-        if matched {
+        let matched = ecma_match_node(
+          sub,
+          text,
+          pos,
+          1,
+          caps,
+          steps,
+          budget_exceeded,
+          live_frames,
+          fn(_, _) { true },
+        )
+        if budget_exceeded.val {
+          ecma_restore_caps(caps, saved)
           false
+        } else if positive {
+          if !matched {
+            ecma_restore_caps(caps, saved)
+            false
+          } else if cont(pos, caps) {
+            true
+          } else {
+            ecma_restore_caps(caps, saved)
+            false
+          }
         } else {
-          cont(pos, caps)
+          ecma_restore_caps(caps, saved)
+          if matched {
+            false
+          } else {
+            cont(pos, caps)
+          }
         }
       }
     }
     ELookbehind(positive, sub) => {
-      let saved = ecma_clone_caps(caps)
-      let matched = ecma_match_node(
-        sub,
-        text,
-        pos,
-        -1,
-        caps,
-        steps,
-        budget_exceeded,
-        live_frames,
-        fn(_, _) { true },
-      )
+      let saved = ecma_clone_caps_charged(caps, steps, budget_exceeded)
       if budget_exceeded.val {
-        ecma_restore_caps(caps, saved)
         false
-      } else if positive {
-        if !matched {
-          ecma_restore_caps(caps, saved)
-          false
-        } else if cont(pos, caps) {
-          true
-        } else {
-          ecma_restore_caps(caps, saved)
-          false
-        }
       } else {
-        ecma_restore_caps(caps, saved)
-        if matched {
+        let matched = ecma_match_node(
+          sub,
+          text,
+          pos,
+          -1,
+          caps,
+          steps,
+          budget_exceeded,
+          live_frames,
+          fn(_, _) { true },
+        )
+        if budget_exceeded.val {
+          ecma_restore_caps(caps, saved)
           false
+        } else if positive {
+          if !matched {
+            ecma_restore_caps(caps, saved)
+            false
+          } else if cont(pos, caps) {
+            true
+          } else {
+            ecma_restore_caps(caps, saved)
+            false
+          }
         } else {
-          cont(pos, caps)
+          ecma_restore_caps(caps, saved)
+          if matched {
+            false
+          } else {
+            cont(pos, caps)
+          }
         }
       }
     }
@@ -2663,8 +2742,21 @@ fn ecma_regex_eval_compiled_chars_budgeted(
   let steps : Ref[Int32] = { val: offset, }
   let budget_exceeded : Ref[Bool] = { val: false, }
   let live_frames : Ref[Int32] = { val: 0, }
+  // Allocate and charge capture storage ONCE across all start positions;
+  // every failing `ecma_match_node` call restores all mutated capture slots.
+  ecma_charge_caps_work(compiled.num_groups, steps, budget_exceeded)
+  if budget_exceeded.val {
+    let raw_used = steps.val - offset
+    let used = if raw_used > cap { cap } else { raw_used }
+    return (
+      EcmaBudgetExceeded(
+        "regex evaluation step/depth limit exceeded for pattern '\{pattern}'",
+      ),
+      used,
+    )
+  }
+  let caps : Array[(Int32, Int32)?] = Array::make(compiled.num_groups, None)
   for start = 0; start <= max_start; start = start + 1 {
-    let caps : Array[(Int32, Int32)?] = Array::make(compiled.num_groups, None)
     if ecma_match_node(
         compiled.root,
         chars,

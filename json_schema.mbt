@@ -2102,13 +2102,23 @@ fn validate_schema_object_shape_depth(
   match m.get("dependentRequired") {
     Some(Object(dep_map)) => {
       let mut first_err : SchemaError? = None
-      dep_map.each(fn(_, dep_val) {
+      dep_map.each(fn(dep_k, dep_val) {
         if first_err is None {
           match dep_val {
-            Array(arr) =>
+            Array(arr) => {
+              let seen_dep : Map[String, Bool] = Map([])
               for item in arr {
                 match item {
-                  String(_) => ()
+                  String(dk) =>
+                    if seen_dep.contains(dk) {
+                      first_err = Some(
+                        UnsupportedSchema(
+                          "'dependentRequired.\{dep_k}' contains duplicate key '\{dk}'",
+                        ),
+                      )
+                    } else {
+                      seen_dep[dk] = true
+                    }
                   _ =>
                     first_err = Some(
                       UnsupportedSchema(
@@ -2117,6 +2127,7 @@ fn validate_schema_object_shape_depth(
                     )
                 }
               }
+            }
             _ =>
               first_err = Some(
                 UnsupportedSchema(
@@ -2178,11 +2189,43 @@ fn validate_schema_object_shape_depth(
     None | Some(String(_)) => ()
     Some(_) => return Err(InvalidRef("$ref must be a string"))
   }
-  for kw in ["$dynamicRef", "$id", "$anchor", "$dynamicAnchor"] {
+  for
+    kw in [
+      "$dynamicRef", "$id", "$schema", "contentMediaType", "contentEncoding",
+    ] {
     match m.get(kw) {
       None | Some(String(_)) => ()
       Some(_) => return Err(UnsupportedSchema("'\{kw}' must be a string"))
     }
+  }
+  for kw in ["$anchor", "$dynamicAnchor"] {
+    match m.get(kw) {
+      None => ()
+      Some(String(a)) =>
+        if !is_valid_anchor_name(a) {
+          return Err(
+            UnsupportedSchema("'\{kw}' value '\{a}' is not a valid anchor name"),
+          )
+        }
+      Some(_) => return Err(UnsupportedSchema("'\{kw}' must be a string"))
+    }
+  }
+  match m.get("$vocabulary") {
+    None => ()
+    Some(Object(vm)) => {
+      let mut bad_vocab = false
+      vm.each(fn(_, v) {
+        match v {
+          True | False => ()
+          _ => bad_vocab = true
+        }
+      })
+      if bad_vocab {
+        return Err(UnsupportedSchema("'$vocabulary' values must be booleans"))
+      }
+    }
+    Some(_) =>
+      return Err(UnsupportedSchema("'$vocabulary' must be a JSON object"))
   }
   for
     kw in [
@@ -2346,12 +2389,20 @@ fn parse_type_mask(val : Json) -> Result[Int32, SchemaError] {
         return Err(UnsupportedSchema("type array cannot be empty"))
       }
       let mut mask : Int32 = 0
+      let seen_types : Map[String, Bool] = Map([])
       for item in arr {
         match item {
           String(t) =>
-            match type_name_mask(t) {
-              Ok(b) => mask = mask | b
-              Err(e) => return Err(e)
+            if seen_types.contains(t) {
+              return Err(
+                UnsupportedSchema("type array contains duplicate type '\{t}'"),
+              )
+            } else {
+              seen_types[t] = true
+              match type_name_mask(t) {
+                Ok(b) => mask = mask | b
+                Err(e) => return Err(e)
+              }
             }
           _ =>
             return Err(
@@ -4262,6 +4313,15 @@ fn compile_json_schema_with_gbnf(
   let doc = match parse_json_exact(schema_str) {
     Ok(d) => d
     Err(e) => return Err(InvalidJson(e))
+  }
+  // Strict Fail-Closed (Draft 2020-12 Core §8.2.1): embedded `$id` subschemas establish
+  // independent base URIs / `$defs` scopes that require resource-aware Layer 2 `SchemaDecoder`.
+  if schema_has_embedded_id(doc, true) {
+    return Err(
+      UnsupportedSchema(
+        "embedded $id resource boundaries are unsupported in Layer 1 pure GBNF (use SchemaDecoder)",
+      ),
+    )
   }
   let compiler = SchemaCompiler::new(doc)
   let root_expr = match compiler.compile_node(doc, "root-body") {

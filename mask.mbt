@@ -9,6 +9,9 @@ let cache_dead : Int32 = -1
 let cache_overflow : Int32 = -3
 
 ///|
+let cache_stack_overflow : Int32 = -4
+
+///|
 let max_cached_states : Int32 = 1024
 
 ///|
@@ -50,7 +53,6 @@ priv struct VocabStepCache {
   states : Array[CachedState]
   state_ids : Map[StateKey, Int32]
   scratch : ExpandScratch
-  mut saw_stack_overflow : Bool
 }
 
 ///|
@@ -76,13 +78,7 @@ fn VocabStepCache::new(
     hash: hash_stack_list(initial_stacks),
   }
   state_ids[init_key] = 0
-  {
-    grammar,
-    states,
-    state_ids,
-    scratch: ExpandScratch::new(),
-    saw_stack_overflow: false,
-  }
+  { grammar, states, state_ids, scratch: ExpandScratch::new(), }
 }
 
 ///|
@@ -143,11 +139,12 @@ fn VocabStepCache::step(
         cp,
         self.scratch,
       )
-      if self.scratch.overflowed {
-        self.saw_stack_overflow = true
-      }
       let res = if next_stacks.length() == 0 {
-        cache_dead
+        if self.scratch.overflowed {
+          cache_stack_overflow
+        } else {
+          cache_dead
+        }
       } else {
         self.intern_state(next_stacks)
       }
@@ -179,11 +176,12 @@ fn VocabStepCache::step(
             cp,
             self.scratch,
           )
-          if self.scratch.overflowed {
-            self.saw_stack_overflow = true
-          }
           let res = if next_stacks.length() == 0 {
-            cache_dead
+            if self.scratch.overflowed {
+              cache_stack_overflow
+            } else {
+              cache_dead
+            }
           } else {
             self.intern_state(next_stacks)
           }
@@ -208,11 +206,12 @@ fn VocabStepCache::step(
       cp,
       self.scratch,
     )
-    if self.scratch.overflowed {
-      self.saw_stack_overflow = true
-    }
     if next_stacks.length() == 0 {
-      cache_dead
+      if self.scratch.overflowed {
+        cache_stack_overflow
+      } else {
+        cache_dead
+      }
     } else {
       self.intern_state(next_stacks)
     }
@@ -236,42 +235,52 @@ fn VocabStepCache::step(
 }
 
 ///|
-fn step_stacks_direct(
+
+///|
+/// Per-token transition outcome distinguishing normal accept/reject from active-stack overflow.
+priv enum TokenStepResult {
+  TokAllowed
+  TokRejected
+  TokStackOverflow
+}
+
+///|
+fn step_stacks_direct_checked(
   grammar : CompiledGrammar,
   start : Array[Array[StackFrame]],
   tok : String,
   from_cu : Int32,
   scratch : ExpandScratch,
-) -> Bool {
+) -> TokenStepResult {
+  scratch.overflowed = false
   match step_str_stacks(grammar, start, tok, from_cu~, scratch~) {
-    Some(_) => true
-    None => false
+    Some(_) => TokAllowed
+    None => if scratch.overflowed { TokStackOverflow } else { TokRejected }
   }
 }
 
 ///|
-fn VocabStepCache::step_token(
+fn VocabStepCache::step_token_checked(
   self : VocabStepCache,
   tok : String,
   cp0 : Int32,
   next_idx : Int32,
-) -> Bool {
+) -> TokenStepResult {
   let next0 = self.step(0, cp0)
   if next0 == cache_dead {
-    return false
+    return TokRejected
+  }
+  if next0 == cache_stack_overflow {
+    return TokStackOverflow
   }
   if next0 == cache_overflow {
-    let ok = step_stacks_direct(
+    return step_stacks_direct_checked(
       self.grammar,
       self.states[0].stacks,
       tok,
       0,
       self.scratch,
     )
-    if self.scratch.overflowed {
-      self.saw_stack_overflow = true
-    }
-    return ok
   }
   let mut state_id = next0
   let mut idx = next_idx
@@ -280,25 +289,24 @@ fn VocabStepCache::step_token(
     let (cp, adv_idx) = decode_cp_at(tok, idx, len)
     let next_id = self.step(state_id, cp)
     if next_id == cache_dead {
-      return false
+      return TokRejected
+    }
+    if next_id == cache_stack_overflow {
+      return TokStackOverflow
     }
     if next_id == cache_overflow {
-      let ok = step_stacks_direct(
+      return step_stacks_direct_checked(
         self.grammar,
         self.states[state_id].stacks,
         tok,
         idx,
         self.scratch,
       )
-      if self.scratch.overflowed {
-        self.saw_stack_overflow = true
-      }
-      return ok
     }
     state_id = next_id
     idx = adv_idx
   }
-  true
+  TokAllowed
 }
 
 ///|
@@ -326,6 +334,7 @@ pub fn GrammarState::can_accept_codepoint(
   self : GrammarState,
   cp : Int32,
 ) -> Bool {
+  self.scratch.overflowed = false
   if cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
     return false
   }
@@ -345,6 +354,7 @@ pub fn GrammarState::can_accept_codepoint(
 ///|
 /// Non-mutating check whether a multi-character token string is legally accepted next.
 pub fn GrammarState::can_accept_str(self : GrammarState, s : String) -> Bool {
+  self.scratch.overflowed = false
   let len = s.length()
   if len == 0 {
     return true
@@ -360,35 +370,22 @@ pub fn GrammarState::can_accept_str(self : GrammarState, s : String) -> Bool {
 }
 
 ///|
-fn is_vocab_token_allowed(
+fn eval_vocab_token_checked(
   state : GrammarState,
   tok : String,
   first_allowed : Array[CharRange],
   ascii_ok : FixedArray[Bool],
   cache_ref : Ref[VocabStepCache?],
-) -> Bool {
+) -> TokenStepResult {
   let len = tok.length()
   if len == 0 {
-    return false
+    return TokRejected
   }
   let cu0 = tok[0]
   let u0 = cu0.to_int()
   if u0 < 128 {
     if !ascii_ok[u0] {
-      return false
-    }
-    if len == 1 {
-      // Verify bounded stack expansion via cached first-char transition so single-char
-      // tokens never disagree with `accept_str` near `max_active_stacks`.
-      let cache = match cache_ref.val {
-        Some(c) => c
-        None => {
-          let c = VocabStepCache::new(state.grammar, state.stacks)
-          cache_ref.val = Some(c)
-          c
-        }
-      }
-      return cache.step(0, u0) != cache_dead
+      return TokRejected
     }
     let cache = match cache_ref.val {
       Some(c) => c
@@ -398,11 +395,21 @@ fn is_vocab_token_allowed(
         c
       }
     }
-    return cache.step_token(tok, u0, 1)
+    if len == 1 {
+      let next_id = cache.step(0, u0)
+      return if next_id == cache_dead {
+        TokRejected
+      } else if next_id == cache_stack_overflow {
+        TokStackOverflow
+      } else {
+        TokAllowed
+      }
+    }
+    return cache.step_token_checked(tok, u0, 1)
   }
   let (cp0, next_idx) = decode_cp_at(tok, 0, len)
   if !fast_ranges_contains(first_allowed, cp0) {
-    return false
+    return TokRejected
   }
   let cache = match cache_ref.val {
     Some(c) => c
@@ -413,44 +420,53 @@ fn is_vocab_token_allowed(
     }
   }
   if next_idx >= len {
-    return cache.step(0, cp0) != cache_dead
+    let next_id = cache.step(0, cp0)
+    return if next_id == cache_dead {
+      TokRejected
+    } else if next_id == cache_stack_overflow {
+      TokStackOverflow
+    } else {
+      TokAllowed
+    }
   }
-  cache.step_token(tok, cp0, next_idx)
+  cache.step_token_checked(tok, cp0, next_idx)
 }
 
 ///|
-/// Package-internal `mask_vocab` variant returning `(mask, saw_stack_overflow)` so
-/// `SchemaDecoder` can transparently fall back to Layer 2 if a Layer 1 grammar ever
-/// hits `max_active_stacks` on a speculative vocabulary probe.
+/// Package-internal `mask_vocab` variant returning `(mask, overflowed_ids)` so
+/// `SchemaDecoder` can transparently fall back to Layer 2 per-token ONLY for tokens
+/// that actually exceeded `max_active_stacks` (never altering unrelated token decisions).
 fn GrammarState::mask_vocab_checked(
   self : GrammarState,
   vocab : Array[String],
   eos_token_id~ : Int32 = -1,
-) -> (Array[Bool], Bool) {
+) -> (Array[Bool], Array[Int32]) {
   let first_allowed = self.ensure_allowed_ranges()
   let ascii_ok = self.ensure_ascii_bitmap()
   let complete = self.is_complete()
   let n = vocab.length()
   let mask = Array::make(n, false)
+  let overflowed_ids : Array[Int32] = []
   let cache_ref : Ref[VocabStepCache?] = { val: None, }
   for id = 0; id < n; id = id + 1 {
     if id == eos_token_id {
       mask[id] = complete
-    } else if is_vocab_token_allowed(
-        self,
-        vocab[id],
-        first_allowed,
-        ascii_ok,
-        cache_ref,
-      ) {
-      mask[id] = true
+    } else {
+      match
+        eval_vocab_token_checked(
+          self,
+          vocab[id],
+          first_allowed,
+          ascii_ok,
+          cache_ref,
+        ) {
+        TokAllowed => mask[id] = true
+        TokRejected => ()
+        TokStackOverflow => overflowed_ids.push(id)
+      }
     }
   }
-  let saw_overflow = match cache_ref.val {
-    Some(c) => c.saw_stack_overflow
-    None => false
-  }
-  (mask, saw_overflow)
+  (mask, overflowed_ids)
 }
 
 ///|
@@ -471,24 +487,10 @@ pub fn GrammarState::allowed_token_ids(
   vocab : Array[String],
   eos_token_id~ : Int32 = -1,
 ) -> Array[Int32] {
-  let first_allowed = self.ensure_allowed_ranges()
-  let ascii_ok = self.ensure_ascii_bitmap()
-  let complete = self.is_complete()
-  let n = vocab.length()
+  let mask = self.mask_vocab(vocab, eos_token_id~)
   let ids : Array[Int32] = []
-  let cache_ref : Ref[VocabStepCache?] = { val: None, }
-  for id = 0; id < n; id = id + 1 {
-    if id == eos_token_id {
-      if complete {
-        ids.push(id)
-      }
-    } else if is_vocab_token_allowed(
-        self,
-        vocab[id],
-        first_allowed,
-        ascii_ok,
-        cache_ref,
-      ) {
+  for id = 0; id < mask.length(); id = id + 1 {
+    if mask[id] {
       ids.push(id)
     }
   }

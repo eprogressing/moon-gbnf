@@ -507,6 +507,7 @@ fn step_stacks_with(
   cp : Int32,
   scratch : ExpandScratch,
 ) -> Array[Array[StackFrame]] {
+  scratch.overflowed = false
   let len = stacks.length()
   if len == 0 {
     return []
@@ -904,14 +905,22 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
 ) -> Bool {
   let max_global_steps : Int32 = 32_768
   // Pass A: Deep greedy trace along the #1 highest-overlap non-whitespace literal.
+  // Allow narrow lockstep corridors (`g_stacks.length() <= 16`, e.g., long shared object keys)
+  // to walk up to 2,048 characters cheaply, while bounding wide-frontier walks at 256 steps.
   let greedy_visited : Map[Int32, Bool] = Map([])
   greedy_visited[hash_stack_list(start_stacks)] = true
   let mut g_stacks = start_stacks
-  let mut g_steps : Int32 = 0
-  let max_greedy_depth : Int32 = 256
+  let mut wide_steps : Int32 = 0
+  let max_lockstep_depth : Int32 = 2048
+  let max_wide_depth : Int32 = 256
   for d = 0
-      d < max_greedy_depth && global_steps.val < max_global_steps
+      d < max_lockstep_depth &&
+     wide_steps < max_wide_depth &&
+     global_steps.val < max_global_steps
       d = d + 1 {
+    if g_stacks.length() > 16 {
+      wide_steps += 1
+    }
     let mut cands = top_overlapping_codepoints(self, g_stacks, 1)
     if cands.length() == 0 {
       cands = top_overlapping_codepoints(self, g_stacks, 1, min_overlap=1)
@@ -920,7 +929,6 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
       break
     }
     global_steps.val += 1
-    g_steps += 1
     let next_stacks = step_stacks_with(self, g_stacks, cands[0], scratch)
     if scratch.overflowed || next_stacks.length() > safe_cap {
       return true
@@ -939,7 +947,7 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
       break
     }
     if next_stacks.length() > 64 &&
-      g_steps >= 72 &&
+      wide_steps >= 72 &&
       next_stacks.length() <= g_stacks.length() {
       break
     }
