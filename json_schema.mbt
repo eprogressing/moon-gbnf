@@ -1910,13 +1910,14 @@ fn SchemaCompiler::flatten_allof(
 
 ///|
 /// Recursively validate JSON Schema keyword value shapes and nested subschema
-/// positions (bounded by `max_schema_depth`) so malformed keyword values or nested
-/// subschemas (e.g. `{"minimum": "x"}`, `{"items": 42}`, `{"anyOf": [42]}`,
-/// `{"properties": {"x": 42}}`, `{"type": "string", "pattern": "["}`) are always
-/// diagnosed even when paired with `false` under `maxItems: 0`.
+/// positions (bounded by `max_schema_compile_depth` and `work_steps`) so malformed
+/// keyword values or nested subschemas are always diagnosed even when paired with
+/// `false` under `maxItems: 0`, without rejecting valid Layer 2 regexes in unused
+/// `$defs` or exceeding compilation step budgets.
 fn validate_schema_node_shape(
   node : Json,
   depth : Int32,
+  work_steps : Ref[Int32],
 ) -> Result[Unit, SchemaError] {
   if depth > max_schema_compile_depth {
     return Err(
@@ -1925,9 +1926,17 @@ fn validate_schema_node_shape(
       ),
     )
   }
+  work_steps.val += 1
+  if work_steps.val > max_schema_compile_steps {
+    return Err(
+      UnsupportedSchema(
+        "schema compilation exceeds maximum complexity step budget (\{max_schema_compile_steps})",
+      ),
+    )
+  }
   match node {
     True | False => Ok(())
-    Object(m) => validate_schema_object_shape_depth(m, depth)
+    Object(m) => validate_schema_object_shape_depth(m, depth, work_steps)
     _ =>
       Err(
         UnsupportedSchema("JSON Schema node must be a JSON object or boolean"),
@@ -1939,11 +1948,20 @@ fn validate_schema_node_shape(
 fn validate_schema_object_shape_depth(
   m : Map[String, Json],
   depth : Int32,
+  work_steps : Ref[Int32],
 ) -> Result[Unit, SchemaError] {
   if depth > max_schema_compile_depth {
     return Err(
       UnsupportedSchema(
         "schema nesting exceeds maximum compilation depth (\{max_schema_compile_depth})",
+      ),
+    )
+  }
+  work_steps.val += 1
+  if work_steps.val > max_schema_compile_steps {
+    return Err(
+      UnsupportedSchema(
+        "schema compilation exceeds maximum complexity step budget (\{max_schema_compile_steps})",
       ),
     )
   }
@@ -1966,7 +1984,7 @@ fn validate_schema_object_shape_depth(
   match m.get("allOf") {
     Some(Array(vals)) =>
       for sub in vals {
-        match validate_schema_node_shape(sub, depth + 1) {
+        match validate_schema_node_shape(sub, depth + 1, work_steps) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -1981,7 +1999,7 @@ fn validate_schema_object_shape_depth(
           return Err(UnsupportedSchema("\{kw} cannot be empty"))
         }
         for sub in vals {
-          match validate_schema_node_shape(sub, depth + 1) {
+          match validate_schema_node_shape(sub, depth + 1, work_steps) {
             Ok(_) => ()
             Err(e) => return Err(e)
           }
@@ -1994,7 +2012,7 @@ fn validate_schema_object_shape_depth(
   match m.get("prefixItems") {
     Some(Array(vals)) =>
       for sub in vals {
-        match validate_schema_node_shape(sub, depth + 1) {
+        match validate_schema_node_shape(sub, depth + 1, work_steps) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -2009,7 +2027,7 @@ fn validate_schema_object_shape_depth(
     ] {
     match m.get(kw) {
       Some(sub) =>
-        match validate_schema_node_shape(sub, depth + 1) {
+        match validate_schema_node_shape(sub, depth + 1, work_steps) {
           Ok(_) => ()
           Err(e) => return Err(e)
         }
@@ -2025,12 +2043,22 @@ fn validate_schema_object_shape_depth(
         let mut first_err : SchemaError? = None
         submap.each(fn(k, sub) {
           if first_err is None {
-            if kw == "patternProperties" && !ecma_regex_is_valid(k) {
-              first_err = Some(
-                UnsupportedSchema("invalid patternProperties regex '\{k}'"),
-              )
-            } else {
-              match validate_schema_node_shape(sub, depth + 1) {
+            if kw == "patternProperties" {
+              work_steps.val += 1 + k.length() / 16
+              if work_steps.val > max_schema_compile_steps {
+                first_err = Some(
+                  UnsupportedSchema(
+                    "schema compilation exceeds maximum complexity step budget (\{max_schema_compile_steps})",
+                  ),
+                )
+              } else if !ecma_regex_is_valid(k) {
+                first_err = Some(
+                  UnsupportedSchema("invalid patternProperties regex '\{k}'"),
+                )
+              }
+            }
+            if first_err is None {
+              match validate_schema_node_shape(sub, depth + 1, work_steps) {
                 Ok(_) => ()
                 Err(e) => first_err = Some(e)
               }
@@ -2114,14 +2142,19 @@ fn validate_schema_object_shape_depth(
   }
   match m.get("pattern") {
     None => ()
-    Some(String(pat)) =>
-      match regex_to_expr(pat, json_string=true) {
-        Ok(_) => ()
-        Err(e) =>
-          return Err(
-            UnsupportedSchema("invalid/unsupported pattern '\{pat}': \{e}"),
-          )
+    Some(String(pat)) => {
+      work_steps.val += 1 + pat.length() / 16
+      if work_steps.val > max_schema_compile_steps {
+        return Err(
+          UnsupportedSchema(
+            "schema compilation exceeds maximum complexity step budget (\{max_schema_compile_steps})",
+          ),
+        )
       }
+      if !ecma_regex_is_valid(pat) {
+        return Err(UnsupportedSchema("invalid regex pattern '\{pat}'"))
+      }
+    }
     Some(_) => return Err(UnsupportedSchema("'pattern' must be a string"))
   }
   match m.get("format") {
@@ -2148,8 +2181,9 @@ fn validate_schema_object_shape_depth(
 ///|
 fn validate_schema_object_shape(
   m : Map[String, Json],
+  work_steps : Ref[Int32],
 ) -> Result[Unit, SchemaError] {
-  validate_schema_object_shape_depth(m, 0)
+  validate_schema_object_shape_depth(m, 0, work_steps)
 }
 
 ///|
@@ -2171,7 +2205,7 @@ fn SchemaCompiler::flatten_allof_inner(
         Ok(_) => ()
         Err(e) => return Err(e)
       }
-      match validate_schema_object_shape(m) {
+      match validate_schema_object_shape(m, self.work_steps) {
         Ok(_) => ()
         Err(e) => return Err(e)
       }

@@ -6,6 +6,18 @@ fn parse_test_json(s : String) -> Json {
 }
 
 ///|
+fn SchemaRegistry::resolve_ref(
+  self : SchemaRegistry,
+  base_uri : String,
+  ref_str : String,
+) -> (SchemaResource, Json, String, Bool)? {
+  match self.resolve_ref_checked(base_uri, ref_str) {
+    Some((res, sub, ptr, is_dyn, _)) => Some((res, sub, ptr, is_dyn))
+    None => None
+  }
+}
+
+///|
 test "split_uri_fragment and strip_empty_fragment" {
   assert_eq(
     split_uri_fragment("https://example.com/a"),

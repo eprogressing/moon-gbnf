@@ -1979,3 +1979,154 @@ test "adversarial R11: immutable canonical enum_cache isolation, deterministic c
     )
   }
 }
+
+///|
+test "adversarial R12: non-schema $ref/$id & duplicate $id isolation, witness-based Layer 1 peak with zero benign false rejections, resolve_must_hold regex budget, budgeted shape check" {
+  // 1. R12-P0-01 (Gemini & Codex): Valid Draft 2020-12 non-schema $ref carrying root $id
+  let s_nonschema_id =
+    #|{"$id":"https://example.com/root","default":{"$id":"https://example.com/root","enum":[100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115]},"enum":[{"x":0},0,1,2,3,4,5,6,7,8,9,10,11,12,13,14],"properties":{"x":{"$ref":"#/default"}}}
+  let v_ns1 = @moon-gbnf.Draft202012Validator::new(s_nonschema_id).unwrap()
+  assert_false(v_ns1.is_valid("{\"x\":0}"))
+  let d_ns1 = @moon-gbnf.SchemaDecoder::new(s_nonschema_id).unwrap()
+  assert_false(d_ns1.matches("{\"x\":0}"))
+  assert_false(d_ns1.accept_str("{\"x\":0}"))
+  assert_false(d_ns1.is_complete())
+
+  // Bidirectional false-accept / false-reject non-schema $ref with `not`
+  let s_nonschema_not =
+    #|{"$id":"https://example.com/root","default":{"$id":"https://example.com/root","not":{"enum":[100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115]}},"not":{"enum":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]},"properties":{"x":{"$ref":"#/default"}}}
+  let v_ns2 = @moon-gbnf.Draft202012Validator::new(s_nonschema_not).unwrap()
+  assert_false(v_ns2.is_valid("{\"x\":100}"))
+  assert_true(v_ns2.is_valid("{\"x\":0}"))
+  let d_ns2 = @moon-gbnf.SchemaDecoder::new(s_nonschema_not).unwrap()
+  assert_false(d_ns2.matches("{\"x\":100}"))
+  assert_true(d_ns2.matches("{\"x\":0}"))
+
+  // Duplicate sibling $id, duplicate allOf $id, duplicate $defs / legacy additionalItems / dependencies $id, and nested empty $id:""
+  let s_dup_sib =
+    #|{"$id":"https://example.com/root","type":"object","properties":{"a":{"$id":"https://example.com/dup","enum":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]},"b":{"$id":"https://example.com/dup","enum":[100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115]}}}
+  let v_ds = @moon-gbnf.Draft202012Validator::new(s_dup_sib).unwrap()
+  assert_false(v_ds.is_valid("{\"a\":0,\"b\":0}"))
+  assert_true(v_ds.is_valid("{\"a\":0,\"b\":100}"))
+  let d_ds = @moon-gbnf.SchemaDecoder::new(s_dup_sib).unwrap()
+  assert_false(d_ds.matches("{\"a\":0,\"b\":0}"))
+  assert_true(d_ds.matches("{\"a\":0,\"b\":100}"))
+
+  let s_dup_allof =
+    #|{"allOf":[{"$id":"https://example.com/s","enum":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]},{"$id":"https://example.com/s","enum":[16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]}]}
+  let d_da = @moon-gbnf.SchemaDecoder::new(s_dup_allof).unwrap()
+  assert_false(d_da.matches("0"))
+  assert_false(d_da.matches("16"))
+
+  for
+    kw_frag in [
+      "\"$defs\":{\"a\":{\"$id\":\"https://example.org/root\",\"enum\":[16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]}}",
+      "\"additionalItems\":{\"$id\":\"https://example.org/root\",\"enum\":[16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]}",
+      "\"dependencies\":{\"x\":{\"$id\":\"https://example.org/root\",\"enum\":[16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31]}}",
+    ] {
+    let s_rootdup = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$id\":\"https://example.org/root\",\"enum\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],\{kw_frag}}"
+    let v_rd = @moon-gbnf.Draft202012Validator::new(s_rootdup).unwrap()
+    assert_true(v_rd.is_valid("0"))
+    assert_false(v_rd.is_valid("16"))
+    let d_rd = @moon-gbnf.SchemaDecoder::new(s_rootdup).unwrap()
+    assert_true(d_rd.matches("0"))
+    assert_false(d_rd.matches("16"))
+  }
+
+  let s_empty_id =
+    #|{"type":"object","not":{"enum":[{"x":0},1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]},"properties":{"x":{"$id":"","not":{"enum":[100,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115]}}}}
+  let d_eid = @moon-gbnf.SchemaDecoder::new(s_empty_id).unwrap()
+  assert_false(d_eid.matches("{\"x\":0}"))
+
+  // 2. R12-P1-01 (Gemini & Codex): Zero false rejections on benign Layer 1 schemas
+  let opt16 = StringBuilder()
+  opt16.write_string("{\"type\":\"object\",\"properties\":{")
+  for i = 0; i < 16; i = i + 1 {
+    if i > 0 {
+      opt16.write_char(',')
+    }
+    opt16.write_string("\"p\{i}\":{\"type\":\"integer\"}")
+  }
+  opt16.write_string("},\"additionalProperties\":false}")
+  let cg_opt16 = @moon-gbnf.compile_json_schema(opt16.to_string()).unwrap()
+  assert_true(cg_opt16.matches("{}"))
+  assert_true(cg_opt16.matches("{\"p0\":1,\"p15\":2}"))
+
+  let e2048 = StringBuilder()
+  e2048.write_char('[')
+  for i = 0; i < 2048; i = i + 1 {
+    if i > 0 {
+      e2048.write_char(',')
+    }
+    e2048.write_string("\{i}")
+  }
+  e2048.write_char(']')
+  let s_two_opt_enum = "{\"type\":\"object\",\"properties\":{\"a\":{\"enum\":\{e2048.to_string()}},\"b\":{\"enum\":\{e2048.to_string()}}},\"additionalProperties\":false}"
+  let cg_2e = @moon-gbnf.compile_json_schema(s_two_opt_enum).unwrap()
+  assert_true(cg_2e.matches("{\"a\":0,\"b\":2047}"))
+
+  let s_rec_union =
+    #|{"$defs":{"expr":{"anyOf":[{"type":"object","properties":{"op":{"const":"neg"},"arg":{"$ref":"#/$defs/expr"}},"required":["op","arg"],"additionalProperties":false},{"type":"object","properties":{"op":{"const":"not"},"arg":{"$ref":"#/$defs/expr"}},"required":["op","arg"],"additionalProperties":false},{"type":"integer"}]}},"$ref":"#/$defs/expr"}
+  let cg_ru = @moon-gbnf.compile_json_schema(s_rec_union).unwrap()
+  assert_true(
+    cg_ru.matches("{\"op\":\"neg\",\"arg\":{\"op\":\"not\",\"arg\":7}}"),
+  )
+
+  // Adversarial ambiguous string patterns still cleanly route to Layer 2
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"string\",\"pattern\":\"^(?:a{1,65}?){65}$\"}",
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 3. R12-P1-02 (Gemini): resolve_must_hold charges patternProperties regex against max_layer2_prune_steps
+  let s_pp_thrash =
+    #|{"type":"object","patternProperties":{"^(a+)+b$":{"type":"array","items":{"type":"integer"}}}}
+  let thrash = StringBuilder()
+  thrash.write_char('{')
+  for i = 0; i < 260; i = i + 1 {
+    thrash.write_string("\"k\{i}\":1,")
+  }
+  for i = 0; i < 4; i = i + 1 {
+    thrash.write_string("\"aaaaaaaaaaaaaa\{i}\":1,")
+  }
+  thrash.write_string("\"aaaaaaaaaaaaaaaaaaaa\":[")
+  for _i = 0; _i < 300; _i = _i + 1 {
+    thrash.write_string("1,")
+  }
+  let dec_thrash = @moon-gbnf.SchemaDecoder::new(s_pp_thrash).unwrap()
+  assert_true(dec_thrash.accept_str(thrash.to_string()))
+  assert_false(dec_thrash.accept_str("1]}"))
+  assert_false(dec_thrash.is_complete())
+
+  // 4. R12-P2-01 & R12-P2-02 (Gemini): Unused $defs Layer 2 regex under allOf passes; huge dead pattern hits work_steps cap
+  let s_unused_def =
+    #|{"$defs":{"unused_l2":{"type":"string","pattern":"(?=a)a"}},"allOf":[{"type":"integer"}]}
+  let cg_ud = @moon-gbnf.compile_json_schema(s_unused_def).unwrap()
+  assert_true(cg_ud.matches("42"))
+  assert_false(cg_ud.matches("\"a\""))
+
+  let big_pat = StringBuilder()
+  for _i = 0; _i < 16384; _i = _i + 1 {
+    big_pat.write_char('a')
+  }
+  let big_pat_s = big_pat.to_string()
+  let dead_props = StringBuilder()
+  dead_props.write_string(
+    "{\"type\":\"array\",\"maxItems\":0,\"items\":{\"allOf\":[false,{\"type\":\"object\",\"properties\":{",
+  )
+  for i = 0; i < 20; i = i + 1 {
+    if i > 0 {
+      dead_props.write_char(',')
+    }
+    dead_props.write_string(
+      "\"p\{i}\":{\"type\":\"string\",\"pattern\":\"\{big_pat_s}\"}",
+    )
+  }
+  dead_props.write_string("}}]}}")
+  assert_true(
+    @moon-gbnf.compile_json_schema(dead_props.to_string())
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+}

@@ -912,6 +912,73 @@ async function runSuiteA(bridge) {
   assert.equal(r11CatStep.is_complete, false);
   assert.ok(performance.now() - tRe0 < 5000);
 
+  // Regression R12: non-schema $ref/$id & duplicate $id isolation, benign Layer 1 witness-based peak (16 opt props + recursive union), resolve_must_hold regex budget
+  const r12NonSchemaId = JSON.stringify({
+    $id: "https://example.com/root",
+    default: {
+      $id: "https://example.com/root",
+      enum: Array.from({ length: 16 }, (_, i) => i + 100),
+    },
+    enum: [{ x: 0 }, ...Array.from({ length: 15 }, (_, i) => i)],
+    properties: { x: { $ref: "#/default" } },
+  });
+  const r12NsStep = JSON.parse(
+    bridge.step_decode_playground(r12NonSchemaId, "schema", '{"x":0}', '["<eos>"]'),
+  );
+  assert.equal(r12NsStep.accepted, false);
+  assert.equal(r12NsStep.is_complete, false);
+  assert.deepEqual(r12NsStep.allowed_token_ids, []);
+
+  const r12Opt16 = JSON.stringify({
+    type: "object",
+    properties: Object.fromEntries(
+      Array.from({ length: 16 }, (_, i) => [`p${i}`, { type: "integer" }]),
+    ),
+    additionalProperties: false,
+  });
+  assert.equal(JSON.parse(bridge.compile_schema_playground(r12Opt16)).ok, true);
+
+  const r12RecUnion = JSON.stringify({
+    $defs: {
+      expr: {
+        anyOf: [
+          {
+            type: "object",
+            properties: { op: { const: "neg" }, arg: { $ref: "#/$defs/expr" } },
+            required: ["op", "arg"],
+            additionalProperties: false,
+          },
+          {
+            type: "object",
+            properties: { op: { const: "not" }, arg: { $ref: "#/$defs/expr" } },
+            required: ["op", "arg"],
+            additionalProperties: false,
+          },
+          { type: "integer" },
+        ],
+      },
+    },
+    $ref: "#/$defs/expr",
+  });
+  assert.equal(JSON.parse(bridge.compile_schema_playground(r12RecUnion)).ok, true);
+
+  const r12PpThrash = JSON.stringify({
+    type: "object",
+    patternProperties: { "^(a+)+b$": { type: "array", items: { type: "integer" } } },
+  });
+  const r12ThrashPrefix =
+    "{" +
+    Array.from({ length: 260 }, (_, i) => `"k${i}":1,`).join("") +
+    Array.from({ length: 4 }, (_, i) => `"aaaaaaaaaaaaaa${i}":1,`).join("") +
+    '"aaaaaaaaaaaaaaaaaaaa":[' +
+    "1,".repeat(300);
+  const tThrash0 = performance.now();
+  const r12ThrashStep = JSON.parse(
+    bridge.step_decode_playground(r12PpThrash, "schema", r12ThrashPrefix, '["<eos>"]'),
+  );
+  assert.equal(r12ThrashStep.accepted, true);
+  assert.ok(performance.now() - tThrash0 < 5000);
+
   // Regression R5: EvaluationLimit in Playground step_decode_playground populates eos_block_reason & layer2_error
   const selfRefStep = JSON.parse(
     bridge.step_decode_playground('{"$ref":"#"}', "schema", "1", '["<eos>"]'),

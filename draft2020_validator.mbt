@@ -485,6 +485,7 @@ fn preindex_enum_cache(
 ) -> Map[String, Map[String, Bool]] {
   let cache : Map[String, Map[String, Bool]] = Map([])
   let visited_nodes : Map[String, Bool] = Map([])
+  let ambiguous_keys : Map[String, Bool] = Map([])
   let max_tables : Int32 = 512
   let max_single_enum : Int32 = 16_384
   let max_total_items : Int32 = 100_000
@@ -492,73 +493,95 @@ fn preindex_enum_cache(
   let mut total_items : Int32 = 0
 
   let index_tree = fn(start_res : SchemaResource, start_doc : Json) -> Unit {
-    let work : Array[(SchemaResource, Json, String, Bool)] = [
-      (start_res, start_doc, "", true),
+    let work : Array[(SchemaResource, Json, String, Bool, Bool)] = [
+      (
+        start_res,
+        start_doc,
+        "",
+        true,
+        !registry.collided_uris.contains(start_res.canonical_uri),
+      ),
     ]
     let mut head = 0
     while head < work.length() && cache.length() < max_tables {
-      let (current_res, node, pointer_path, is_resource_root) = work[head]
+      let (current_res, node, pointer_path, is_resource_root, can_index) = work[head]
       head += 1
       let obj = match node {
         Object(m) => m
         _ => continue
       }
-      let (active_res, active_ptr) = if !is_resource_root {
+      let (active_res, active_ptr, active_can_index) = if !is_resource_root {
         match obj.get("$id") {
           Some(String(id_str)) if is_valid_id_value(id_str) => {
             let new_uri = strip_empty_fragment(
               resolve_uri_ref(current_res.canonical_uri, id_str),
             )
             match registry.lookup_resource(new_uri) {
-              Some(embedded_res) => (embedded_res, "")
-              None => (current_res, pointer_path)
+              Some(embedded_res) if registry.matches_embedded_origin(
+                  embedded_res,
+                  current_res.canonical_uri,
+                  pointer_path,
+                ) => (embedded_res, "", true)
+              _ => (current_res, pointer_path, false)
             }
           }
-          _ => (current_res, pointer_path)
+          _ => (current_res, pointer_path, can_index)
         }
       } else {
-        (current_res, pointer_path)
+        (current_res, pointer_path, can_index)
       }
 
-      let node_key = "\{active_res.canonical_uri}\u0000\{active_ptr}"
-      if visited_nodes.contains(node_key) {
-        continue
-      }
-      visited_nodes[node_key] = true
-
-      match obj.get("enum") {
-        Some(Array(allowed)) if allowed.length() >= 16 &&
-          allowed.length() <= max_single_enum &&
-          cache.length() < max_tables &&
-          total_items + allowed.length() <= max_total_items => {
-          let built : Map[String, Bool] = Map([])
-          let mut all_ok = true
-          for candidate in allowed {
-            let item_steps : Ref[Int32] = { val: 0, }
-            match
-              json_canonical_key_budgeted(
-                candidate, item_steps, max_item_key_steps,
-              ) {
-              Ok(ck) => built[ck] = true
-              Err(_) => {
-                all_ok = false
-                break
+      if active_can_index &&
+        !registry.collided_uris.contains(active_res.canonical_uri) {
+        let node_key = "\{active_res.canonical_uri}\u0000\{active_ptr}"
+        if visited_nodes.contains(node_key) {
+          ambiguous_keys[node_key] = true
+          cache.remove(node_key)
+        } else {
+          visited_nodes[node_key] = true
+          if !ambiguous_keys.contains(node_key) {
+            match obj.get("enum") {
+              Some(Array(allowed)) if allowed.length() >= 16 &&
+                allowed.length() <= max_single_enum &&
+                cache.length() < max_tables &&
+                total_items + allowed.length() <= max_total_items => {
+                let built : Map[String, Bool] = Map([])
+                let mut all_ok = true
+                for candidate in allowed {
+                  let item_steps : Ref[Int32] = { val: 0, }
+                  match
+                    json_canonical_key_budgeted(
+                      candidate, item_steps, max_item_key_steps,
+                    ) {
+                    Ok(ck) => built[ck] = true
+                    Err(_) => {
+                      all_ok = false
+                      break
+                    }
+                  }
+                }
+                if all_ok {
+                  cache[node_key] = built
+                  total_items += allowed.length()
+                }
               }
+              _ => ()
             }
           }
-          if all_ok {
-            cache[node_key] = built
-            total_items += allowed.length()
-          }
         }
-        _ => ()
       }
 
-      // Enqueue schema-position children (matching `index_subschema` exactly).
+      // Enqueue Draft 2020-12 schema-position children (matching `index_subschema` exactly).
       obj.each(fn(k, v) {
         if is_single_subschema_keyword(k) {
           work.push(
-            (active_res, v, append_pointer_segment(active_ptr, k), false),
+            (
+              active_res,
+              v,
+              append_pointer_segment(active_ptr, k),
+              false,
+              active_can_index,
+            ),
           )
         } else if is_array_subschema_keyword(k) {
           match v {
@@ -571,6 +594,7 @@ fn preindex_enum_cache(
                     arr[i],
                     append_pointer_segment(base_ptr, i.to_string()),
                     false,
+                    active_can_index,
                   ),
                 )
               }
@@ -588,29 +612,9 @@ fn preindex_enum_cache(
                     subv,
                     append_pointer_segment(base_ptr, subk),
                     false,
+                    active_can_index,
                   ),
                 )
-              })
-            }
-            _ => ()
-          }
-        } else if k == "dependencies" {
-          match v {
-            Object(submap) => {
-              let base_ptr = append_pointer_segment(active_ptr, k)
-              submap.each(fn(subk, subv) {
-                match subv {
-                  Object(_) =>
-                    work.push(
-                      (
-                        active_res,
-                        subv,
-                        append_pointer_segment(base_ptr, subk),
-                        false,
-                      ),
-                    )
-                  _ => ()
-                }
               })
             }
             _ => ()
@@ -664,13 +668,7 @@ pub fn Draft202012Validator::new(
   }
   let registry = SchemaRegistry::new(root_schema, parsed_remotes)
   // Validate root `$schema` vocabulary early so unsupported required vocabularies fail at init.
-  let root_res = match registry.lookup_resource(registry.root_uri) {
-    Some(r) => r
-    None =>
-      return Err(
-        Draft202012Error::InvalidSchema("failed to register root schema"),
-      )
-  }
+  let root_res = registry.root_res
   match
     resolve_resource_vocab(
       registry,
@@ -804,6 +802,8 @@ fn Draft202012Validator::validate_subschema(
           },
           anchors: Map([]),
           dynamic_anchors: Map([]),
+          declared_in_uri: None,
+          declared_at_ptr: None,
         },
         true,
       )
@@ -892,11 +892,14 @@ fn Draft202012Validator::eval_schema(
         ),
       )
     Object(obj) => {
-      // Handle embedded `$id` resource transition when entering a non-root subschema.
+      // Handle embedded `$id` resource transition when entering a genuine
+      // non-root schema-position embedded resource. Never alias unrelated
+      // registered resources (e.g. non-schema `$ref` targets or duplicate `$id`).
       let mut active_res = current_res
       let mut active_ptr = schema_ptr
       let mut active_vocab = current_vocab
       let mut pushed_scope = false
+      let prev_use_cache = self.use_enum_cache.val
 
       if !entered_as_resource_root {
         match obj.get("$id") {
@@ -905,7 +908,12 @@ fn Draft202012Validator::eval_schema(
               resolve_uri_ref(current_res.canonical_uri, id_str),
             )
             match self.registry.lookup_resource(new_uri) {
-              Some(embedded_res) => {
+              Some(embedded_res) if self.use_enum_cache.val &&
+                self.registry.matches_embedded_origin(
+                  embedded_res,
+                  current_res.canonical_uri,
+                  schema_ptr,
+                ) => {
                 active_res = embedded_res
                 active_ptr = ""
                 dynamic_scope.push(embedded_res)
@@ -924,7 +932,7 @@ fn Draft202012Validator::eval_schema(
                   }
                 }
               }
-              None => ()
+              _ => self.use_enum_cache.val = false
             }
           }
           _ => ()
@@ -935,6 +943,7 @@ fn Draft202012Validator::eval_schema(
         obj, val, instance_path, active_ptr, active_res, active_vocab, dynamic_scope,
         depth,
       )
+      self.use_enum_cache.val = prev_use_cache
       if pushed_scope {
         let _ = dynamic_scope.pop()
       }
@@ -974,14 +983,15 @@ fn Draft202012Validator::eval_schema_object(
   // ---------------------------------------------------------------------------
   match obj.get("$ref") {
     Some(String(ref_str)) =>
-      match self.registry.resolve_ref(active_res.canonical_uri, ref_str) {
+      match
+        self.registry.resolve_ref_checked(active_res.canonical_uri, ref_str) {
         None =>
           return Err(
             Draft202012Error::UnresolvedRef(
               "cannot resolve $ref '\{ref_str}' from base '\{active_res.canonical_uri}'",
             ),
           )
-        Some((target_res, target_schema, target_ptr, _)) => {
+        Some((target_res, target_schema, target_ptr, _, in_schema_pos)) => {
           let target_vocab = match
             resolve_schema_resource_vocab(
               self.registry,
@@ -992,6 +1002,10 @@ fn Draft202012Validator::eval_schema_object(
             Ok(v) => v
             Err(e) => return Err(e)
           }
+          let prev_cache = self.use_enum_cache.val
+          self.use_enum_cache.val = prev_cache &&
+            in_schema_pos &&
+            !self.registry.collided_uris.contains(target_res.canonical_uri)
           dynamic_scope.push(target_res)
           let ref_ev = self.eval_schema(
             target_schema,
@@ -1005,6 +1019,7 @@ fn Draft202012Validator::eval_schema_object(
             depth + 1,
           )
           let _ = dynamic_scope.pop()
+          self.use_enum_cache.val = prev_cache
           match ref_ev {
             Err(e) => return Err(e)
             Ok(ev) =>
@@ -1024,17 +1039,19 @@ fn Draft202012Validator::eval_schema_object(
 
   match obj.get("$dynamicRef") {
     Some(String(ref_str)) =>
-      match self.registry.resolve_ref(active_res.canonical_uri, ref_str) {
+      match
+        self.registry.resolve_ref_checked(active_res.canonical_uri, ref_str) {
         None =>
           return Err(
             Draft202012Error::UnresolvedRef(
               "cannot resolve $dynamicRef '\{ref_str}' from base '\{active_res.canonical_uri}'",
             ),
           )
-        Some((init_res, init_schema, init_ptr, is_dyn_anchor)) => {
+        Some((init_res, init_schema, init_ptr, is_dyn_anchor, init_in_schema)) => {
           let mut target_res = init_res
           let mut target_schema = init_schema
           let mut target_ptr = init_ptr
+          let mut target_in_schema = init_in_schema
 
           // Draft 2020-12 §8.2.3.2 bookend requirement:
           // Only perform outermost-first dynamic scope override when the initial
@@ -1051,6 +1068,9 @@ fn Draft202012Validator::eval_schema_object(
                           target_res = scope_res
                           target_schema = dyn_schema
                           target_ptr = dyn_ptr
+                          target_in_schema = !self.registry.collided_uris.contains(
+                            scope_res.canonical_uri,
+                          )
                           break
                         }
                         None => ()
@@ -1072,6 +1092,10 @@ fn Draft202012Validator::eval_schema_object(
             Ok(v) => v
             Err(e) => return Err(e)
           }
+          let prev_cache = self.use_enum_cache.val
+          self.use_enum_cache.val = prev_cache &&
+            target_in_schema &&
+            !self.registry.collided_uris.contains(target_res.canonical_uri)
           dynamic_scope.push(target_res)
           let dyn_ev = self.eval_schema(
             target_schema,
@@ -1085,6 +1109,7 @@ fn Draft202012Validator::eval_schema_object(
             depth + 1,
           )
           let _ = dynamic_scope.pop()
+          self.use_enum_cache.val = prev_cache
           match dyn_ev {
             Err(e) => return Err(e)
             Ok(ev) =>
@@ -1827,7 +1852,8 @@ fn Draft202012Validator::eval_schema_object(
       Some(Array(allowed)) => {
         let mut found = false
         let cached_set_opt : Map[String, Bool]? = if self.use_enum_cache.val &&
-          allowed.length() >= 16 {
+          allowed.length() >= 16 &&
+          !self.registry.collided_uris.contains(active_res.canonical_uri) {
           self.enum_cache.get("\{active_res.canonical_uri}\u0000\{schema_ptr}")
         } else {
           None

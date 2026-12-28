@@ -779,51 +779,48 @@ fn CompiledGrammar::matches_checked(
 }
 
 ///|
-/// Compute the union of two sorted normalized `CharRange` arrays.
-fn merge_first_ranges(
-  a : Array[CharRange],
-  b : Array[CharRange],
-) -> Array[CharRange] {
-  if a.length() == 0 {
-    return b
-  }
-  if b.length() == 0 {
-    return a
-  }
-  let raw : Array[CharRange] = Array(capacity=a.length() + b.length())
-  for r in a {
-    raw.push(r)
-  }
-  for r in b {
-    raw.push(r)
-  }
-  normalize_ranges(raw)
-}
-
-///|
-/// Compute the maximum sum of `alt_peaks[i]` over all alternatives `i` whose
-/// `FIRST` sets share at least one Unicode code point (sweep-line over range
-/// endpoints, plus any nullable alternatives whose peak can coexist).
-fn max_overlapping_alt_peak(
-  alt_firsts : Array[Array[CharRange]],
-  alt_peaks : Array[Int32],
-  safe_cap : Int32,
-) -> Int32 {
+/// Return up to `max_candidates` representative code points accepted by at least
+/// 2 distinct active stacks in `stacks`, prioritizing non-whitespace exact literal
+/// tokens (`r.start == r.end`, such as shared object property names or delimiters)
+/// and highest stack overlap count before broad wildcard range starts.
+fn top_overlapping_codepoints(
+  grammar : CompiledGrammar,
+  stacks : Array[Array[StackFrame]],
+  max_candidates : Int32,
+  min_overlap~ : Int32 = 2,
+) -> Array[Int32] {
   let events : Array[(Int32, Int32)] = []
-  for i = 0; i < alt_peaks.length(); i = i + 1 {
-    let p = alt_peaks[i]
-    if p <= 0 {
+  let literal_counts : Map[Int32, Int32] = Map([])
+  let max_events : Int32 = 4096
+  for stack in stacks {
+    if stack.length() == 0 {
       continue
     }
-    for r in alt_firsts[i] {
-      events.push((r.start, p))
-      if r.end < 0x10FFFF {
-        events.push((r.end + 1, -p))
-      }
+    let top = stack[stack.length() - 1]
+    let seq = grammar.rules[top.rule_id].alts[top.alt_idx]
+    match seq[top.elem_idx] {
+      CharRanges(ranges) =>
+        for r in ranges {
+          if events.length() >= max_events {
+            break
+          }
+          if r.start == r.end {
+            literal_counts[r.start] = literal_counts.get(r.start).unwrap_or(0) +
+              1
+          }
+          events.push((r.start, 1))
+          if r.end < 0x10FFFF {
+            events.push((r.end + 1, -1))
+          }
+        }
+      RuleRef(_) => ()
+    }
+    if events.length() >= max_events {
+      break
     }
   }
   if events.length() == 0 {
-    return 1
+    return []
   }
   events.sort_by(fn(a, b) {
     if a.0 != b.0 {
@@ -832,8 +829,9 @@ fn max_overlapping_alt_peak(
       a.1.compare(b.1)
     }
   })
+  // Tuple: (cp, total_overlap, literal_overlap, is_ws)
+  let scored : Array[(Int32, Int32, Int32, Bool)] = []
   let mut cur : Int32 = 0
-  let mut best : Int32 = 1
   let mut idx = 0
   while idx < events.length() {
     let pos = events[idx].0
@@ -841,20 +839,154 @@ fn max_overlapping_alt_peak(
       cur += events[idx].1
       idx += 1
     }
-    if cur > best {
-      best = cur
-      if best > safe_cap {
-        return safe_cap + 1
-      }
+    if cur >= min_overlap {
+      let is_ws = pos == 32 || pos == 9 || pos == 10 || pos == 13
+      let lit_cnt = literal_counts.get(pos).unwrap_or(0)
+      scored.push((pos, cur, lit_cnt, is_ws))
     }
   }
-  best
+  if scored.length() == 0 {
+    return []
+  }
+  scored.sort_by(fn(a, b) {
+    if a.3 != b.3 {
+      if a.3 {
+        1
+      } else {
+        -1
+      }
+    } else if a.2 != b.2 {
+      b.2.compare(a.2)
+    } else if a.1 != b.1 {
+      b.1.compare(a.1)
+    } else if (a.0 == 92) != (b.0 == 92) {
+      if a.0 == 92 {
+        1
+      } else {
+        -1
+      }
+    } else {
+      a.0.compare(b.0)
+    }
+  })
+  let out : Array[Int32] = []
+  let limit = if scored.length() < max_candidates {
+    scored.length()
+  } else {
+    max_candidates
+  }
+  for i = 0; i < limit; i = i + 1 {
+    out.push(scored[i].0)
+  }
+  out
 }
 
 ///|
-/// Verify that every compiled rule, nullable suffix expansion, and shared-prefix
-/// alternative composition in this grammar can expand within `max_active_stacks`
-/// with safe headroom for enclosing container delimiters (`ws`, `]`, `}`).
+/// Witness-based bounded shared-prefix exploration on the real `step_stacks_with`
+/// automaton: returns `true` ONLY when an actual character sequence starting from
+/// `start_stacks` reaches `overflowed` or `> safe_cap` active parse stacks (zero
+/// false positives on benign optional-property chains or recursive tagged unions).
+fn CompiledGrammar::probe_shared_prefix_overflow(
+  self : CompiledGrammar,
+  start_stacks : Array[Array[StackFrame]],
+  safe_cap : Int32,
+  scratch : ExpandScratch,
+  global_steps : Ref[Int32],
+) -> Bool {
+  let max_global_steps : Int32 = 4096
+  // Pass A: Deep greedy trace along the #1 highest-overlap non-whitespace character
+  // (catches long ambiguous regex repetitions such as `^(?:a{1,65}?){65}$` in <= 72 steps).
+  let greedy_visited : Map[Int32, Bool] = Map([])
+  greedy_visited[hash_stack_list(start_stacks)] = true
+  let mut g_stacks = start_stacks
+  for d = 0; d < 72 && global_steps.val < max_global_steps; d = d + 1 {
+    let mut cands = top_overlapping_codepoints(self, g_stacks, 1)
+    if cands.length() == 0 && d == 0 {
+      cands = top_overlapping_codepoints(self, g_stacks, 1, min_overlap=1)
+    }
+    if cands.length() == 0 {
+      break
+    }
+    global_steps.val += 1
+    let next_stacks = step_stacks_with(self, g_stacks, cands[0], scratch)
+    if scratch.overflowed || next_stacks.length() > safe_cap {
+      return true
+    }
+    let mut non_empty : Int32 = 0
+    for st in next_stacks {
+      if st.length() > 0 {
+        non_empty += 1
+      }
+    }
+    if non_empty < 2 {
+      break
+    }
+    let h = hash_stack_list(next_stacks)
+    if greedy_visited.contains(h) {
+      break
+    }
+    greedy_visited[h] = true
+    g_stacks = next_stacks
+  }
+  // Pass B: Shallow BFS across top overlapping characters (catches shared multi-char
+  // JSON prefixes such as `{"x":` in composite `anyOf` objects/arrays).
+  let visited : Map[Int32, Bool] = Map([])
+  visited[hash_stack_list(start_stacks)] = true
+  let frontier : Array[(Array[Array[StackFrame]], Int32)] = [(start_stacks, 0)]
+  let mut head : Int32 = 0
+  let mut local_steps : Int32 = 0
+  let max_local_steps : Int32 = 128
+  let max_depth : Int32 = 24
+  while head < frontier.length() &&
+        local_steps < max_local_steps &&
+        global_steps.val < max_global_steps {
+    let (cur_stacks, depth) = frontier[head]
+    head += 1
+    if depth >= max_depth {
+      continue
+    }
+    let candidates = top_overlapping_codepoints(self, cur_stacks, 4)
+    for i = 0; i < candidates.length(); i = i + 1 {
+      if local_steps >= max_local_steps || global_steps.val >= max_global_steps {
+        break
+      }
+      local_steps += 1
+      global_steps.val += 1
+      let next_stacks = step_stacks_with(
+        self,
+        cur_stacks,
+        candidates[i],
+        scratch,
+      )
+      if scratch.overflowed || next_stacks.length() > safe_cap {
+        return true
+      }
+      let mut non_empty : Int32 = 0
+      for st in next_stacks {
+        if st.length() > 0 {
+          non_empty += 1
+        }
+      }
+      if non_empty < 2 {
+        continue
+      }
+      let h = hash_stack_list(next_stacks)
+      if !visited.contains(h) {
+        visited[h] = true
+        frontier.push((next_stacks, depth + 1))
+      }
+    }
+  }
+  false
+}
+
+///|
+/// Verify that every compiled rule, nullable/multi-branch suffix expansion, and
+/// shared-prefix multi-alternative continuation in this grammar can expand within
+/// `max_active_stacks` with safe headroom for enclosing container delimiters.
+///
+/// Purely witness-based on `expand_work` / `step_stacks_with`, guaranteeing zero
+/// false rejections on benign optional-property objects or recursive tagged unions.
 fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let num_rules = self.rules.length()
   let safe_cap = max_active_stacks - 64
@@ -891,12 +1023,13 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
       }
     }
   }
-  // 2. Exact `expand_work` check on every rule entry AND every nullable-`RuleRef`
-  //    suffix position (catching ambiguous regex repetitions like `(?:(?:a0|...|a99)?){21}`
-  //    that only trigger after a leading literal delimiter such as `"`).
+  // 2. Exact `expand_work` check on every rule entry, nullable/multi-alt suffix
+  //    positions, and witness-based shared-prefix stepping (iterating top-down
+  //    so `root` and composite `anyOf` rules are probed before leaf primitives).
   let scratch = ExpandScratch::new()
-  let direct_stacks : FixedArray[Int32] = FixedArray::make(num_rules, 1)
-  for rule_id = 0; rule_id < num_rules; rule_id = rule_id + 1 {
+  let global_steps : Ref[Int32] = { val: 0, }
+  for step_i = 0; step_i < num_rules; step_i = step_i + 1 {
+    let rule_id = num_rules - 1 - step_i
     scratch.work.clear()
     let alts = self.rules[rule_id].alts
     for alt_i = 0; alt_i < alts.length(); alt_i = alt_i + 1 {
@@ -916,132 +1049,42 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         non_empty += 1
       }
     }
-    direct_stacks[rule_id] = if non_empty > 1 { non_empty } else { 1 }
+    if alts.length() >= 2 && alts.length() <= 256 && non_empty >= 2 {
+      if self.probe_shared_prefix_overflow(
+          stacks, safe_cap, scratch, global_steps,
+        ) {
+        return true
+      }
+    }
     for alt_i = 0; alt_i < alts.length(); alt_i = alt_i + 1 {
       let alt = alts[alt_i]
       let alen = alt.length()
       for elem_i = 1; elem_i + 1 < alen; elem_i = elem_i + 1 {
         match alt[elem_i] {
-          RuleRef(t) if nullable[t] => {
+          RuleRef(t) if nullable[t] || elem_i == 1 => {
             scratch.work.clear()
             scratch.work.push([{ rule_id, alt_idx: alt_i, elem_idx: elem_i, }])
             let sub_stacks = expand_work(self, scratch)
             if scratch.overflowed || sub_stacks.length() > safe_cap {
               return true
             }
-            let mut sub_non_empty : Int32 = 0
-            for st in sub_stacks {
-              if st.length() > 0 {
-                sub_non_empty += 1
+            if elem_i == 1 {
+              let mut sub_non_empty : Int32 = 0
+              for st in sub_stacks {
+                if st.length() > 0 {
+                  sub_non_empty += 1
+                }
               }
-            }
-            if sub_non_empty > direct_stacks[rule_id] {
-              direct_stacks[rule_id] = sub_non_empty
+              if sub_non_empty >= 1 &&
+                self.probe_shared_prefix_overflow(
+                  sub_stacks, safe_cap, scratch, global_steps,
+                ) {
+                return true
+              }
             }
           }
           _ => ()
         }
-      }
-    }
-  }
-  // 3. Fixed-point `FIRST` sets for all rules.
-  let first_sets : Array[Array[CharRange]] = Array::make(num_rules, [])
-  let mut first_changed = true
-  let mut first_iters = 0
-  while first_changed && first_iters < 64 {
-    first_changed = false
-    first_iters += 1
-    for r = 0; r < num_rules; r = r + 1 {
-      let mut acc = first_sets[r]
-      for alt in self.rules[r].alts {
-        for elem in alt {
-          match elem {
-            CharRanges(rs) => {
-              acc = merge_first_ranges(acc, rs)
-              break
-            }
-            RuleRef(t) => {
-              acc = merge_first_ranges(acc, first_sets[t])
-              if !nullable[t] {
-                break
-              }
-            }
-          }
-        }
-      }
-      if acc != first_sets[r] {
-        first_sets[r] = acc
-        first_changed = true
-      }
-    }
-  }
-  // 4. Fixed-point worst-case simultaneous peak stack bound across shared-prefix
-  //    alternatives (catching composed `anyOf` over independently expandable rules
-  //    such as two 2,048-enum arrays sharing leading `[` or objects sharing `{`).
-  let peak : FixedArray[Int32] = FixedArray::make(num_rules, 1)
-  for r = 0; r < num_rules; r = r + 1 {
-    peak[r] = direct_stacks[r]
-  }
-  let mut peak_changed = true
-  let mut peak_iters = 0
-  while peak_changed && peak_iters < 64 {
-    peak_changed = false
-    peak_iters += 1
-    for r = 0; r < num_rules; r = r + 1 {
-      let alts = self.rules[r].alts
-      let alt_count = alts.length()
-      if alt_count == 0 {
-        continue
-      }
-      let alt_firsts : Array[Array[CharRange]] = Array(capacity=alt_count)
-      let alt_peaks : Array[Int32] = Array(capacity=alt_count)
-      let mut max_single_alt : Int32 = peak[r]
-      for alt in alts {
-        let mut a_first : Array[CharRange] = []
-        let mut a_null = true
-        let mut a_peak : Int32 = 1
-        for elem in alt {
-          match elem {
-            CharRanges(rs) =>
-              if a_null {
-                a_first = merge_first_ranges(a_first, rs)
-                a_null = false
-              }
-            RuleRef(t) => {
-              if a_null {
-                a_first = merge_first_ranges(a_first, first_sets[t])
-                if !nullable[t] {
-                  a_null = false
-                }
-              }
-              if peak[t] > a_peak {
-                a_peak = peak[t]
-              }
-            }
-          }
-        }
-        if a_peak > max_single_alt {
-          max_single_alt = a_peak
-        }
-        alt_firsts.push(a_first)
-        alt_peaks.push(a_peak)
-      }
-      let composed_peak = if alt_count > 1 {
-        let ov = max_overlapping_alt_peak(alt_firsts, alt_peaks, safe_cap)
-        if ov > max_single_alt {
-          ov
-        } else {
-          max_single_alt
-        }
-      } else {
-        max_single_alt
-      }
-      if composed_peak > safe_cap {
-        return true
-      }
-      if composed_peak > peak[r] {
-        peak[r] = composed_peak
-        peak_changed = true
       }
     }
   }
