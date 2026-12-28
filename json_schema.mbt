@@ -1905,20 +1905,10 @@ fn SchemaCompiler::flatten_allof(
 }
 
 ///|
-
-///|
-
-///|
-/// Recursively validate JSON Schema keyword value shapes and nested subschema
-/// positions (bounded by `max_schema_compile_depth` and `work_steps`) so malformed
-/// keyword values or nested subschemas are always diagnosed even when paired with
-/// `false` under `maxItems: 0`, without rejecting valid Layer 2 regexes in unused
-/// `$defs` or exceeding compilation step budgets.
-
-///|
-/// Segment-trie node for O(1)-per-hop deduplication of non-schema-position `$ref`
-/// targets and their descendants during Layer 1 shape validation, eliminating
-/// quadratic full-pointer string concatenation on long object keys.
+/// Segment-trie node for single-pass deduplication of non-schema-position `$ref`
+/// targets and their descendants during Layer 1 shape validation and routing scans
+/// (constant expected map operations per path segment, hashing only the local
+/// segment string rather than concatenating full RFC 6901 pointer paths).
 priv struct ShapePtrTrie {
   mut visited : Bool
   children : Map[String, ShapePtrTrie]

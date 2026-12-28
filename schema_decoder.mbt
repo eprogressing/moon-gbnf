@@ -133,24 +133,81 @@ fn enqueue_schema_children(
 }
 
 ///|
+/// Push schema-position children of `obj` onto `work` with their corresponding
+/// `ShapePtrTrie` nodes so every reachable schema location is visited at most
+/// once across both direct tree traversal and differently percent-encoded `$ref`
+/// spellings (RFC 6901 §6).
+fn enqueue_schema_children_trie(
+  obj : Map[String, Json],
+  cur_trie : ShapePtrTrie,
+  work : Array[(Json, ShapePtrTrie, Bool)],
+  include_dependencies : Bool,
+) -> Unit {
+  obj.each(fn(k, v) {
+    if is_single_subschema_keyword(k) {
+      work.push((v, cur_trie.step(k), false))
+    } else if is_array_subschema_keyword(k) {
+      match v {
+        Array(arr) => {
+          let base = cur_trie.step(k)
+          for i = 0; i < arr.length(); i = i + 1 {
+            work.push((arr[i], base.step(i.to_string()), false))
+          }
+        }
+        _ => ()
+      }
+    } else if is_map_subschema_keyword(k) ||
+      (include_dependencies && k == "definitions") {
+      match v {
+        Object(submap) => {
+          let base = cur_trie.step(k)
+          submap.each(fn(subk, subv) {
+            work.push((subv, base.step(subk), false))
+          })
+        }
+        _ => ()
+      }
+    } else if include_dependencies && k == "dependencies" {
+      match v {
+        Object(submap) => {
+          let base = cur_trie.step(k)
+          submap.each(fn(subk, subv) {
+            match subv {
+              Object(_) => work.push((subv, base.step(subk), false))
+              _ => ()
+            }
+          })
+        }
+        _ => ()
+      }
+    }
+  })
+}
+
+///|
 /// Push any internal `#...` `$ref` JSON Pointer target (including percent-encoded
 /// fragments such as `#%2Fcomponents%2Fschemas%2FIp` per RFC 6901 §6) reachable
-/// from `obj` onto `work` (cycle-safe) so conservative routing checks cover OpenAPI
-/// `#/components/schemas/...`, `#/definitions/...`, `#/default`, and custom containers.
-fn enqueue_internal_ref_target(
+/// from `obj` onto `work`, deduplicated by canonical decoded `ShapePtrTrie` node.
+fn enqueue_internal_ref_target_trie(
   root : Json,
   obj : Map[String, Json],
-  visited_refs : Map[String, Bool],
-  work : Array[Json],
+  root_trie : ShapePtrTrie,
+  work : Array[(Json, ShapePtrTrie, Bool)],
 ) -> Unit {
   match obj.get("$ref") {
-    Some(String(ref_str)) if ref_str.has_prefix("#") &&
-      ref_str.length() > 1 &&
-      !visited_refs.contains(ref_str) => {
-      visited_refs[ref_str] = true
-      match resolve_json_pointer(root, ref_str) {
-        Ok(target) => work.push(target)
-        Err(_) => ()
+    Some(String(ref_str)) if ref_str.has_prefix("#") && ref_str.length() > 1 => {
+      let frag = ref_str.unsafe_substring(start=1, end=ref_str.length())
+      match percent_decode_utf8(frag) {
+        Ok(decoded_ptr) if decoded_ptr.has_prefix("/") =>
+          match resolve_shape_trie_ptr(root_trie, decoded_ptr) {
+            Some(target_trie) if !target_trie.visited =>
+              match resolve_rfc6901_pointer(root, decoded_ptr) {
+                Some(target) => work.push((target, target_trie, false))
+                None => target_trie.visited = true
+              }
+            _ => ()
+          }
+        _ => ()
       }
     }
     _ => ()
@@ -158,15 +215,28 @@ fn enqueue_internal_ref_target(
 }
 
 ///|
+let max_routing_scan_nodes : Int32 = 65_536
+
+///|
 /// Check whether any schema-position or reachable internal `$ref` target inside `root`
-/// declares the `"format"` keyword.
+/// declares the `"format"` keyword (single-pass decoded-trie deduplication, failing
+/// conservatively `true` if `max_routing_scan_nodes` is exceeded).
 fn schema_contains_format(root : Json) -> Bool {
-  let work : Array[Json] = [root]
-  let visited_refs : Map[String, Bool] = Map([])
+  let root_trie = ShapePtrTrie::new()
+  let work : Array[(Json, ShapePtrTrie, Bool)] = [(root, root_trie, true)]
+  let mut visited_count : Int32 = 0
   while work.length() > 0 {
-    let node = match work.pop() {
-      Some(n) => n
+    let (node, trie_node, _) = match work.pop() {
+      Some(item) => item
       None => break
+    }
+    if trie_node.visited {
+      continue
+    }
+    trie_node.visited = true
+    visited_count += 1
+    if visited_count > max_routing_scan_nodes {
+      return true
     }
     let obj = match node {
       Object(m) => m
@@ -176,22 +246,32 @@ fn schema_contains_format(root : Json) -> Bool {
       Some(String(_)) => return true
       _ => ()
     }
-    enqueue_internal_ref_target(root, obj, visited_refs, work)
-    enqueue_schema_children(obj, work, true)
+    enqueue_internal_ref_target_trie(root, obj, root_trie, work)
+    enqueue_schema_children_trie(obj, trie_node, work, true)
   }
   false
 }
 
 ///|
 /// Check whether any non-root schema-position or reachable internal `$ref` target inside
-/// `root` declares an embedded `"$id"`.
+/// `root` declares an embedded `"$id"` (single-pass decoded-trie deduplication, failing
+/// closed `true` if `max_routing_scan_nodes` is exceeded).
 fn schema_has_embedded_id(root : Json, is_root : Bool) -> Bool {
-  let work : Array[(Json, Bool)] = [(root, is_root)]
-  let visited_refs : Map[String, Bool] = Map([])
+  let root_trie = ShapePtrTrie::new()
+  let work : Array[(Json, ShapePtrTrie, Bool)] = [(root, root_trie, is_root)]
+  let mut visited_count : Int32 = 0
   while work.length() > 0 {
-    let (node, cur_is_root) = match work.pop() {
+    let (node, trie_node, cur_is_root) = match work.pop() {
       Some(item) => item
       None => break
+    }
+    if trie_node.visited {
+      continue
+    }
+    trie_node.visited = true
+    visited_count += 1
+    if visited_count > max_routing_scan_nodes {
+      return true
     }
     let obj = match node {
       Object(m) => m
@@ -203,26 +283,32 @@ fn schema_has_embedded_id(root : Json, is_root : Bool) -> Bool {
         _ => ()
       }
     }
-    let children : Array[Json] = []
-    enqueue_internal_ref_target(root, obj, visited_refs, children)
-    enqueue_schema_children(obj, children, true)
-    for child in children {
-      work.push((child, false))
-    }
+    enqueue_internal_ref_target_trie(root, obj, root_trie, work)
+    enqueue_schema_children_trie(obj, trie_node, work, true)
   }
   false
 }
 
 ///|
 /// Check whether any schema-position or reachable internal `$ref` target inside `root`
-/// uses `"$dynamicRef"` or `"$dynamicAnchor"`.
+/// uses `"$dynamicRef"` or `"$dynamicAnchor"` (single-pass decoded-trie deduplication,
+/// failing conservatively `true` if `max_routing_scan_nodes` is exceeded).
 fn schema_uses_dynamic_scope(root : Json) -> Bool {
-  let work : Array[Json] = [root]
-  let visited_refs : Map[String, Bool] = Map([])
+  let root_trie = ShapePtrTrie::new()
+  let work : Array[(Json, ShapePtrTrie, Bool)] = [(root, root_trie, true)]
+  let mut visited_count : Int32 = 0
   while work.length() > 0 {
-    let node = match work.pop() {
-      Some(n) => n
+    let (node, trie_node, _) = match work.pop() {
+      Some(item) => item
       None => break
+    }
+    if trie_node.visited {
+      continue
+    }
+    trie_node.visited = true
+    visited_count += 1
+    if visited_count > max_routing_scan_nodes {
+      return true
     }
     let obj = match node {
       Object(m) => m
@@ -231,8 +317,8 @@ fn schema_uses_dynamic_scope(root : Json) -> Bool {
     if obj.contains("$dynamicRef") || obj.contains("$dynamicAnchor") {
       return true
     }
-    enqueue_internal_ref_target(root, obj, visited_refs, work)
-    enqueue_schema_children(obj, work, true)
+    enqueue_internal_ref_target_trie(root, obj, root_trie, work)
+    enqueue_schema_children_trie(obj, trie_node, work, true)
   }
   false
 }

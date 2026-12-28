@@ -913,6 +913,7 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
   global_steps : Ref[Int32],
   high_arity_start~ : Bool = false,
   can_exceed_cap~ : Bool = false,
+  probe_all_starts~ : Bool = false,
 ) -> Bool {
   let max_global_steps : Int32 = 32_768
   // Branch-aware corridor trace: follows lockstep corridors up to 2,048 steps
@@ -949,17 +950,19 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
           wide_steps += 1
         }
         let max_cands : Int32 = if can_exceed_cap { 32 } else { 1 }
+        let use_min_ov : Int32 = if probe_all_starts && d < 3 { 1 } else { 2 }
         let (cands_raw, trunc) = top_overlapping_codepoints_checked(
           self,
           g_stacks,
           max_cands,
+          min_overlap=use_min_ov,
           keep_all_ranges=can_exceed_cap,
         )
         if can_exceed_cap && trunc {
           return true
         }
-        let had_overlap = cands_raw.length() > 0
-        let cands = if had_overlap {
+        let had_overlap = cands_raw.length() > 0 && use_min_ov >= 2
+        let cands = if cands_raw.length() > 0 {
           cands_raw
         } else {
           top_overlapping_codepoints_checked(self, g_stacks, 1, min_overlap=1).0
@@ -987,7 +990,14 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
                 alt_non_empty += 1
               }
             }
-            if alt_non_empty >= 2 {
+            let should_push = alt_non_empty >= 2 ||
+              (
+                probe_all_starts &&
+                d < 3 &&
+                cands.length() <= 8 &&
+                alt_non_empty >= 1
+              )
+            if should_push {
               let ah = hash_stack_list(alt_next)
               if !greedy_visited.contains(ah) {
                 greedy_visited[ah] = true
@@ -1147,30 +1157,62 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
 }
 
 ///|
-/// Verify that every compiled rule, nullable/multi-branch suffix expansion, and
-/// shared-prefix multi-alternative continuation in this grammar can expand within
-/// `max_active_stacks` with 64-stack headroom (`safe_cap = 4032`) for enclosing
-/// container delimiters.
+/// Accumulate ASCII (`0..127`) and non-ASCII (`>= 128`) starting-terminal bits
+/// from `ranges` into `(lo, hi, non_ascii)`.
+fn add_ranges_to_first_mask(
+  ranges : Array[CharRange],
+  lo : Ref[UInt64],
+  hi : Ref[UInt64],
+  non_ascii : Ref[Bool],
+) -> Unit {
+  for r in ranges {
+    if r.end >= 128 {
+      non_ascii.val = true
+    }
+    let s = r.start
+    let e = if r.end < 127 { r.end } else { 127 }
+    if s <= e {
+      for cp = s; cp <= e; cp = cp + 1 {
+        if cp < 64 {
+          lo.val = lo.val | (1UL << cp)
+        } else {
+          hi.val = hi.val | (1UL << (cp - 64))
+        }
+      }
+    }
+  }
+}
+
+///|
+/// Verify that every compiled rule, nullable/multi-branch suffix expansion,
+/// bounded repetition sequence, and shared-prefix multi-alternative continuation
+/// in this grammar can expand within `max_active_stacks` with 64-stack headroom
+/// (`safe_cap = 4032`) for enclosing container delimiters.
 ///
-/// Uses iterative `O(V + E)` Kosaraju SCC decomposition, nullable-continuation
-/// fanout accounting, and non-tail recursive multiplicity detection so high-fanout
-/// or potentially multiplying recursive rules are probed first with conservative
-/// fail-closed cutoffs while benign disjoint unions and right-recursive helper
-/// loops (`ws`, `char*`) compile cleanly.
+/// Uses iterative `O(V + E)` Kosaraju SCC decomposition, exact first-terminal
+/// disjoint union grouping, immediate `entry_alts` + concurrent nullable-run
+/// accounting, non-tail recursive multiplicity detection, and variable-length
+/// repetition span (`var_len_span`) tracking to trigger conservative fail-closed
+/// exploration on potentially overflowing grammars without inflating disjoint
+/// alternatives (`object | string | number | integer | boolean`).
 fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let num_rules = self.rules.length()
   let safe_cap = max_active_stacks - 64
-  // 1. Fixed-point nullability (`nullable`, `ends_nullable`), max reachable
+  // 1. Fixed-point nullability (`nullable`, `ends_nullable`), first-terminal
+  //    bitmasks (`first_lo`, `first_hi`, `first_non_ascii`), max reachable
   //    alternative count (`max_reach_alts`), iterative O(V + E) Kosaraju SCC
-  //    decomposition, and bottom-up SCC combined branch fanout (`branch_sum_alts`)
-  //    accounting for concurrent nullable continuations and non-tail recursive
-  //    multiplicity while treating tiny right-recursive helper loops (`ws`/`char*`)
-  //    as single-stream helpers.
+  //    decomposition, and bottom-up SCC DAG analysis computing `entry_alts`,
+  //    `branch_sum_alts` (with first-terminal-disjoint grouping on acyclic
+  //    unions), and `var_len_span`.
   let nullable : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let ends_nullable : FixedArray[Bool] = FixedArray::make(num_rules, false)
+  let first_lo : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
+  let first_hi : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
+  let first_non_ascii : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let max_reach_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
   let entry_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
   let branch_sum_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
+  let var_len_span : FixedArray[Int32] = FixedArray::make(num_rules, 0)
   let fanout_cap : Int32 = 100_000
   let adj : Array[Array[Int32]] = Array(capacity=num_rules)
   let rev_adj : Array[Array[Int32]] = Array(capacity=num_rules)
@@ -1259,19 +1301,40 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
       in_cycle[r] = true
     }
   }
-  // Fixed-point nullability, trailing-nullable propagation, and `max_reach_alts`.
+  // Fixed-point nullability, trailing-nullable, first-terminal masks, and `max_reach_alts`.
   let mut changed = true
   let mut iters = 0
+  let tmp_lo : Ref[UInt64] = { val: 0UL, }
+  let tmp_hi : Ref[UInt64] = { val: 0UL, }
+  let tmp_na : Ref[Bool] = { val: false, }
   while changed && iters < 64 {
     changed = false
     iters += 1
     for r = 0; r < num_rules; r = r + 1 {
+      let prev_lo = first_lo[r]
+      let prev_hi = first_hi[r]
+      let prev_na = first_non_ascii[r]
+      tmp_lo.val = prev_lo
+      tmp_hi.val = prev_hi
+      tmp_na.val = prev_na
       for alt in self.rules[r].alts {
         let mut alt_null = true
         for elem in alt {
           match elem {
-            CharRanges(_) => alt_null = false
+            CharRanges(ranges) => {
+              if alt_null {
+                add_ranges_to_first_mask(ranges, tmp_lo, tmp_hi, tmp_na)
+              }
+              alt_null = false
+            }
             RuleRef(t) => {
+              if alt_null {
+                tmp_lo.val = tmp_lo.val | first_lo[t]
+                tmp_hi.val = tmp_hi.val | first_hi[t]
+                if first_non_ascii[t] {
+                  tmp_na.val = true
+                }
+              }
               if !nullable[t] {
                 alt_null = false
               }
@@ -1298,37 +1361,59 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
           }
         }
       }
+      if tmp_lo.val != prev_lo || tmp_hi.val != prev_hi || tmp_na.val != prev_na {
+        first_lo[r] = tmp_lo.val
+        first_hi[r] = tmp_hi.val
+        first_non_ascii[r] = tmp_na.val
+        changed = true
+      }
     }
   }
   // Bottom-up SCC DAG pass (`sid = num_sccs - 1` down to `0`) computing exact
-  // `branch_sum_alts` with concurrent nullable-run fanout, non-tail recursive
-  // multiplicity (`non_tail_scc_refs >= 2`), and tiny helper-loop normalization
-  // (`ws`, `char*`).
+  // `entry_alts`, first-terminal-disjoint `branch_sum_alts`, non-tail recursive
+  // multiplicity (`non_tail_scc_refs >= 2`), and `var_len_span`.
+  let bucket_sum : FixedArray[Int32] = FixedArray::make(129, 0)
   for sid = scc_members.length() - 1; sid >= 0; sid = sid - 1 {
     let members = scc_members[sid]
+    let is_acyclic_single = members.length() == 1 && !in_cycle[members[0]]
     let mut scc_sum : Int32 = 0
     let mut scc_entry : Int32 = 0
+    let mut scc_span : Int32 = 0
     let mut non_tail_scc_refs : Int32 = 0
+    let mut null_peak_sum : Int32 = 0
+    let mut max_bucket_sum : Int32 = 0
+    if is_acyclic_single && self.rules[members[0]].alts.length() >= 2 {
+      for b = 0; b < 129; b = b + 1 {
+        bucket_sum[b] = 0
+      }
+    }
     for r in members {
       for alt in self.rules[r].alts {
         let alen = alt.length()
-        // Compute immediate entry fanout along the leading nullable prefix of `alt`.
+        if alen == 0 {
+          continue
+        }
+        // Compute immediate entry fanout & first-terminal mask along the leading nullable prefix.
         let mut alt_entry : Int32 = 0
-        let mut hit_non_null_entry = false
+        let mut alt_is_null = true
+        tmp_lo.val = 0UL
+        tmp_hi.val = 0UL
+        tmp_na.val = false
         for ei = 0; ei < alen; ei = ei + 1 {
           match alt[ei] {
-            CharRanges(_) => {
+            CharRanges(ranges) => {
+              add_ranges_to_first_mask(ranges, tmp_lo, tmp_hi, tmp_na)
               alt_entry += 1
-              hit_non_null_entry = true
+              alt_is_null = false
               break
             }
             RuleRef(t) => {
+              tmp_lo.val = tmp_lo.val | first_lo[t]
+              tmp_hi.val = tmp_hi.val | first_hi[t]
+              if first_non_ascii[t] {
+                tmp_na.val = true
+              }
               let e_contrib : Int32 = if scc_id[t] == sid {
-                1
-              } else if in_cycle[t] &&
-                self.rules[t].alts.length() <= 2 &&
-                max_reach_alts[t] <= 3 &&
-                branch_sum_alts[t] <= 8 {
                 1
               } else {
                 entry_alts[t]
@@ -1338,29 +1423,66 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                 alt_entry = fanout_cap
               }
               if !nullable[t] {
-                hit_non_null_entry = true
+                alt_is_null = false
                 break
               }
             }
           }
         }
-        if !hit_non_null_entry && alt_entry == 0 {
+        if alt_entry == 0 {
           alt_entry = 1
         }
         scc_entry += alt_entry
         if scc_entry > fanout_cap {
           scc_entry = fanout_cap
         }
+        // Compute peak concurrent stack count & variable-length span across `alt`,
+        // tracking entry-stack sum (`entry_run`), internal-peak sum (`peak_run`),
+        // and first-terminal mask (`run_lo/hi/na`) of the active nullable run so
+        // disjoint closing delimiters (e.g. `"` after `char*`) combine with entry
+        // stacks (`entry_run + 1`) rather than adding an unreachable internal peak.
         let mut alt_peak : Int32 = 1
-        let mut run_sum : Int32 = 0
+        let mut entry_run : Int32 = 0
+        let mut peak_run : Int32 = 0
+        let run_lo : Ref[UInt64] = { val: 0UL, }
+        let run_hi : Ref[UInt64] = { val: 0UL, }
+        let run_na : Ref[Bool] = { val: false, }
+        let elem_lo : Ref[UInt64] = { val: 0UL, }
+        let elem_hi : Ref[UInt64] = { val: 0UL, }
+        let elem_na : Ref[Bool] = { val: false, }
+        let mut alt_span : Int32 = 0
         for ei = 0; ei < alen; ei = ei + 1 {
           match alt[ei] {
-            CharRanges(_) => {
-              let cur = run_sum + 1
+            CharRanges(ranges) => {
+              let entry_cur = entry_run + 1
+              let mut cur = if entry_cur > peak_run {
+                entry_cur
+              } else {
+                peak_run
+              }
+              if peak_run > entry_run {
+                elem_lo.val = 0UL
+                elem_hi.val = 0UL
+                elem_na.val = false
+                add_ranges_to_first_mask(ranges, elem_lo, elem_hi, elem_na)
+                let overlaps = (elem_lo.val & run_lo.val) != 0UL ||
+                  (elem_hi.val & run_hi.val) != 0UL ||
+                  (elem_na.val && run_na.val)
+                if overlaps {
+                  let ov = peak_run + 1
+                  if ov > cur {
+                    cur = ov
+                  }
+                }
+              }
               if cur > alt_peak {
                 alt_peak = cur
               }
-              run_sum = 0
+              entry_run = 0
+              peak_run = 0
+              run_lo.val = 0UL
+              run_hi.val = 0UL
+              run_na.val = false
             }
             RuleRef(t) => {
               let is_same_scc = scc_id[t] == sid
@@ -1383,51 +1505,165 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                   non_tail_scc_refs += 1
                 }
               }
-              let is_tiny_helper = !is_same_scc &&
-                in_cycle[t] &&
-                self.rules[t].alts.length() <= 2 &&
-                max_reach_alts[t] <= 3 &&
-                branch_sum_alts[t] <= 8
-              let contrib : Int32 = if is_same_scc || is_tiny_helper {
+              let contrib : Int32 = if is_same_scc {
                 1
               } else {
                 branch_sum_alts[t]
               }
-              let t_entry : Int32 = if is_same_scc || is_tiny_helper {
-                1
-              } else {
-                entry_alts[t]
+              let t_entry : Int32 = if is_same_scc { 1 } else { entry_alts[t] }
+              if !is_same_scc {
+                let add_span = if nullable[t] {
+                  if in_cycle[t] {
+                    0
+                  } else {
+                    1 + var_len_span[t]
+                  }
+                } else {
+                  var_len_span[t]
+                }
+                alt_span += add_span
+                if alt_span > fanout_cap {
+                  alt_span = fanout_cap
+                }
               }
               if nullable[t] {
-                run_sum += contrib
-                if run_sum > fanout_cap {
-                  run_sum = fanout_cap
+                entry_run += t_entry
+                if entry_run > fanout_cap {
+                  entry_run = fanout_cap
                 }
-                if run_sum > alt_peak {
-                  alt_peak = run_sum
+                peak_run += contrib
+                if peak_run > fanout_cap {
+                  peak_run = fanout_cap
+                }
+                if !is_same_scc {
+                  run_lo.val = run_lo.val | first_lo[t]
+                  run_hi.val = run_hi.val | first_hi[t]
+                  if first_non_ascii[t] {
+                    run_na.val = true
+                  }
+                } else {
+                  run_lo.val = 0xFFFF_FFFF_FFFF_FFFFUL
+                  run_hi.val = 0xFFFF_FFFF_FFFF_FFFFUL
+                  run_na.val = true
+                }
+                if peak_run > alt_peak {
+                  alt_peak = peak_run
                 }
               } else {
-                let entry_cur = run_sum + t_entry
-                let cur = if entry_cur > contrib { entry_cur } else { contrib }
+                let entry_cur = entry_run + t_entry
+                let mut cur = if entry_cur > contrib {
+                  entry_cur
+                } else {
+                  contrib
+                }
+                if peak_run > cur {
+                  cur = peak_run
+                }
+                if peak_run > 0 {
+                  let overlaps = (first_lo[t] & run_lo.val) != 0UL ||
+                    (first_hi[t] & run_hi.val) != 0UL ||
+                    (first_non_ascii[t] && run_na.val)
+                  if overlaps {
+                    let ov = peak_run + contrib
+                    let ov_clamped = if ov > fanout_cap {
+                      fanout_cap
+                    } else {
+                      ov
+                    }
+                    if ov_clamped > cur {
+                      cur = ov_clamped
+                    }
+                  }
+                }
                 if cur > alt_peak {
                   alt_peak = cur
                 }
-                run_sum = if ends_nullable[t] { 1 } else { 0 }
+                if ends_nullable[t] {
+                  entry_run = 1
+                  peak_run = 1
+                  run_lo.val = 0xFFFF_FFFF_FFFF_FFFFUL
+                  run_hi.val = 0xFFFF_FFFF_FFFF_FFFFUL
+                  run_na.val = true
+                } else {
+                  entry_run = 0
+                  peak_run = 0
+                  run_lo.val = 0UL
+                  run_hi.val = 0UL
+                  run_na.val = false
+                }
               }
             }
           }
         }
-        if run_sum >= 2 {
-          let end_peak = run_sum + 1
+        if entry_run >= 2 {
+          let end_peak = entry_run + 1
           if end_peak > alt_peak {
             alt_peak = end_peak
           }
         }
-        scc_sum += alt_peak
-        if scc_sum > fanout_cap {
-          scc_sum = fanout_cap
+        if alt_span > scc_span {
+          scc_span = alt_span
+        }
+        if is_acyclic_single && self.rules[members[0]].alts.length() >= 2 {
+          if alt_is_null {
+            null_peak_sum += alt_peak
+            if null_peak_sum > fanout_cap {
+              null_peak_sum = fanout_cap
+            }
+          }
+          let mut m_lo = tmp_lo.val
+          let mut bit_idx = 0
+          while m_lo != 0UL {
+            if (m_lo & 1UL) != 0UL {
+              let nv = bucket_sum[bit_idx] + alt_peak
+              let clamped = if nv > fanout_cap { fanout_cap } else { nv }
+              bucket_sum[bit_idx] = clamped
+              if clamped > max_bucket_sum {
+                max_bucket_sum = clamped
+              }
+            }
+            m_lo = m_lo >> 1
+            bit_idx += 1
+          }
+          let mut m_hi = tmp_hi.val
+          bit_idx = 64
+          while m_hi != 0UL {
+            if (m_hi & 1UL) != 0UL {
+              let nv = bucket_sum[bit_idx] + alt_peak
+              let clamped = if nv > fanout_cap { fanout_cap } else { nv }
+              bucket_sum[bit_idx] = clamped
+              if clamped > max_bucket_sum {
+                max_bucket_sum = clamped
+              }
+            }
+            m_hi = m_hi >> 1
+            bit_idx += 1
+          }
+          if tmp_na.val {
+            let nv = bucket_sum[128] + alt_peak
+            let clamped = if nv > fanout_cap { fanout_cap } else { nv }
+            bucket_sum[128] = clamped
+            if clamped > max_bucket_sum {
+              max_bucket_sum = clamped
+            }
+          }
+        } else {
+          scc_sum += alt_peak
+          if scc_sum > fanout_cap {
+            scc_sum = fanout_cap
+          }
         }
       }
+    }
+    if scc_entry == 0 {
+      scc_entry = 1
+    }
+    if is_acyclic_single && self.rules[members[0]].alts.length() >= 2 {
+      let grouped = max_bucket_sum + null_peak_sum
+      let clamped_g = if grouped > fanout_cap { fanout_cap } else { grouped }
+      scc_sum = if scc_entry > clamped_g { scc_entry } else { clamped_g }
+    } else if scc_sum == 0 {
+      scc_sum = 1
     }
     if non_tail_scc_refs >= 2 {
       scc_sum = fanout_cap
@@ -1435,6 +1671,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
     for r in members {
       entry_alts[r] = scc_entry
       branch_sum_alts[r] = scc_sum
+      var_len_span[r] = scc_span
     }
   }
   // 2. Order rules by descending `branch_sum_alts` then `max_reach_alts` (tie-breaking
@@ -1477,21 +1714,36 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         non_empty += 1
       }
     }
-    // Check whether this single-alt rule repeats the same `RuleRef` (e.g., lowered
-    // regex quantifier `(?:a{1,65}?){65}` even when preceded by `^x{80}` or `^x{500}`).
+    // Check whether this single-alt rule repeats the same non-helper `RuleRef`
+    // (e.g., lowered regex quantifiers `(?:a{1,350}){7}` or `(?:a1|a2|a3|a4|b{1,120}?){40}`
+    // even when preceded by a long fixed prefix like `^x{80}`).
     let mut repeated_ref_start : Int32 = -1
-    if alts.length() == 1 && alts[0].length() >= 8 {
+    let mut repeated_can_exceed = false
+    if alts.length() == 1 && alts[0].length() >= 3 {
       let ref_counts : Map[Int32, Int32] = Map([])
       let ref_first_pos : Map[Int32, Int32] = Map([])
       for elem_i = 0; elem_i < alts[0].length(); elem_i = elem_i + 1 {
         match alts[0][elem_i] {
           RuleRef(t) => {
+            if in_cycle[t] && branch_sum_alts[t] <= 1 {
+              continue
+            }
             let cnt = ref_counts.get(t).unwrap_or(0) + 1
             ref_counts[t] = cnt
             if !ref_first_pos.contains(t) {
               ref_first_pos[t] = elem_i
             }
-            if cnt >= 8 && repeated_ref_start < 0 {
+            let span = var_len_span[t]
+            let has_var_len = span >= 1 || nullable[t] || ends_nullable[t]
+            let high_risk = (cnt >= 8 && has_var_len) ||
+              (cnt >= 3 && span >= 8) ||
+              (cnt >= 2 && span >= 1 && cnt * (span + 1) > safe_cap)
+            if high_risk {
+              if repeated_ref_start < 0 {
+                repeated_ref_start = ref_first_pos.get(t).unwrap_or(elem_i)
+              }
+              repeated_can_exceed = true
+            } else if cnt >= 8 && repeated_ref_start < 0 {
               repeated_ref_start = ref_first_pos.get(t).unwrap_or(elem_i)
             }
           }
@@ -1518,7 +1770,12 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         return true
       }
       if self.probe_shared_prefix_overflow(
-          rep_stacks, safe_cap, scratch, global_steps,
+          rep_stacks,
+          safe_cap,
+          scratch,
+          global_steps,
+          can_exceed_cap=repeated_can_exceed,
+          probe_all_starts=repeated_can_exceed,
         ) {
         return true
       }
@@ -1544,7 +1801,11 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
               }
               if sub_non_empty >= 1 &&
                 self.probe_shared_prefix_overflow(
-                  sub_stacks, safe_cap, scratch, global_steps,
+                  sub_stacks,
+                  safe_cap,
+                  scratch,
+                  global_steps,
+                  can_exceed_cap=branch_sum_alts[t] > safe_cap,
                 ) {
                 return true
               }
