@@ -4793,3 +4793,146 @@ test "adversarial R23: vocab-gated indexing, unified embedded vocab fallback, ca
     cg_99x.matches("\"axaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxaxax\""),
   )
 }
+
+///|
+test "adversarial R24: bundled & colliding metaschema vocab parity (R24-P0-01), real-escape & nullable-delimiter feasibility (R24-P1-01/02), direct-export dialect gate & non-ASCII delimiter (R24-P2-01)" {
+  // 1. Codex R24-P0-01: Bundled core-only metaschema inside `$defs` prevents
+  //    inactive `not` from registering `$dynamicAnchor` across Validator & Decoder.
+  let bundled_dyn =
+    #|{"$schema":"https://x.test/meta","$dynamicRef":"https://x.test/u#a","$defs":{"meta":{"$id":"https://x.test/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true}},"u":{"$id":"https://x.test/u","$schema":"https://json-schema.org/draft/2020-12/schema","$dynamicAnchor":"a","type":"string"}},"not":{"$dynamicAnchor":"a"}}
+  let v_bd = @moon-gbnf.Draft202012Validator::new(bundled_dyn).unwrap()
+  assert_false(v_bd.is_valid("false"))
+  assert_true(v_bd.is_valid("\"ok\""))
+  for force_l2 in [false, true] {
+    let d_bd = @moon-gbnf.SchemaDecoder::new(bundled_dyn, force_layer2=force_l2).unwrap()
+    assert_false(d_bd.matches("false"))
+    assert_true(d_bd.matches("\"ok\""))
+    d_bd.reset()
+    let _ = d_bd.accept_str("false")
+    assert_false(d_bd.is_complete())
+    assert_eq(d_bd.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+  }
+
+  // 2. Gemini R24-P0-01 Variants 1 & 2: Self-embedded core-only metaschema in `$defs`
+  //    prevents inactive `not` from contaminating `phase1_eligible`.
+  let self_core =
+    #|{"$schema":"https://x.test/self-core","$defs":{"meta":{"$id":"https://x.test/self-core","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true}}},"not":{"$id":"https://x.test/u","type":"string"},"$ref":"https://x.test/u"}
+  let rems_u : Map[String, String] = Map([
+    ("https://x.test/u", "{\"$id\":\"https://x.test/u\",\"type\":\"string\"}"),
+  ])
+  let v_sc = @moon-gbnf.Draft202012Validator::new(self_core, remotes=rems_u).unwrap()
+  assert_false(v_sc.is_valid("false"))
+  assert_true(v_sc.is_valid("\"ok\""))
+  for force_l2 in [false, true] {
+    let d_sc = @moon-gbnf.SchemaDecoder::new(
+      self_core,
+      remotes=rems_u,
+      force_layer2=force_l2,
+    ).unwrap()
+    assert_false(d_sc.matches("false"))
+    assert_true(d_sc.matches("\"ok\""))
+  }
+
+  let sub_core =
+    #|{"$defs":{"meta":{"$id":"https://x.test/my-core-meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true}},"sub":{"$id":"https://x.test/sub","$schema":"https://x.test/my-core-meta","not":{"$id":"https://x.test/u","type":"string"}}},"$ref":"https://x.test/u"}
+  let v_sub_no = @moon-gbnf.Draft202012Validator::new(sub_core).unwrap()
+  assert_true(
+    v_sub_no.validate("false")
+    is Err(@moon-gbnf.Draft202012Error::UnresolvedRef(_)),
+  )
+  let v_sub = @moon-gbnf.Draft202012Validator::new(sub_core, remotes=rems_u).unwrap()
+  assert_false(v_sub.is_valid("false"))
+  let d_sub = @moon-gbnf.SchemaDecoder::new(sub_core, remotes=rems_u).unwrap()
+  assert_false(d_sub.matches("false"))
+  d_sub.reset()
+  let _ = d_sub.accept_str("false")
+  assert_false(d_sub.is_complete())
+  assert_eq(d_sub.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+
+  // 3. Gemini R24-P0-01 Variant 3: Colliding/overridden metaschema where winner omits
+  //    `$vocabulary` is NOT poisoned by losing doc's `$vocabulary` (including root overriding meta/core).
+  let rems_col : Map[String, String] = Map([
+    (
+      "https://x.test/m1", "{\"$id\":\"https://x.test/meta\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\"}",
+    ),
+    (
+      "https://x.test/m2", "{\"$id\":\"https://x.test/meta\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true}}",
+    ),
+  ])
+  let root_col =
+    #|{"$schema":"https://x.test/meta","properties":{"x":{"$id":"https://x.test/child","$defs":{"s":{"type":"string"}},"$ref":"#/$defs/s"}}}
+  let v_col = @moon-gbnf.Draft202012Validator::new(root_col, remotes=rems_col).unwrap()
+  assert_true(v_col.is_valid("{\"x\":\"ok\"}"))
+  assert_false(v_col.is_valid("{\"x\":1}"))
+  let root_override_core =
+    #|{"$id":"https://json-schema.org/draft/2020-12/meta/core","$schema":"https://json-schema.org/draft/2020-12/meta/core","properties":{"x":{"$id":"https://x.test/child2","$defs":{"s":{"type":"string"}},"$ref":"#/$defs/s"}}}
+  let v_oc = @moon-gbnf.Draft202012Validator::new(root_override_core).unwrap()
+  assert_true(v_oc.is_valid("{\"x\":\"ok\"}"))
+  assert_false(v_oc.is_valid("{\"x\":1}"))
+
+  // 4. Gemini R24-P1-01: Real JSON escapes in char classes (`[a\\]`, `[a\n]`, `[a\t]`, `[a\r]`, `[a"]`, `[a\u0001]`)
+  for
+    pat in [
+      "^(?:[a\\\\\\\\]{1,350}[b\\\\\\\\]){7}$", "^(?:[a\\\\n]{1,350}[b\\\\n]){7}$",
+      "^(?:[a\\\\t]{1,350}[b\\\\t]){7}$", "^(?:[a\\\\r]{1,350}[b\\\\r]){7}$", "^(?:[a\\\"]{1,350}[b\\\"]){7}$",
+      "^(?:[a\\\\u0001]{1,350}[b\\\\u0001]){7}$",
+    ] {
+    match
+      @moon-gbnf.compile_json_schema(
+        "{\"type\":\"string\",\"pattern\":\"" + pat + "\"}",
+      ) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+        assert_true(msg.contains("safe active-stack threshold"))
+      _ => abort("expected safe active-stack threshold rejection on " + pat)
+    }
+  }
+
+  // 5. Gemini R24-P1-02 & Codex R24-P1-01: Nullable delimiters never reset variable-length spans
+  for
+    pat in [
+      "^(?:a{1,350}b?){7}$", "^(?:a{1,350}(?:bc)?){7}$", "^(?:a{1,350}b{0,3}){7}$",
+      "^(?:(?:c?a{1,350})b?){7}$", "^a{1,350}b?a{1,350}b?a{1,350}b?a{1,350}b?a{1,350}b?a{1,350}b?a{1,350}$",
+    ] {
+    match
+      @moon-gbnf.compile_json_schema(
+        "{\"type\":\"string\",\"pattern\":\"" + pat + "\"}",
+      ) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+        assert_true(msg.contains("safe active-stack threshold"))
+      _ => abort("expected safe active-stack threshold rejection on " + pat)
+    }
+  }
+  match
+    @moon-gbnf.compile_json_schema(
+      "{\"anyOf\":[{\"type\":\"string\",\"pattern\":\"^(?:a{1,350}b?){7}$\"},{\"type\":\"string\",\"pattern\":\"^z$\"}]}",
+    ) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("safe active-stack threshold"))
+    _ =>
+      abort(
+        "expected safe active-stack threshold rejection on anyOf (a{1,350}b?){7}",
+      )
+  }
+
+  // 6. Codex R24-P1-02: Direct Layer 1 exports fail closed on restricted/custom `$schema` dialects
+  let restricted_schema =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/meta/applicator","oneOf":[{"type":"string"},{"type":"boolean"}]}
+  assert_true(
+    @moon-gbnf.compile_json_schema(restricted_schema)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  assert_true(
+    @moon-gbnf.json_schema_to_gbnf(restricted_schema)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 7. Codex R24-P2-01: Non-ASCII distinct delimiter `^(?:α{1,99}β){22}$` compiles cleanly
+  let cg_greek = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:α{1,99}β){22}$\"}",
+  ).unwrap()
+  assert_true(
+    cg_greek.matches(
+      "\"αβαβαβαβαβαβαβαβαβαβαβαβαβαβαβαβαβαβαβαβαβαβ\"",
+    ),
+  )
+}

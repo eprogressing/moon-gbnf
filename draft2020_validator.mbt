@@ -275,6 +275,64 @@ fn default_vocab_config(format_assertion : Bool) -> VocabConfig {
 }
 
 ///|
+/// Implementation-defined single-vocabulary `VocabConfig` policy when a schema
+/// directly specifies one of the eight built-in Draft 2020-12 individual
+/// vocabulary meta-schemas as `$schema` (kept separate from the upstream JSON
+/// documents, which omit `$vocabulary`, and active only when the built-in
+/// meta-schema resource has not been overridden by a caller document).
+fn builtin_single_vocab_config(
+  uri : String,
+  global_format_assertion : Bool,
+) -> VocabConfig? {
+  match strip_empty_fragment(uri) {
+    "https://json-schema.org/draft/2020-12/meta/core"
+    | "https://json-schema.org/draft/2020-12/meta/meta-data"
+    | "https://json-schema.org/draft/2020-12/meta/format-annotation"
+    | "https://json-schema.org/draft/2020-12/meta/content" =>
+      Some({
+        applicator: false,
+        unevaluated: false,
+        validation: false,
+        format_assertion: global_format_assertion,
+        format_assertion_vocab: false,
+      })
+    "https://json-schema.org/draft/2020-12/meta/applicator" =>
+      Some({
+        applicator: true,
+        unevaluated: false,
+        validation: false,
+        format_assertion: global_format_assertion,
+        format_assertion_vocab: false,
+      })
+    "https://json-schema.org/draft/2020-12/meta/unevaluated" =>
+      Some({
+        applicator: false,
+        unevaluated: true,
+        validation: false,
+        format_assertion: global_format_assertion,
+        format_assertion_vocab: false,
+      })
+    "https://json-schema.org/draft/2020-12/meta/validation" =>
+      Some({
+        applicator: false,
+        unevaluated: false,
+        validation: true,
+        format_assertion: global_format_assertion,
+        format_assertion_vocab: false,
+      })
+    "https://json-schema.org/draft/2020-12/meta/format-assertion" =>
+      Some({
+        applicator: false,
+        unevaluated: false,
+        validation: false,
+        format_assertion: true,
+        format_assertion_vocab: true,
+      })
+    _ => None
+  }
+}
+
+///|
 /// Resolve the active `VocabConfig` for a metaschema URI (if present), falling back
 /// to `fallback` if `meta_uri_opt` is `None` or declares no `$vocabulary`.
 fn resolve_dialect_vocab_uri(
@@ -295,7 +353,17 @@ fn resolve_dialect_vocab_uri(
     Object(meta_obj) =>
       match meta_obj.get("$vocabulary") {
         Some(Object(vm)) => vm
-        _ => return Ok(fallback)
+        _ =>
+          if meta_res.is_builtin {
+            return Ok(
+              builtin_single_vocab_config(
+                meta_res.canonical_uri,
+                global_format_assertion,
+              ).unwrap_or(fallback),
+            )
+          } else {
+            return Ok(fallback)
+          }
       }
     _ => return Ok(fallback)
   }
@@ -558,8 +626,7 @@ fn preindex_enum_cache(
     if registry.collided_uris.contains(res.canonical_uri) {
       return
     }
-    let (has_app, has_uneval, has_content) = lookup_dialect_schema_flags(
-      registry.dialect_vocab_flags,
+    let (has_app, has_uneval, has_content) = registry.lookup_vocab_flags(
       res.dialect_schema_uri,
     )
     let work : Array[(Json, PtrNode, Int32, Bool)] = [

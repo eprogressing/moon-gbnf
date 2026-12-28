@@ -20,6 +20,7 @@ fn SchemaRegistry::resolve_ref(
         canonical_uri: norm_base,
         schema: Json::object(Map([])),
         dialect_schema_uri: None,
+        is_builtin: false,
         embedded_trie: EmbeddedTrieNode::new(),
         anchors: Map([]),
         dynamic_anchors: Map([]),

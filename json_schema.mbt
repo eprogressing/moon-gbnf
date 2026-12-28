@@ -4615,6 +4615,37 @@ fn compile_json_schema_with_gbnf(
     Ok(d) => d
     Err(e) => return Err(InvalidJson(e))
   }
+  // Strict Fail-Closed (Draft 2020-12 Core §8.1.2): custom or restricted
+  // `$schema` dialects (e.g. `meta/core`, `meta/applicator`, `meta/format-assertion`,
+  // or user metaschemas) alter active vocabularies and require Layer 2 `SchemaDecoder`.
+  match doc {
+    Object(obj) =>
+      match obj.get("$schema") {
+        Some(String(s)) => {
+          let norm = strip_empty_fragment(s)
+          if norm != "https://json-schema.org/draft/2020-12/schema" &&
+            norm != "http://json-schema.org/draft/2020-12/schema" &&
+            norm != "https://json-schema.org/draft/2019-09/schema" &&
+            norm != "http://json-schema.org/draft/2019-09/schema" &&
+            norm != "http://json-schema.org/draft-07/schema" &&
+            norm != "https://json-schema.org/draft-07/schema" &&
+            norm != "http://json-schema.org/draft-06/schema" &&
+            norm != "https://json-schema.org/draft-06/schema" &&
+            norm != "http://json-schema.org/draft-04/schema" &&
+            norm != "https://json-schema.org/draft-04/schema" {
+            return Err(
+              UnsupportedSchema(
+                "custom or restricted $schema dialect '\{s}' is unsupported in Layer 1 pure GBNF (use SchemaDecoder)",
+              ),
+            )
+          }
+        }
+        Some(_) =>
+          return Err(UnsupportedSchema("'$schema' must be a JSON string"))
+        None => ()
+      }
+    _ => ()
+  }
   // Strict Fail-Closed (Draft 2020-12 Core §8.2.1): embedded `$id` subschemas establish
   // independent base URIs / `$defs` scopes that require resource-aware Layer 2 `SchemaDecoder`.
   if schema_has_embedded_id(doc, true) {

@@ -102,7 +102,7 @@ THE SOFTWARE.
 
 ## `json-schema-org/json-schema-spec` Draft 2020-12 Meta-Schema Documents
 
-- **Component**: Nine official JSON Schema Draft 2020-12 standard meta-schema documents embedded verbatim for offline zero-FFI `$schema` and `$vocabulary` resolution:
+- **Component**: Nine official JSON Schema Draft 2020-12 standard meta-schema documents embedded for offline zero-FFI `$schema` and `$vocabulary` resolution (without injected `$vocabulary` fields on the eight individual vocabulary meta-schemas; implementation-specific single-vocabulary policy is kept separate in MoonBit code):
   1. `https://json-schema.org/draft/2020-12/schema`
   2. `https://json-schema.org/draft/2020-12/meta/core`
   3. `https://json-schema.org/draft/2020-12/meta/applicator`

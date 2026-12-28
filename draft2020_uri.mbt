@@ -5,11 +5,15 @@
 //
 // Third-party attribution:
 // The nine official JSON Schema Draft 2020-12 standard meta-schema documents
-// embedded verbatim in `builtin_draft2020_12_metaschemas()` originate from
+// embedded in `builtin_draft2020_12_metaschemas()` originate from
 // `json-schema-org/json-schema-spec` (https://github.com/json-schema-org/json-schema-spec)
 // and are redistributed under the BSD-3-Clause license (elected from the
 // upstream BSD-3-Clause / AFL-3.0 dual license):
 //   Copyright (c) 2022 JSON Schema Specification Authors
+// Implementation-specific single-vocabulary policy for referencing an individual
+// vocabulary meta-schema URI directly as `$schema` is kept separate from the
+// upstream JSON documents in `builtin_single_vocab_schema_flags` /
+// `builtin_single_vocab_config`.
 // See `licenses/LICENSE-json-schema-spec-BSD3.txt` and `THIRD_PARTY_LICENSES.md`.
 
 ///|
@@ -846,6 +850,7 @@ priv struct SchemaResource {
   canonical_uri : String
   schema : Json
   dialect_schema_uri : String?
+  is_builtin : Bool
   embedded_trie : EmbeddedTrieNode
   anchors : Map[String, (Json, PtrNode)]
   dynamic_anchors : Map[String, (Json, PtrNode)]
@@ -884,7 +889,6 @@ priv struct SchemaRegistry {
   resources : Map[String, SchemaResource]
   collided_uris : Map[String, Bool]
   dialect_collided_uris : Map[String, Bool]
-  dialect_vocab_flags : Map[String, (Bool, Bool, Bool)]
   root_uri : String
   root_res : SchemaResource
 }
@@ -947,6 +951,164 @@ fn is_default_draft2020_dialect(dialect_uri : String?) -> Bool {
     Some(d) => strip_empty_fragment(d) == default_draft2020_metaschema_uri
     None => true
   }
+}
+
+///|
+/// Implementation-defined single-vocabulary schema-position flags `(applicator,
+/// unevaluated, content)` when a schema directly references one of the eight
+/// built-in Draft 2020-12 individual vocabulary meta-schemas as `$schema` (kept
+/// separate from the upstream JSON documents, which carry no `$vocabulary` key).
+fn builtin_single_vocab_schema_flags(uri : String) -> (Bool, Bool, Bool)? {
+  match strip_empty_fragment(uri) {
+    "https://json-schema.org/draft/2020-12/meta/core" =>
+      Some((false, false, false))
+    "https://json-schema.org/draft/2020-12/meta/applicator" =>
+      Some((true, false, false))
+    "https://json-schema.org/draft/2020-12/meta/unevaluated" =>
+      Some((false, true, false))
+    "https://json-schema.org/draft/2020-12/meta/validation" =>
+      Some((false, false, false))
+    "https://json-schema.org/draft/2020-12/meta/meta-data" =>
+      Some((false, false, false))
+    "https://json-schema.org/draft/2020-12/meta/format-annotation" =>
+      Some((false, false, false))
+    "https://json-schema.org/draft/2020-12/meta/format-assertion" =>
+      Some((false, false, false))
+    "https://json-schema.org/draft/2020-12/meta/content" =>
+      Some((false, false, true))
+    _ => None
+  }
+}
+
+///|
+/// Derive effective `(applicator, unevaluated, content)` schema-position flags
+/// for a registered metaschema resource directly from `self.resources` so
+/// post-initialization traversals (`traverse_pointer_with_resources`,
+/// `preindex_enum_cache`) can never diverge from `resolve_dialect_vocab_uri`.
+fn SchemaRegistry::lookup_vocab_flags(
+  self : SchemaRegistry,
+  dialect_uri : String?,
+) -> (Bool, Bool, Bool) {
+  let meta_uri = match dialect_uri {
+    Some(s) => s
+    None => return (true, true, true)
+  }
+  let meta_res = match self.lookup_resource(meta_uri) {
+    Some(r) => r
+    None => return (true, true, true)
+  }
+  match extract_metaschema_vocab_flags(meta_res.schema) {
+    Some(flags) => flags
+    None =>
+      if meta_res.is_builtin {
+        builtin_single_vocab_schema_flags(meta_res.canonical_uri).unwrap_or(
+          (true, true, true),
+        )
+      } else {
+        (true, true, true)
+      }
+  }
+}
+
+///|
+/// Pre-collect embedded `$id` metaschema `$vocabulary` flags from `doc` using
+/// the currently known `dialect_vocab_flags`, bounded by `budget` nodes and
+/// never overwriting top-level document winners in `top_level_flag_uris`.
+/// Returns `true` if any new embedded metaschema flag entry was added.
+fn precollect_embedded_vocab_flags(
+  doc : Json,
+  initial_base : String,
+  dialect_vocab_flags : Map[String, (Bool, Bool, Bool)],
+  top_level_flag_uris : Map[String, Bool],
+  budget : Ref[Int32],
+) -> Bool {
+  let base_norm = strip_empty_fragment(initial_base)
+  let root_uri = match doc {
+    Object(obj) =>
+      match obj.get("$id") {
+        Some(String(id_str)) if is_valid_id_value(id_str) =>
+          strip_empty_fragment(resolve_uri_ref(base_norm, id_str))
+        _ => base_norm
+      }
+    _ => base_norm
+  }
+  let root_dialect : String? = match doc {
+    Object(obj) =>
+      match obj.get("$schema") {
+        Some(String(s)) => Some(s)
+        _ => Some(default_draft2020_metaschema_uri)
+      }
+    _ => Some(default_draft2020_metaschema_uri)
+  }
+  let work : Array[(Json, String, String?, Bool)] = [
+    (doc, root_uri, root_dialect, true),
+  ]
+  let mut added = false
+  let max_precollect_nodes : Int32 = 65_536
+  while work.length() > 0 && budget.val < max_precollect_nodes {
+    let (node, cur_base, cur_dialect, is_root) = match work.pop() {
+      Some(item) => item
+      None => break
+    }
+    budget.val += 1
+    let obj = match node {
+      Object(m) => m
+      _ => continue
+    }
+    let (active_base, active_dialect) = if !is_root {
+      match obj.get("$id") {
+        Some(String(id_str)) if is_valid_id_value(id_str) => {
+          let new_uri = strip_empty_fragment(resolve_uri_ref(cur_base, id_str))
+          let child_dialect = match obj.get("$schema") {
+            Some(String(s)) => Some(s)
+            _ => cur_dialect
+          }
+          if new_uri.length() > 0 &&
+            !top_level_flag_uris.contains(new_uri) &&
+            !dialect_vocab_flags.contains(new_uri) {
+            match extract_metaschema_vocab_flags(node) {
+              Some(flags) => {
+                dialect_vocab_flags[new_uri] = flags
+                added = true
+              }
+              None => ()
+            }
+          }
+          (new_uri, child_dialect)
+        }
+        _ => (cur_base, cur_dialect)
+      }
+    } else {
+      (cur_base, cur_dialect)
+    }
+    let (has_app, has_uneval, has_content) = lookup_dialect_schema_flags(
+      dialect_vocab_flags, active_dialect,
+    )
+    obj.each(fn(k, v) {
+      if is_single_subschema_keyword_for_vocab(
+          k, has_app, has_uneval, has_content,
+        ) {
+        work.push((v, active_base, active_dialect, false))
+      } else if is_array_subschema_keyword_for_vocab(k, has_app) {
+        match v {
+          Array(arr) =>
+            for item in arr {
+              work.push((item, active_base, active_dialect, false))
+            }
+          _ => ()
+        }
+      } else if is_map_subschema_keyword_for_vocab(k, active_dialect, has_app) {
+        match v {
+          Object(submap) =>
+            submap.each(fn(_, subv) {
+              work.push((subv, active_base, active_dialect, false))
+            })
+          _ => ()
+        }
+      }
+    })
+  }
+  added
 }
 
 ///|
@@ -1233,6 +1395,7 @@ fn index_subschema(
             canonical_uri: new_uri,
             schema: node,
             dialect_schema_uri: child_dialect,
+            is_builtin: false,
             embedded_trie: EmbeddedTrieNode::new(),
             anchors: Map([]),
             dynamic_anchors: Map([]),
@@ -1410,6 +1573,7 @@ fn index_document(
   doc : Json,
   initial_base : String,
   prefer_override~ : Bool = false,
+  is_builtin~ : Bool = false,
 ) -> Result[(String, SchemaResource), String] {
   let base_norm = strip_empty_fragment(initial_base)
   let canonical_uri = match doc {
@@ -1436,6 +1600,7 @@ fn index_document(
     canonical_uri,
     schema: doc,
     dialect_schema_uri,
+    is_builtin,
     embedded_trie: EmbeddedTrieNode::new(),
     anchors: Map([]),
     dynamic_anchors: Map([]),
@@ -1532,34 +1697,44 @@ fn SchemaRegistry::new(
   let next_res_id : Ref[Int32] = { val: 1, }
   let eq_steps : Ref[Int32] = { val: 0, }
 
-  let record_vocab_flags = fn(
+  let top_level_flag_uris : Map[String, Bool] = Map([])
+  let record_top_level_vocab_flags = fn(
     doc : Json,
     initial_base : String,
     override_existing : Bool,
+    is_builtin_doc : Bool,
   ) {
-    match extract_metaschema_vocab_flags(doc) {
-      Some(flags) => {
-        let base_norm = strip_empty_fragment(initial_base)
-        let canonical_uri = match doc {
-          Object(obj) =>
-            match obj.get("$id") {
-              Some(String(id_str)) if is_valid_id_value(id_str) =>
-                strip_empty_fragment(resolve_uri_ref(base_norm, id_str))
-              _ => base_norm
-            }
+    let base_norm = strip_empty_fragment(initial_base)
+    let canonical_uri = match doc {
+      Object(obj) =>
+        match obj.get("$id") {
+          Some(String(id_str)) if is_valid_id_value(id_str) =>
+            strip_empty_fragment(resolve_uri_ref(base_norm, id_str))
           _ => base_norm
         }
-        if canonical_uri.length() > 0 &&
-          (override_existing || !dialect_vocab_flags.contains(canonical_uri)) {
-          dialect_vocab_flags[canonical_uri] = flags
+      _ => base_norm
+    }
+    let flags = match extract_metaschema_vocab_flags(doc) {
+      Some(f) => f
+      None =>
+        if is_builtin_doc {
+          builtin_single_vocab_schema_flags(canonical_uri).unwrap_or(
+            (true, true, true),
+          )
+        } else {
+          (true, true, true)
         }
-        if base_norm.length() > 0 &&
-          base_norm != canonical_uri &&
-          (override_existing || !dialect_vocab_flags.contains(base_norm)) {
-          dialect_vocab_flags[base_norm] = flags
-        }
-      }
-      None => ()
+    }
+    if canonical_uri.length() > 0 &&
+      (override_existing || !top_level_flag_uris.contains(canonical_uri)) {
+      dialect_vocab_flags[canonical_uri] = flags
+      top_level_flag_uris[canonical_uri] = true
+    }
+    if base_norm.length() > 0 &&
+      base_norm != canonical_uri &&
+      (override_existing || !top_level_flag_uris.contains(base_norm)) {
+      dialect_vocab_flags[base_norm] = flags
+      top_level_flag_uris[base_norm] = true
     }
   }
 
@@ -1577,8 +1752,11 @@ fn SchemaRegistry::new(
   explicit_remote_uris.sort()
   bare_remote_uris.sort()
 
-  // Pre-collect metaschema `$vocabulary` flags before indexing any document so
-  // `index_subschema` knows each dialect's active schema-position vocabularies.
+  // Pre-collect metaschema `$vocabulary` flags in exact `resources` winner order
+  // (built-ins -> explicit remotes -> root override -> bare remotes -> embedded
+  // `$id` metaschemas) so winning docs without `$vocabulary` are never poisoned
+  // by losing/overridden docs and bundled `$defs` metaschemas are discovered
+  // before Phase 1 indexing runs.
   let metas = builtin_draft2020_12_metaschemas()
   let parsed_metas : Array[(String, Json)] = []
   metas.each(fn(uri, json_str) {
@@ -1586,22 +1764,57 @@ fn SchemaRegistry::new(
     match parsed {
       Some(doc) => {
         parsed_metas.push((uri, doc))
-        record_vocab_flags(doc, uri, false)
+        record_top_level_vocab_flags(doc, uri, false, true)
       }
       None => ()
     }
   })
   for uri in explicit_remote_uris {
     match remotes.get(uri) {
-      Some(doc) => record_vocab_flags(doc, uri, false)
+      Some(doc) => record_top_level_vocab_flags(doc, uri, false, false)
       None => ()
     }
   }
-  record_vocab_flags(root_schema, "", true)
+  record_top_level_vocab_flags(root_schema, "", true, false)
   for uri in bare_remote_uris {
     match remotes.get(uri) {
-      Some(doc) => record_vocab_flags(doc, uri, false)
+      Some(doc) => record_top_level_vocab_flags(doc, uri, false, false)
       None => ()
+    }
+  }
+  // Bounded fixed-point discovery of bundled/embedded `$id` metaschemas.
+  let precollect_budget : Ref[Int32] = { val: 0, }
+  for _pass = 0; _pass < 8; _pass = _pass + 1 {
+    let mut changed_flags = false
+    for uri in explicit_remote_uris {
+      match remotes.get(uri) {
+        Some(doc) =>
+          if precollect_embedded_vocab_flags(
+              doc, uri, dialect_vocab_flags, top_level_flag_uris, precollect_budget,
+            ) {
+            changed_flags = true
+          }
+        None => ()
+      }
+    }
+    if precollect_embedded_vocab_flags(
+        root_schema, "", dialect_vocab_flags, top_level_flag_uris, precollect_budget,
+      ) {
+      changed_flags = true
+    }
+    for uri in bare_remote_uris {
+      match remotes.get(uri) {
+        Some(doc) =>
+          if precollect_embedded_vocab_flags(
+              doc, uri, dialect_vocab_flags, top_level_flag_uris, precollect_budget,
+            ) {
+            changed_flags = true
+          }
+        None => ()
+      }
+    }
+    if !changed_flags || precollect_budget.val >= 65_536 {
+      break
     }
   }
 
@@ -1618,6 +1831,7 @@ fn SchemaRegistry::new(
       eq_steps,
       pair.1,
       pair.0,
+      is_builtin=true,
     )
   }
 
@@ -1743,14 +1957,7 @@ fn SchemaRegistry::new(
     }
   }
 
-  Ok({
-    resources,
-    collided_uris,
-    dialect_collided_uris,
-    dialect_vocab_flags,
-    root_uri,
-    root_res,
-  })
+  Ok({ resources, collided_uris, dialect_collided_uris, root_uri, root_res, })
 }
 
 ///|
@@ -1814,8 +2021,7 @@ fn SchemaRegistry::traverse_pointer_with_resources(
       _ => return None
     }
 
-    let (has_app, has_uneval, has_content) = lookup_dialect_schema_flags(
-      self.dialect_vocab_flags,
+    let (has_app, has_uneval, has_content) = self.lookup_vocab_flags(
       active_res.dialect_schema_uri,
     )
     let next_state = match state {
@@ -2035,9 +2241,6 @@ fn builtin_draft2020_12_metaschemas() -> Map[String, String] {
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
     #|  "$id": "https://json-schema.org/draft/2020-12/meta/core",
-    #|  "$vocabulary": {
-    #|    "https://json-schema.org/draft/2020-12/vocab/core": true
-    #|  },
     #|  "$dynamicAnchor": "meta",
     #|  "title": "Core vocabulary meta-schema",
     #|  "type": ["object", "boolean"],
@@ -2084,9 +2287,6 @@ fn builtin_draft2020_12_metaschemas() -> Map[String, String] {
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
     #|  "$id": "https://json-schema.org/draft/2020-12/meta/applicator",
-    #|  "$vocabulary": {
-    #|    "https://json-schema.org/draft/2020-12/vocab/applicator": true
-    #|  },
     #|  "$dynamicAnchor": "meta",
     #|  "title": "Applicator vocabulary meta-schema",
     #|  "type": ["object", "boolean"],
@@ -2134,9 +2334,6 @@ fn builtin_draft2020_12_metaschemas() -> Map[String, String] {
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
     #|  "$id": "https://json-schema.org/draft/2020-12/meta/unevaluated",
-    #|  "$vocabulary": {
-    #|    "https://json-schema.org/draft/2020-12/vocab/unevaluated": true
-    #|  },
     #|  "$dynamicAnchor": "meta",
     #|  "title": "Unevaluated applicator vocabulary meta-schema",
     #|  "type": ["object", "boolean"],
@@ -2151,9 +2348,6 @@ fn builtin_draft2020_12_metaschemas() -> Map[String, String] {
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
     #|  "$id": "https://json-schema.org/draft/2020-12/meta/validation",
-    #|  "$vocabulary": {
-    #|    "https://json-schema.org/draft/2020-12/vocab/validation": true
-    #|  },
     #|  "$dynamicAnchor": "meta",
     #|  "title": "Validation vocabulary meta-schema",
     #|  "type": ["object", "boolean"],
@@ -2241,9 +2435,6 @@ fn builtin_draft2020_12_metaschemas() -> Map[String, String] {
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
     #|  "$id": "https://json-schema.org/draft/2020-12/meta/meta-data",
-    #|  "$vocabulary": {
-    #|    "https://json-schema.org/draft/2020-12/vocab/meta-data": true
-    #|  },
     #|  "$dynamicAnchor": "meta",
     #|  "title": "Meta-data vocabulary meta-schema",
     #|  "type": ["object", "boolean"],
@@ -2275,9 +2466,6 @@ fn builtin_draft2020_12_metaschemas() -> Map[String, String] {
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
     #|  "$id": "https://json-schema.org/draft/2020-12/meta/format-annotation",
-    #|  "$vocabulary": {
-    #|    "https://json-schema.org/draft/2020-12/vocab/format-annotation": true
-    #|  },
     #|  "$dynamicAnchor": "meta",
     #|  "title": "Format vocabulary meta-schema for annotation results",
     #|  "type": ["object", "boolean"],
@@ -2291,9 +2479,6 @@ fn builtin_draft2020_12_metaschemas() -> Map[String, String] {
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
     #|  "$id": "https://json-schema.org/draft/2020-12/meta/format-assertion",
-    #|  "$vocabulary": {
-    #|    "https://json-schema.org/draft/2020-12/vocab/format-assertion": true
-    #|  },
     #|  "$dynamicAnchor": "meta",
     #|  "title": "Format vocabulary meta-schema for assertion results",
     #|  "type": ["object", "boolean"],
@@ -2307,9 +2492,6 @@ fn builtin_draft2020_12_metaschemas() -> Map[String, String] {
     #|{
     #|  "$schema": "https://json-schema.org/draft/2020-12/schema",
     #|  "$id": "https://json-schema.org/draft/2020-12/meta/content",
-    #|  "$vocabulary": {
-    #|    "https://json-schema.org/draft/2020-12/vocab/content": true
-    #|  },
     #|  "$dynamicAnchor": "meta",
     #|  "title": "Content vocabulary meta-schema",
     #|  "type": ["object", "boolean"],
