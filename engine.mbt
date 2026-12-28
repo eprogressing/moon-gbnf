@@ -781,18 +781,19 @@ fn CompiledGrammar::matches_checked(
 
 ///|
 /// Return representative code points accepted by at least `min_overlap` active
-/// stacks in `stacks`, prioritizing non-whitespace exact literal tokens
-/// (`r.start == r.end`, retaining up to `max_literal_candidates` distinct shared
-/// literal keys/delimiters) before broad wildcard range starts.
-fn top_overlapping_codepoints(
+/// stacks in `stacks`, together with a `truncated` flag indicating whether any
+/// additional shared-literal candidates (or event sweep points) were dropped by
+/// the `max_candidates` / `max_events` caps.
+fn top_overlapping_codepoints_checked(
   grammar : CompiledGrammar,
   stacks : Array[Array[StackFrame]],
   max_candidates : Int32,
   min_overlap~ : Int32 = 2,
-) -> Array[Int32] {
+) -> (Array[Int32], Bool) {
   let events : Array[(Int32, Int32)] = []
   let literal_counts : Map[Int32, Int32] = Map([])
   let max_events : Int32 = 8192
+  let mut truncated = false
   for stack in stacks {
     if stack.length() == 0 {
       continue
@@ -803,6 +804,7 @@ fn top_overlapping_codepoints(
       CharRanges(ranges) =>
         for r in ranges {
           if events.length() >= max_events {
+            truncated = true
             break
           }
           if r.start == r.end {
@@ -817,11 +819,12 @@ fn top_overlapping_codepoints(
       RuleRef(_) => ()
     }
     if events.length() >= max_events {
+      truncated = true
       break
     }
   }
   if events.length() == 0 {
-    return []
+    return ([], truncated)
   }
   events.sort_by(fn(a, b) {
     if a.0 != b.0 {
@@ -847,7 +850,7 @@ fn top_overlapping_codepoints(
     }
   }
   if scored.length() == 0 {
-    return []
+    return ([], truncated)
   }
   scored.sort_by(fn(a, b) {
     if a.3 != b.3 {
@@ -872,29 +875,35 @@ fn top_overlapping_codepoints(
   })
   let out : Array[Int32] = []
   let mut wildcard_added : Int32 = 0
-  for i = 0; i < scored.length() && out.length() < max_candidates; i = i + 1 {
+  for i = 0; i < scored.length(); i = i + 1 {
     let item = scored[i]
     if item.2 == 0 {
       if wildcard_added >= 2 && out.length() > 0 {
         continue
       }
+      if out.length() >= max_candidates {
+        truncated = true
+        break
+      }
       wildcard_added += 1
+      out.push(item.0)
+    } else {
+      if out.length() >= max_candidates {
+        truncated = true
+        break
+      }
+      out.push(item.0)
     }
-    out.push(item.0)
   }
-  out
+  (out, truncated)
 }
 
 ///|
 /// Witness-based bounded shared-prefix exploration on the real `step_stacks_with`
-/// automaton: returns `true` ONLY when an actual character sequence starting from
-/// `start_stacks` reaches `overflowed` or `> safe_cap` active parse stacks.
-///
-/// - Pass A (deep greedy trace, up to 256 steps when stack count is small): catches
-///   long shared literal prefixes (e.g. 69..200-char object keys), high-arity
-///   `anyOf` arrays (257+ branches), and ambiguous regex repetitions (`^(?:a{1,65}?){65}$`).
-/// - Pass B (BFS across up to 32 shared literal characters per node): catches
-///   multi-key `anyOf` unions even when the overflowing key is beyond the top 4.
+/// automaton. Under `can_exceed_cap == true`, EVERY incomplete exploration cutoff
+/// (high-arity start, candidate truncation, branch-point budget, depth/step horizon,
+/// or remaining multi-stack BFS frontier) fails closed (`return true`) so no
+/// high-fanout overflowing corridor can slip past an unexplored boundary.
 fn CompiledGrammar::probe_shared_prefix_overflow(
   self : CompiledGrammar,
   start_stacks : Array[Array[StackFrame]],
@@ -905,88 +914,147 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
   can_exceed_cap~ : Bool = false,
 ) -> Bool {
   let max_global_steps : Int32 = 32_768
-  // Reusable deep greedy corridor trace along the #1 highest-overlap literal.
-  // Allow narrow lockstep corridors (`g_stacks.length() <= 16`) up to 2,048 characters,
-  // and wide frontiers up to 256 steps. If exploration hits a step horizon while STILL
-  // on an unresolved multi-stack shared prefix (`g_stacks.length() >= 2`) inside a rule
-  // whose combined reachable branch fanout exceeds `safe_cap`, fail closed (`return true`).
-  let run_greedy = fn(
+  // Branch-aware corridor trace: follows lockstep corridors up to 2,048 steps
+  // (wide frontiers up to 256 steps). Under `can_exceed_cap`, explores all
+  // overlapping continuations at branch points (up to 64 queued branches) and
+  // fails closed on any candidate truncation, branch-limit overflow, or unresolved horizon.
+  let run_corridor = fn(
     seed : Array[Array[StackFrame]],
     is_root_start : Bool,
   ) -> Bool {
     let greedy_visited : Map[Int32, Bool] = Map([])
     greedy_visited[hash_stack_list(seed)] = true
-    let mut g_stacks = seed
-    let mut wide_steps : Int32 = 0
+    let branch_stack : Array[(Array[Array[StackFrame]], Int32, Int32)] = [
+      (seed, 0, 0),
+    ]
     let max_lockstep_depth : Int32 = 2048
     let max_wide_depth : Int32 = 256
-    let mut resolved_naturally = false
-    for d = 0
-        d < max_lockstep_depth &&
-       wide_steps < max_wide_depth &&
-       global_steps.val < max_global_steps
-        d = d + 1 {
-      if g_stacks.length() > 16 {
-        wide_steps += 1
+    let max_branches : Int32 = 64
+    let mut branches_used : Int32 = 1
+    while branch_stack.length() > 0 {
+      let (init_st, init_d, init_w) = match branch_stack.pop() {
+        Some(item) => item
+        None => break
       }
-      let mut cands = top_overlapping_codepoints(self, g_stacks, 1)
-      if cands.length() == 0 {
-        cands = top_overlapping_codepoints(self, g_stacks, 1, min_overlap=1)
+      let mut g_stacks = init_st
+      let mut wide_steps : Int32 = init_w
+      let mut resolved_naturally = false
+      for d = init_d
+          d < max_lockstep_depth &&
+         wide_steps < max_wide_depth &&
+         global_steps.val < max_global_steps
+          d = d + 1 {
+        if g_stacks.length() > 16 {
+          wide_steps += 1
+        }
+        let max_cands : Int32 = if can_exceed_cap { 32 } else { 1 }
+        let (cands_raw, trunc) = top_overlapping_codepoints_checked(
+          self, g_stacks, max_cands,
+        )
+        if can_exceed_cap && trunc {
+          return true
+        }
+        let had_overlap = cands_raw.length() > 0
+        let cands = if had_overlap {
+          cands_raw
+        } else {
+          top_overlapping_codepoints_checked(self, g_stacks, 1, min_overlap=1).0
+        }
+        if cands.length() == 0 {
+          resolved_naturally = true
+          break
+        }
+        // Under `can_exceed_cap`, enqueue every alternative overlapping continuation
+        // so competing short branches can never mask a divergent overflowing suffix.
+        if can_exceed_cap && cands.length() > 1 {
+          for ci = cands.length() - 1; ci >= 1; ci = ci - 1 {
+            if global_steps.val >= max_global_steps ||
+              branches_used >= max_branches {
+              return true
+            }
+            global_steps.val += 1
+            let alt_next = step_stacks_with(self, g_stacks, cands[ci], scratch)
+            if scratch.overflowed || alt_next.length() > safe_cap {
+              return true
+            }
+            let mut alt_non_empty : Int32 = 0
+            for st in alt_next {
+              if st.length() > 0 {
+                alt_non_empty += 1
+              }
+            }
+            if alt_non_empty >= 2 {
+              let ah = hash_stack_list(alt_next)
+              if !greedy_visited.contains(ah) {
+                greedy_visited[ah] = true
+                branches_used += 1
+                branch_stack.push((alt_next, d + 1, wide_steps))
+              }
+            }
+          }
+        }
+        global_steps.val += 1
+        let next_stacks = step_stacks_with(self, g_stacks, cands[0], scratch)
+        if scratch.overflowed || next_stacks.length() > safe_cap {
+          return true
+        }
+        // If no character had overlap >= 2 and stepping the fallback character
+        // strictly disambiguated a multi-stack union down to a single stack
+        // (e.g., disjoint keys `"a"` vs `"b"`), this corridor is resolved.
+        if !had_overlap && g_stacks.length() >= 2 && next_stacks.length() <= 1 {
+          resolved_naturally = true
+          break
+        }
+        // High-arity (>256) enum/literal rules that cannot exceed `safe_cap` and strictly
+        // shrink on step 1 need no deeper walk.
+        if !can_exceed_cap &&
+          high_arity_start &&
+          is_root_start &&
+          d == 0 &&
+          next_stacks.length() <= g_stacks.length() {
+          return false
+        }
+        let mut non_empty : Int32 = 0
+        for st in next_stacks {
+          if st.length() > 0 {
+            non_empty += 1
+          }
+        }
+        if non_empty == 0 {
+          resolved_naturally = true
+          break
+        }
+        if !can_exceed_cap &&
+          next_stacks.length() > 64 &&
+          wide_steps >= 72 &&
+          next_stacks.length() <= g_stacks.length() {
+          resolved_naturally = true
+          break
+        }
+        let h = hash_stack_list(next_stacks)
+        if greedy_visited.contains(h) {
+          resolved_naturally = true
+          break
+        }
+        greedy_visited[h] = true
+        g_stacks = next_stacks
       }
-      if cands.length() == 0 {
-        resolved_naturally = true
-        break
-      }
-      global_steps.val += 1
-      let next_stacks = step_stacks_with(self, g_stacks, cands[0], scratch)
-      if scratch.overflowed || next_stacks.length() > safe_cap {
+      if !resolved_naturally && can_exceed_cap && g_stacks.length() >= 2 {
         return true
       }
-      // High-arity (>256) enum/literal rules that strictly shrink on step 1 need no deeper walk.
-      if high_arity_start &&
-        is_root_start &&
-        d == 0 &&
-        next_stacks.length() <= g_stacks.length() {
-        return false
-      }
-      let mut non_empty : Int32 = 0
-      for st in next_stacks {
-        if st.length() > 0 {
-          non_empty += 1
-        }
-      }
-      if non_empty == 0 {
-        resolved_naturally = true
-        break
-      }
-      if !can_exceed_cap &&
-        next_stacks.length() > 64 &&
-        wide_steps >= 72 &&
-        next_stacks.length() <= g_stacks.length() {
-        resolved_naturally = true
-        break
-      }
-      let h = hash_stack_list(next_stacks)
-      if greedy_visited.contains(h) {
-        resolved_naturally = true
-        break
-      }
-      greedy_visited[h] = true
-      g_stacks = next_stacks
     }
-    !resolved_naturally && can_exceed_cap && g_stacks.length() >= 2
+    false
   }
-  // Pass A: Deep greedy trace from `start_stacks`.
-  if run_greedy(start_stacks, true) {
+  // Pass A: Branch-aware corridor trace from `start_stacks`.
+  if run_corridor(start_stacks, true) {
     return true
   }
-  if high_arity_start {
+  if high_arity_start && !can_exceed_cap {
     return false
   }
   // Pass B: BFS across up to 32 shared literal characters (plus up to 2 wildcards).
-  // Any unresolved secondary corridor reaching `max_depth` (or remaining in the
-  // frontier on step exhaustion) under a high-fanout rule (`can_exceed_cap`) is
-  // continued greedily and fails closed if still unresolved.
+  // Under `can_exceed_cap`, fails closed on candidate truncation, continues via
+  // `run_corridor` at depth 32, and fails closed if multi-stack frontier nodes remain.
   let visited : Map[Int32, Bool] = Map([])
   visited[hash_stack_list(start_stacks)] = true
   let frontier : Array[(Array[Array[StackFrame]], Int32)] = [(start_stacks, 0)]
@@ -1002,14 +1070,22 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
     if depth >= max_depth {
       if can_exceed_cap &&
         cur_stacks.length() >= 2 &&
-        run_greedy(cur_stacks, false) {
+        run_corridor(cur_stacks, false) {
         return true
       }
       continue
     }
-    let candidates = top_overlapping_codepoints(self, cur_stacks, 32)
+    let (candidates, trunc) = top_overlapping_codepoints_checked(
+      self, cur_stacks, 32,
+    )
+    if can_exceed_cap && trunc {
+      return true
+    }
     for i = 0; i < candidates.length(); i = i + 1 {
       if local_steps >= max_local_steps || global_steps.val >= max_global_steps {
+        if can_exceed_cap {
+          return true
+        }
         break
       }
       local_steps += 1
@@ -1046,9 +1122,17 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
       head += 1
       if rem_stacks.length() >= 2 {
         probed += 1
-        if global_steps.val >= max_global_steps || run_greedy(rem_stacks, false) {
+        if global_steps.val >= max_global_steps ||
+          run_corridor(rem_stacks, false) {
           return true
         }
+      }
+    }
+    while head < frontier.length() {
+      let (rem_stacks, _) = frontier[head]
+      head += 1
+      if rem_stacks.length() >= 2 {
+        return true
       }
     }
   }
@@ -1068,16 +1152,56 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
 fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let num_rules = self.rules.length()
   let safe_cap = max_active_stacks - 64
-  // 1. Fixed-point nullability, max reachable alternative count, and combined
-  //    branch fanout upper bound per rule (`branch_sum_alts`).
+  // 1. Fixed-point nullability, max reachable alternative count (`max_reach_alts`),
+  //    cycle detection (`in_cycle`), and acyclic combined branch fanout (`branch_sum_alts`)
+  //    so right-recursive rules like `ws`/`char*` never artificially inflate fanout.
   let nullable : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let max_reach_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
   let branch_sum_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
+  let in_cycle : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let fanout_cap : Int32 = 100_000
   for r = 0; r < num_rules; r = r + 1 {
     let ac = self.rules[r].alts.length()
     max_reach_alts[r] = if ac > 1 { ac } else { 1 }
     branch_sum_alts[r] = if ac > 1 { ac } else { 1 }
+  }
+  // Detect rules participating in a directed cycle (`r ->+ r`) via bounded BFS.
+  for start_r = 0; start_r < num_rules; start_r = start_r + 1 {
+    let seen : FixedArray[Bool] = FixedArray::make(num_rules, false)
+    let q : Array[Int32] = []
+    for alt in self.rules[start_r].alts {
+      for elem in alt {
+        match elem {
+          RuleRef(t) =>
+            if t == start_r {
+              in_cycle[start_r] = true
+            } else if !seen[t] {
+              seen[t] = true
+              q.push(t)
+            }
+          _ => ()
+        }
+      }
+    }
+    let mut qh = 0
+    while qh < q.length() && !in_cycle[start_r] {
+      let u = q[qh]
+      qh += 1
+      for alt in self.rules[u].alts {
+        for elem in alt {
+          match elem {
+            RuleRef(t) =>
+              if t == start_r {
+                in_cycle[start_r] = true
+              } else if !seen[t] {
+                seen[t] = true
+                q.push(t)
+              }
+            _ => ()
+          }
+        }
+      }
+    }
   }
   let mut changed = true
   let mut iters = 0
@@ -1101,8 +1225,17 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                 max_reach_alts[r] = max_reach_alts[t]
                 changed = true
               }
-              if branch_sum_alts[t] > alt_max {
-                alt_max = branch_sum_alts[t]
+              let contrib = if in_cycle[t] {
+                if max_reach_alts[t] <= 2 {
+                  1
+                } else {
+                  max_reach_alts[t]
+                }
+              } else {
+                branch_sum_alts[t]
+              }
+              if contrib > alt_max {
+                alt_max = contrib
               }
             }
           }
@@ -1116,8 +1249,11 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
           changed = true
         }
       }
-      if sum_alts > branch_sum_alts[r] {
+      if !in_cycle[r] && sum_alts > branch_sum_alts[r] {
         branch_sum_alts[r] = sum_alts
+        changed = true
+      } else if in_cycle[r] && max_reach_alts[r] > branch_sum_alts[r] {
+        branch_sum_alts[r] = max_reach_alts[r]
         changed = true
       }
     }

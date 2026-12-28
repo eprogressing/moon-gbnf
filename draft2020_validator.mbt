@@ -713,10 +713,7 @@ fn preindex_enum_cache(
             }
             _ => ()
           }
-        } else if is_map_subschema_keyword_for_dialect(
-            k,
-            active_res.dialect_schema_uri,
-          ) {
+        } else if is_map_subschema_keyword_for_resource(k, active_res) {
           match v {
             Object(submap) => {
               let base_ptr = ptr_seg(active_ptr, k)

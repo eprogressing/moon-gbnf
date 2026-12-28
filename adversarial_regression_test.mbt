@@ -3280,3 +3280,164 @@ test "adversarial R17: embedded-slot dialect consistency, conflicting-dialect fa
   assert_true(cg_enc.matches("\"ok\""))
   assert_false(cg_enc.matches("123"))
 }
+
+///|
+test "adversarial R18: self-contained default-dialect isolation, bare-first conflict detection, divergent 30-char & 257-alt/33-key corridors, nested 1024-chain O(N) equality & overlapping #/default single-pass" {
+  // 1. R18-P0-01 (self-contained single schema, no remotes): unused custom-dialect `$defs.p`
+  //    must NEVER disable `allOf` embedded child's inherited default Draft 2020-12 dialect.
+  let s_self =
+    #|{"$id":"https://x.test/root","type":"boolean","allOf":[{"$id":"https://x.test/child","type":"string"}],"$defs":{"m":{"$id":"https://x.test/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true}},"p":{"$id":"https://x.test/parent","$schema":"https://x.test/meta","$defs":{"c":{"$id":"https://x.test/child","type":"string"}}}}}
+  let v_self = @moon-gbnf.Draft202012Validator::new(s_self).unwrap()
+  assert_false(v_self.is_valid("false"))
+  let d_self = @moon-gbnf.SchemaDecoder::new(s_self).unwrap()
+  assert_false(d_self.matches("false"))
+  assert_eq(d_self.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+
+  // 2. R18-P0-01 (earlier different bare resource must NEVER conceal subsequent explicit dialect conflicts)
+  let meta_noval =
+    #|{"$id":"https://x.test/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true}}
+  let rems_conceal : Map[String, String] = Map([
+    ("https://x.test/00-bare", "{\"$id\":\"https://x.test/u\",\"const\":999}"),
+    ("https://x.test/meta", meta_noval),
+    (
+      "https://x.test/p-noval", "{\"$id\":\"https://x.test/p-noval\",\"$schema\":\"https://x.test/meta\",\"$defs\":{\"c\":{\"$id\":\"https://x.test/u\",\"type\":\"string\"}}}",
+    ),
+  ])
+  let root_conceal =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","$defs":{"c":{"$id":"https://x.test/u","type":"string"}},"$ref":"https://x.test/u"}
+  let v_con = @moon-gbnf.Draft202012Validator::new(
+    root_conceal,
+    remotes=rems_conceal,
+  ).unwrap()
+  assert_true(
+    v_con.validate("false")
+    is Err(@moon-gbnf.Draft202012Error::InvalidSchema(_)),
+  )
+
+  // 3. R18-P1-01 (Codex): 30-char shared prefix + divergent 'x'/'a' branches rejects statically
+  let p30 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  let build_branch = fn(key : String, width : Int32, offset : Int32) -> String {
+    let b = StringBuilder()
+    b.write_string(
+      "{\"type\":\"object\",\"properties\":{\"" + key + "\":{\"enum\":[",
+    )
+    for k = 0; k < width; k = k + 1 {
+      if k > 0 {
+        b.write_char(',')
+      }
+      b.write_string((offset + k).to_string())
+    }
+    b.write_string(
+      "]}},\"required\":[\"" + key + "\"],\"additionalProperties\":false}",
+    )
+    b.to_string()
+  }
+  let s_div30 = "{\"anyOf\":[" +
+    build_branch(p30 + "x", 2048, 0) +
+    "," +
+    build_branch(p30 + "x", 2048, 2048) +
+    "," +
+    build_branch(p30 + "a", 1, 0) +
+    "," +
+    build_branch(p30 + "a", 1, 1) +
+    "," +
+    build_branch(p30 + "a", 1, 2) +
+    "]}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_div30)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let d_div30 = @moon-gbnf.SchemaDecoder::new(s_div30, canonical_layer1=true).unwrap()
+  assert_true(d_div30.matches("{\"" + p30 + "x\":0}"))
+
+  // 4. R18-P1-01 (Gemini): 255 consts + 2 × 2048 (high_arity_start) AND 33 competing keys + 2 × 2048 reject statically
+  let s_hi257 = StringBuilder()
+  s_hi257.write_string("{\"anyOf\":[")
+  for i = 0; i < 255; i = i + 1 {
+    s_hi257.write_string("{\"const\":" + i.to_string() + "},")
+  }
+  s_hi257.write_string(build_branch("x", 2048, 0))
+  s_hi257.write_char(',')
+  s_hi257.write_string(build_branch("x", 2048, 2048))
+  s_hi257.write_string("]}")
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_hi257.to_string())
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let keys33 = "abcdefghijklmnopqrstuvwxyzABCDEFG"
+  let s_33k = StringBuilder()
+  s_33k.write_string("{\"anyOf\":[")
+  for i = 0; i < keys33.length(); i = i + 1 {
+    let ch = keys33.unsafe_substring(start=i, end=i + 1)
+    for j = 0; j < 3; j = j + 1 {
+      s_33k.write_string(build_branch(ch, 1, j))
+      s_33k.write_char(',')
+    }
+  }
+  s_33k.write_string(build_branch("9", 2048, 0))
+  s_33k.write_char(',')
+  s_33k.write_string(build_branch("9", 2048, 2048))
+  s_33k.write_string("]}")
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_33k.to_string())
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 5. R18-P1-02: nested 512-deep shared bare-to-explicit `$id` chain upgrades in O(N) via peer_trie
+  let n_open = StringBuilder()
+  let n_close = StringBuilder()
+  for i = 0; i < 512; i = i + 1 {
+    n_open.write_string(
+      "{\"$id\":\"https://x.test/n" + i.to_string() + "\",\"items\":",
+    )
+    n_close.write_char('}')
+  }
+  let chain512 = n_open.to_string() +
+    "{\"type\":\"integer\"}" +
+    n_close.to_string()
+  let rem_chain = "{\"$id\":\"https://x.test/p-chain\",\"items\":" +
+    chain512 +
+    "}"
+  let root_chain = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$id\":\"https://x.test/r-chain\",\"items\":" +
+    chain512 +
+    "}"
+  let v_chain = @moon-gbnf.Draft202012Validator::new(
+    root_chain,
+    remotes=Map([("https://x.test/p-chain", rem_chain)]),
+  ).unwrap()
+  assert_true(v_chain.is_valid("[]"))
+
+  // 6. R18-P2-01 (Codex): 20 overlapping `#/default` non-schema-position `$ref`s validate in single-pass O(N)
+  let defs250 = StringBuilder()
+  defs250.write_string("{\"type\":\"string\",\"$defs\":{")
+  for i = 0; i < 250; i = i + 1 {
+    if i > 0 {
+      defs250.write_char(',')
+    }
+    defs250.write_string("\"d" + i.to_string() + "\":{}")
+  }
+  defs250.write_string("}}")
+  let mut def_nest = defs250.to_string()
+  for _i = 0; _i < 19; _i = _i + 1 {
+    def_nest = "{\"$defs\":{\"t\":" + def_nest + "}}"
+  }
+  let refs_ov = StringBuilder()
+  refs_ov.write_string("[")
+  let mut ptr_cur = "#/default"
+  for i = 0; i < 20; i = i + 1 {
+    if i > 0 {
+      refs_ov.write_char(',')
+      ptr_cur = ptr_cur + "/$defs/t"
+    }
+    refs_ov.write_string("{\"$ref\":\"" + ptr_cur + "\"}")
+  }
+  refs_ov.write_string("]")
+  let s_ov = "{\"default\":" +
+    def_nest +
+    ",\"allOf\":" +
+    refs_ov.to_string() +
+    "}"
+  let cg_ov = @moon-gbnf.compile_json_schema(s_ov).unwrap()
+  assert_true(cg_ov.matches("\"ok\""))
+  assert_false(cg_ov.matches("123"))
+}

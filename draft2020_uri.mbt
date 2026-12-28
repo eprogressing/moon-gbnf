@@ -842,9 +842,11 @@ fn PtrNode::to_pointer_string(self : PtrNode) -> String {
 /// resource-local segment trie of embedded `$id` children, and lazy `PtrNode`
 /// maps of plain-name `$anchor` and `$dynamicAnchor` subschemas.
 priv struct SchemaResource {
+  res_id : Int32
   canonical_uri : String
   schema : Json
   dialect_schema_uri : String?
+  explicit_default_dialect : Bool
   embedded_trie : EmbeddedTrieNode
   anchors : Map[String, (Json, PtrNode)]
   dynamic_anchors : Map[String, (Json, PtrNode)]
@@ -946,12 +948,12 @@ fn is_default_draft2020_dialect(dialect_uri : String?) -> Bool {
 }
 
 ///|
-fn is_map_subschema_keyword_for_dialect(
+fn is_map_subschema_keyword_for_resource(
   key : String,
-  dialect_uri : String?,
+  res : SchemaResource,
 ) -> Bool {
   is_map_subschema_keyword(key) ||
-  (key == "definitions" && is_default_draft2020_dialect(dialect_uri))
+  (key == "definitions" && res.explicit_default_dialect)
 }
 
 ///|
@@ -979,21 +981,41 @@ fn record_embedded_slot(
 }
 
 ///|
+let max_registry_eq_steps : Int32 = 250_000
+
+///|
 fn rebind_bare_aliases_and_slots(
   resources : Map[String, SchemaResource],
   aliases_by_canonical : Map[String, Array[String]],
   embedded_slots_by_canonical : Map[String, Array[EmbeddedTrieNode]],
   uri : String,
   candidate : SchemaResource,
-) -> Unit {
+  replaced_res_id : Int32,
+  eq_steps : Ref[Int32],
+) -> Result[Unit, String] {
   match aliases_by_canonical.get(uri) {
     Some(keys) => {
       for k in keys {
         match resources.get(k) {
-          Some(r) if r.canonical_uri == uri &&
-            r.dialect_schema_uri is None &&
-            json_deep_equal(r.schema, candidate.schema) =>
-            resources[k] = candidate
+          Some(r) if r.canonical_uri == uri && r.dialect_schema_uri is None =>
+            if r.res_id == replaced_res_id {
+              resources[k] = candidate
+            } else {
+              match
+                json_deep_equal_budgeted(
+                  r.schema,
+                  candidate.schema,
+                  eq_steps,
+                  max_registry_eq_steps,
+                ) {
+                Ok(true) => resources[k] = candidate
+                Ok(false) => ()
+                Err(_) =>
+                  return Err(
+                    "schema resource equality comparison exceeded complexity budget (\{max_registry_eq_steps})",
+                  )
+              }
+            }
           _ => ()
         }
       }
@@ -1005,10 +1027,25 @@ fn rebind_bare_aliases_and_slots(
     Some(slots) => {
       for slot in slots {
         match slot.resource {
-          Some(r) if r.canonical_uri == uri &&
-            r.dialect_schema_uri is None &&
-            json_deep_equal(r.schema, candidate.schema) =>
-            slot.resource = Some(candidate)
+          Some(r) if r.canonical_uri == uri && r.dialect_schema_uri is None =>
+            if r.res_id == replaced_res_id {
+              slot.resource = Some(candidate)
+            } else {
+              match
+                json_deep_equal_budgeted(
+                  r.schema,
+                  candidate.schema,
+                  eq_steps,
+                  max_registry_eq_steps,
+                ) {
+                Ok(true) => slot.resource = Some(candidate)
+                Ok(false) => ()
+                Err(_) =>
+                  return Err(
+                    "schema resource equality comparison exceeded complexity budget (\{max_registry_eq_steps})",
+                  )
+              }
+            }
           _ => ()
         }
       }
@@ -1016,44 +1053,75 @@ fn rebind_bare_aliases_and_slots(
     }
     None => ()
   }
+  Ok(())
 }
 
 ///|
 /// Register a `SchemaResource` into `resources[uri]` while keeping resource identity
 /// and effective dialect 100% consistent across canonical URIs, retrieval-URI aliases,
-/// and embedded trie slots in O(1) amortized time (via reverse indices, zero full-registry scans),
-/// without ever mutating any `SchemaResource` in place.
+/// and embedded trie slots in O(1) amortized time (via reverse indices & `peer_res`
+/// subtree identity reuse, zero full-registry scans or quadratic subtree comparisons).
 ///
-/// Returns `(effective_resource, reused_identical)` where `reused_identical` is `true`
-/// iff an existing byte-identical resource was retained in place of `candidate`.
+/// Tracks `seen_dialects_by_uri` unconditionally across all registrations so an
+/// earlier bare registration can NEVER conceal subsequent conflicting explicit dialects.
+///
+/// Returns `Ok((effective_resource, reused_identical, replaced_equal_existing))`.
 fn register_resource_uri(
   resources : Map[String, SchemaResource],
   collided_uris : Map[String, Bool],
   dialect_collided_uris : Map[String, Bool],
+  seen_dialects_by_uri : Map[String, String],
   aliases_by_canonical : Map[String, Array[String]],
   embedded_slots_by_canonical : Map[String, Array[EmbeddedTrieNode]],
+  eq_steps : Ref[Int32],
   uri : String,
   candidate : SchemaResource,
   prefer_override : Bool,
-) -> (SchemaResource, Bool) {
+  peer_res_opt~ : SchemaResource? = None,
+) -> Result[(SchemaResource, Bool, SchemaResource?), String] {
+  match candidate.dialect_schema_uri {
+    Some(d) => {
+      let d_norm = strip_empty_fragment(d)
+      match seen_dialects_by_uri.get(uri) {
+        None => seen_dialects_by_uri[uri] = d_norm
+        Some(prev_d) =>
+          if prev_d != d_norm {
+            dialect_collided_uris[uri] = true
+          }
+      }
+    }
+    None => ()
+  }
   match resources.get(uri) {
     None => {
       resources[uri] = candidate
-      (candidate, false)
+      Ok((candidate, false, None))
     }
-    Some(existing) =>
-      if !json_deep_equal(existing.schema, candidate.schema) {
+    Some(existing) => {
+      let schemas_equal = match peer_res_opt {
+        Some(pr) if pr.res_id == existing.res_id => true
+        _ =>
+          match
+            json_deep_equal_budgeted(
+              existing.schema,
+              candidate.schema,
+              eq_steps,
+              max_registry_eq_steps,
+            ) {
+            Ok(eq) => eq
+            Err(_) =>
+              return Err(
+                "schema resource equality comparison exceeded complexity budget (\{max_registry_eq_steps})",
+              )
+          }
+      }
+      if !schemas_equal {
         collided_uris[uri] = true
-        match (existing.dialect_schema_uri, candidate.dialect_schema_uri) {
-          (Some(d1), Some(d2)) if strip_empty_fragment(d1) !=
-            strip_empty_fragment(d2) => dialect_collided_uris[uri] = true
-          _ => ()
-        }
         if prefer_override {
           resources[uri] = candidate
-          (candidate, false)
+          Ok((candidate, false, None))
         } else {
-          (existing, false)
+          Ok((existing, false, None))
         }
       } else {
         match (existing.dialect_schema_uri, candidate.dialect_schema_uri) {
@@ -1061,79 +1129,98 @@ fn register_resource_uri(
             // Rebind `uri`, all bare retrieval-URI aliases, and all bare embedded trie
             // slots for `uri` directly to `candidate` in O(aliases + slots) time.
             resources[uri] = candidate
-            rebind_bare_aliases_and_slots(
-              resources, aliases_by_canonical, embedded_slots_by_canonical, uri,
-              candidate,
-            )
-            (candidate, false)
-          }
-          (Some(d1), None) =>
-            if prefer_override && !is_default_draft2020_dialect(Some(d1)) {
-              // Top-level root document omits `$schema` (implicit Draft 2020-12 default),
-              // conflicting with an explicit non-default dialect on the same canonical URI.
-              collided_uris[uri] = true
-              dialect_collided_uris[uri] = true
-              resources[uri] = candidate
-              (candidate, false)
-            } else {
-              (existing, true)
+            match
+              rebind_bare_aliases_and_slots(
+                resources,
+                aliases_by_canonical,
+                embedded_slots_by_canonical,
+                uri,
+                candidate,
+                existing.res_id,
+                eq_steps,
+              ) {
+              Ok(_) => Ok((candidate, false, Some(existing)))
+              Err(msg) => Err(msg)
             }
+          }
+          (Some(_), None) => Ok((existing, true, None))
           (Some(d1), Some(d2)) =>
             if strip_empty_fragment(d1) != strip_empty_fragment(d2) {
-              // Conflicting explicit dialects: never mutate `existing` in place so
-              // remote embedded subtrees keep their own declared/inherited dialect,
-              // and record `dialect_collided_uris[uri]` so ambiguous canonical `$ref: uri`
-              // fails closed rather than silently splitting evaluation.
               collided_uris[uri] = true
               dialect_collided_uris[uri] = true
               if prefer_override {
                 resources[uri] = candidate
-                (candidate, false)
+                Ok((candidate, false, None))
               } else {
-                (existing, false)
+                Ok((existing, false, None))
               }
+            } else if !existing.explicit_default_dialect &&
+              candidate.explicit_default_dialect {
+              // Explicit `$schema: ".../draft/2020-12/schema"` supersedes an identical
+              // implicit-default resource so Appendix A `definitions` descendants are indexed.
+              resources[uri] = candidate
+              Ok((candidate, false, Some(existing)))
             } else if prefer_override {
               resources[uri] = candidate
-              (candidate, false)
+              Ok((candidate, false, Some(existing)))
             } else {
-              (existing, true)
+              Ok((existing, true, None))
             }
           (None, None) =>
             if prefer_override {
               resources[uri] = candidate
-              rebind_bare_aliases_and_slots(
-                resources, aliases_by_canonical, embedded_slots_by_canonical, uri,
-                candidate,
-              )
-              (candidate, false)
+              match
+                rebind_bare_aliases_and_slots(
+                  resources,
+                  aliases_by_canonical,
+                  embedded_slots_by_canonical,
+                  uri,
+                  candidate,
+                  existing.res_id,
+                  eq_steps,
+                ) {
+                Ok(_) => Ok((candidate, false, Some(existing)))
+                Err(msg) => Err(msg)
+              }
             } else {
-              (existing, true)
+              Ok((existing, true, None))
             }
         }
       }
+    }
   }
 }
 
 ///|
 /// Index a subschema object and its known Draft 2020-12 schema-position descendants
-/// using an explicit heap work-stack, O(1) linked `PtrNode` paths, and an
-/// amortized-O(1) segment trie (`embedded_trie`).
+/// using an explicit heap work-stack, O(1) linked `PtrNode` paths, an amortized-O(1)
+/// segment trie (`embedded_trie`), and O(1) `peer_trie` structural-equality reuse.
 ///
 /// Fails closed with `Err(...)` if the schema exceeds `max_index_nodes = 65_536`
-/// so a partially built semantic registry is NEVER used for validation.
+/// or `max_registry_eq_steps = 250_000` so a partially built registry is NEVER used.
 fn index_subschema(
   resources : Map[String, SchemaResource],
   collided_uris : Map[String, Bool],
   dialect_collided_uris : Map[String, Bool],
+  seen_dialects_by_uri : Map[String, String],
   aliases_by_canonical : Map[String, Array[String]],
   embedded_slots_by_canonical : Map[String, Array[EmbeddedTrieNode]],
+  next_res_id : Ref[Int32],
+  eq_steps : Ref[Int32],
   initial_res : SchemaResource,
   initial_node : Json,
   initial_ptr : PtrNode,
+  initial_peer_trie : EmbeddedTrieNode?,
   initial_is_root : Bool,
 ) -> Result[Unit, String] {
-  let work : Array[(SchemaResource, Json, PtrNode, Bool)] = [
-    (initial_res, initial_node, initial_ptr, initial_is_root),
+  let step_peer = fn(t : EmbeddedTrieNode?, seg : String) -> EmbeddedTrieNode? {
+    match t {
+      Some(tn) => tn.children.get(seg)
+      None => None
+    }
+  }
+  let work : Array[(SchemaResource, Json, PtrNode, EmbeddedTrieNode?, Bool)] = [
+    (initial_res, initial_node, initial_ptr, initial_peer_trie, initial_is_root),
   ]
   let max_index_nodes : Int32 = 65_536
   let mut visited_nodes : Int32 = 0
@@ -1143,7 +1230,8 @@ fn index_subschema(
         "schema resource indexing exceeded maximum node budget (\{max_index_nodes})",
       )
     }
-    let (current_res, node, pointer_node, is_resource_root) = match work.pop() {
+    let (current_res, node, pointer_node, cur_peer_trie, is_resource_root) = match
+      work.pop() {
       Some(item) => item
       None => break
     }
@@ -1156,28 +1244,54 @@ fn index_subschema(
     // If this non-root subschema declares a valid `$id`, start a new embedded resource
     // stored in `current_res.embedded_trie` (O(1) amortized edge creation, zero
     // full-pointer string allocation, and strict cross-resource isolation).
-    let (active_res, active_ptr) = if !is_resource_root {
+    let (active_res, active_ptr, active_peer_trie) = if !is_resource_root {
       match obj.get("$id") {
         Some(String(id_str)) if is_valid_id_value(id_str) => {
           let new_uri = strip_empty_fragment(
             resolve_uri_ref(current_res.canonical_uri, id_str),
           )
-          let child_dialect = match obj.get("$schema") {
-            Some(String(s)) => Some(s)
-            _ => current_res.dialect_schema_uri
+          let (child_dialect, child_explicit_default) = match
+            obj.get("$schema") {
+            Some(String(s)) => (Some(s), is_default_draft2020_dialect(Some(s)))
+            _ =>
+              (
+                current_res.dialect_schema_uri,
+                current_res.explicit_default_dialect,
+              )
           }
+          let rid = next_res_id.val
+          next_res_id.val += 1
           let new_res : SchemaResource = {
+            res_id: rid,
             canonical_uri: new_uri,
             schema: node,
             dialect_schema_uri: child_dialect,
+            explicit_default_dialect: child_explicit_default,
             embedded_trie: EmbeddedTrieNode::new(),
             anchors: Map([]),
             dynamic_anchors: Map([]),
           }
-          let (winner, reused_identical) = register_resource_uri(
-            resources, collided_uris, dialect_collided_uris, aliases_by_canonical,
-            embedded_slots_by_canonical, new_uri, new_res, false,
-          )
+          let peer_res_opt = match cur_peer_trie {
+            Some(pt) => pt.resource
+            None => None
+          }
+          let (winner, reused_identical, replaced_equal) = match
+            register_resource_uri(
+              resources,
+              collided_uris,
+              dialect_collided_uris,
+              seen_dialects_by_uri,
+              aliases_by_canonical,
+              embedded_slots_by_canonical,
+              eq_steps,
+              new_uri,
+              new_res,
+              false,
+              peer_res_opt~,
+            ) {
+            Ok(triple) => triple
+            Err(msg) => return Err(msg)
+          }
           let trie_slot = ensure_embedded_trie_node(
             current_res.embedded_trie,
             pointer_node,
@@ -1197,12 +1311,16 @@ fn index_subschema(
               embedded_slots_by_canonical, new_uri, trie_slot,
             )
           }
-          (new_res, PtrNode::PtrRoot)
+          let next_peer : EmbeddedTrieNode? = match replaced_equal {
+            Some(old_ex) => Some(old_ex.embedded_trie)
+            None => None
+          }
+          (new_res, PtrNode::PtrRoot, next_peer)
         }
-        _ => (current_res, pointer_node)
+        _ => (current_res, pointer_node, cur_peer_trie)
       }
     } else {
-      (current_res, pointer_node)
+      (current_res, pointer_node, cur_peer_trie)
     }
 
     // Register plain-name `$anchor` and `$dynamicAnchor` lazily in O(1) using `PtrNode`.
@@ -1220,15 +1338,21 @@ fn index_subschema(
     // Enqueue Draft 2020-12 schema-position children (never const/enum/unknown keywords).
     // When explicit default metaschema enables legacy `definitions` (Appendix A), push
     // `definitions` BEFORE `$defs` on the LIFO stack so `$defs` is always processed first.
-    let allow_legacy_defs = is_default_draft2020_dialect(
-      active_res.dialect_schema_uri,
-    )
-    if allow_legacy_defs {
+    if active_res.explicit_default_dialect {
       match obj.get("definitions") {
         Some(Object(submap)) => {
           let base_ptr = ptr_seg(active_ptr, "definitions")
+          let base_peer = step_peer(active_peer_trie, "definitions")
           submap.each(fn(subk, subv) {
-            work.push((active_res, subv, ptr_seg(base_ptr, subk), false))
+            work.push(
+              (
+                active_res,
+                subv,
+                ptr_seg(base_ptr, subk),
+                step_peer(base_peer, subk),
+                false,
+              ),
+            )
           })
         }
         _ => ()
@@ -1236,14 +1360,30 @@ fn index_subschema(
     }
     obj.each(fn(k, v) {
       if is_single_subschema_keyword(k) {
-        work.push((active_res, v, ptr_seg(active_ptr, k), false))
+        work.push(
+          (
+            active_res,
+            v,
+            ptr_seg(active_ptr, k),
+            step_peer(active_peer_trie, k),
+            false,
+          ),
+        )
       } else if is_array_subschema_keyword(k) {
         match v {
           Array(arr) => {
             let base_ptr = ptr_seg(active_ptr, k)
+            let base_peer = step_peer(active_peer_trie, k)
             for i = 0; i < arr.length(); i = i + 1 {
+              let iseg = i.to_string()
               work.push(
-                (active_res, arr[i], ptr_seg(base_ptr, i.to_string()), false),
+                (
+                  active_res,
+                  arr[i],
+                  ptr_seg(base_ptr, iseg),
+                  step_peer(base_peer, iseg),
+                  false,
+                ),
               )
             }
           }
@@ -1253,8 +1393,17 @@ fn index_subschema(
         match v {
           Object(submap) => {
             let base_ptr = ptr_seg(active_ptr, k)
+            let base_peer = step_peer(active_peer_trie, k)
             submap.each(fn(subk, subv) {
-              work.push((active_res, subv, ptr_seg(base_ptr, subk), false))
+              work.push(
+                (
+                  active_res,
+                  subv,
+                  ptr_seg(base_ptr, subk),
+                  step_peer(base_peer, subk),
+                  false,
+                ),
+              )
             })
           }
           _ => ()
@@ -1268,16 +1417,26 @@ fn index_subschema(
 ///|
 /// Index a top-level schema document under `initial_base` (and its own `$id`,
 /// if declared). Returns `Ok((canonical_uri, root_resource))` or `Err(...)` if
-/// resource indexing exceeds the node budget.
+/// resource indexing exceeds the node or equality budget.
+///
+/// When `is_root_doc == true` and `$schema` is omitted, the root document's
+/// effective dialect is established immediately as Draft 2020-12 default
+/// (`Some(default_draft2020_metaschema_uri)`, `explicit_default_dialect = false`)
+/// so no unrelated custom-dialect remote or unused `$defs` entry can ever hijack
+/// or weaken the root document or its embedded children.
 fn index_document(
   resources : Map[String, SchemaResource],
   collided_uris : Map[String, Bool],
   dialect_collided_uris : Map[String, Bool],
+  seen_dialects_by_uri : Map[String, String],
   aliases_by_canonical : Map[String, Array[String]],
   embedded_slots_by_canonical : Map[String, Array[EmbeddedTrieNode]],
+  next_res_id : Ref[Int32],
+  eq_steps : Ref[Int32],
   doc : Json,
   initial_base : String,
   prefer_override~ : Bool = false,
+  is_root_doc~ : Bool = false,
 ) -> Result[(String, SchemaResource), String] {
   let base_norm = strip_empty_fragment(initial_base)
   let canonical_uri = match doc {
@@ -1289,32 +1448,54 @@ fn index_document(
       }
     _ => base_norm
   }
-  let dialect_schema_uri = match doc {
+  let (dialect_schema_uri, explicit_default_dialect) = match doc {
     Object(obj) =>
       match obj.get("$schema") {
-        Some(String(s)) => Some(s)
-        _ => None
+        Some(String(s)) => (Some(s), is_default_draft2020_dialect(Some(s)))
+        _ =>
+          if is_root_doc {
+            (Some(default_draft2020_metaschema_uri), false)
+          } else {
+            (None, false)
+          }
       }
-    _ => None
+    _ =>
+      if is_root_doc {
+        (Some(default_draft2020_metaschema_uri), false)
+      } else {
+        (None, false)
+      }
   }
+  let rid = next_res_id.val
+  next_res_id.val += 1
   let res : SchemaResource = {
+    res_id: rid,
     canonical_uri,
     schema: doc,
     dialect_schema_uri,
+    explicit_default_dialect,
     embedded_trie: EmbeddedTrieNode::new(),
     anchors: Map([]),
     dynamic_anchors: Map([]),
   }
-  let (winner, reused_identical) = register_resource_uri(
-    resources, collided_uris, dialect_collided_uris, aliases_by_canonical, embedded_slots_by_canonical,
-    canonical_uri, res, prefer_override,
-  )
+  let (winner, reused_identical, replaced_equal) = match
+    register_resource_uri(
+      resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri, aliases_by_canonical,
+      embedded_slots_by_canonical, eq_steps, canonical_uri, res, prefer_override,
+    ) {
+    Ok(triple) => triple
+    Err(msg) => return Err(msg)
+  }
   let bound_res = if reused_identical { winner } else { res }
   if base_norm.length() > 0 && base_norm != canonical_uri {
-    let _ = register_resource_uri(
-      resources, collided_uris, dialect_collided_uris, aliases_by_canonical, embedded_slots_by_canonical,
-      base_norm, bound_res, false,
-    )
+    match
+      register_resource_uri(
+        resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri, aliases_by_canonical,
+        embedded_slots_by_canonical, eq_steps, base_norm, bound_res, false,
+      ) {
+      Ok(_) => ()
+      Err(msg) => return Err(msg)
+    }
     if bound_res.dialect_schema_uri is None {
       record_alias_key(aliases_by_canonical, canonical_uri, base_norm)
     }
@@ -1322,16 +1503,24 @@ fn index_document(
   if reused_identical {
     return Ok((canonical_uri, bound_res))
   }
+  let init_peer : EmbeddedTrieNode? = match replaced_equal {
+    Some(old_ex) => Some(old_ex.embedded_trie)
+    None => None
+  }
   match
     index_subschema(
       resources,
       collided_uris,
       dialect_collided_uris,
+      seen_dialects_by_uri,
       aliases_by_canonical,
       embedded_slots_by_canonical,
+      next_res_id,
+      eq_steps,
       res,
       doc,
       PtrNode::PtrRoot,
+      init_peer,
       true,
     ) {
     Ok(_) => Ok((canonical_uri, res))
@@ -1343,7 +1532,7 @@ fn index_document(
 /// Build a `SchemaRegistry` pre-loaded with the 9 official Draft 2020-12
 /// standard metaschemas, all caller-supplied `remotes` (in deterministic URI
 /// order), and `root_schema`. Returns `Err(...)` if resource indexing exceeds
-/// the 65,536-node fail-closed safety budget.
+/// the 65,536-node or 250,000-equality-step fail-closed safety budgets.
 fn SchemaRegistry::new(
   root_schema : Json,
   remotes : Map[String, Json],
@@ -1351,8 +1540,11 @@ fn SchemaRegistry::new(
   let resources : Map[String, SchemaResource] = Map([])
   let collided_uris : Map[String, Bool] = Map([])
   let dialect_collided_uris : Map[String, Bool] = Map([])
+  let seen_dialects_by_uri : Map[String, String] = Map([])
   let aliases_by_canonical : Map[String, Array[String]] = Map([])
   let embedded_slots_by_canonical : Map[String, Array[EmbeddedTrieNode]] = Map([])
+  let next_res_id : Ref[Int32] = { val: 1, }
+  let eq_steps : Ref[Int32] = { val: 0, }
 
   // 1. Pre-load official Draft 2020-12 standard metaschemas offline.
   let metas = builtin_draft2020_12_metaschemas()
@@ -1361,8 +1553,9 @@ fn SchemaRegistry::new(
     match parsed {
       Some(doc) => {
         let _ = index_document(
-          resources, collided_uris, dialect_collided_uris, aliases_by_canonical,
-          embedded_slots_by_canonical, doc, uri,
+          resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri,
+          aliases_by_canonical, embedded_slots_by_canonical, next_res_id, eq_steps,
+          doc, uri,
         )
       }
       None => ()
@@ -1382,8 +1575,9 @@ fn SchemaRegistry::new(
       Some(doc) =>
         match
           index_document(
-            resources, collided_uris, dialect_collided_uris, aliases_by_canonical,
-            embedded_slots_by_canonical, doc, uri,
+            resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri,
+            aliases_by_canonical, embedded_slots_by_canonical, next_res_id, eq_steps,
+            doc, uri,
           ) {
           Ok(_) => ()
           Err(msg) => return Err(msg)
@@ -1392,18 +1586,23 @@ fn SchemaRegistry::new(
     }
   }
 
-  // 3. Index the root schema itself (preserving root resource identity and
-  //    rebind-upgrading bare byte-identical embedded `$id` resources).
+  // 3. Index the root schema itself (`is_root_doc=true` establishes the default
+  //    Draft 2020-12 dialect even when `$schema` is omitted, while preserving
+  //    exact `explicit_default_dialect` gating for Appendix A `definitions`).
   let (root_uri, root_res) = match
     index_document(
       resources,
       collided_uris,
       dialect_collided_uris,
+      seen_dialects_by_uri,
       aliases_by_canonical,
       embedded_slots_by_canonical,
+      next_res_id,
+      eq_steps,
       root_schema,
       "",
       prefer_override=true,
+      is_root_doc=true,
     ) {
     Ok(pair) => pair
     Err(msg) => return Err(msg)
@@ -1478,10 +1677,7 @@ fn SchemaRegistry::traverse_pointer_with_resources(
           PointerSchemaState::AtSchema
         } else if is_array_subschema_keyword(key) {
           PointerSchemaState::AtSchemaArray
-        } else if is_map_subschema_keyword_for_dialect(
-            key,
-            active_res.dialect_schema_uri,
-          ) {
+        } else if is_map_subschema_keyword_for_resource(key, active_res) {
           PointerSchemaState::AtSchemaMap
         } else {
           PointerSchemaState::NonSchema
