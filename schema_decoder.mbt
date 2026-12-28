@@ -31,6 +31,32 @@ pub impl Show for DecoderMode with fn output(self, logger) {
 let max_layer2_prune_steps : Int32 = 100_000
 
 ///|
+/// Compact path-trie node for O(1)-per-segment `must_hold` memoization with zero
+/// prefix-string concatenation or quadratic hashing and a hard `<= 512` node cap.
+priv struct PathTrieNode {
+  mut cached : (Array[(Json, SchemaResource, String, Bool)], Int32)?
+  key_edges : Map[String, Int32]
+  idx_edges : Map[Int32, Int32]
+}
+
+///|
+fn PathTrieNode::new() -> PathTrieNode {
+  { cached: None, key_edges: Map([]), idx_edges: Map([]), }
+}
+
+///|
+fn PathTrieNode::clone(self : PathTrieNode) -> PathTrieNode {
+  let k_copy : Map[String, Int32] = Map([])
+  self.key_edges.each(fn(k, v) { k_copy[k] = v })
+  let i_copy : Map[Int32, Int32] = Map([])
+  self.idx_edges.each(fn(k, v) { i_copy[k] = v })
+  { cached: self.cached, key_edges: k_copy, idx_edges: i_copy, }
+}
+
+///|
+let max_mh_cache_entries : Int32 = 512
+
+///|
 /// Unified dual-layer JSON Schema constrained decoder supporting zero-FFI incremental
 /// token masking, beam-search cloning, transactional rollback, and full Draft 2020-12 semantics.
 struct SchemaDecoder {
@@ -48,11 +74,7 @@ struct SchemaDecoder {
   mut last_err : String?
   mut prune_eval_steps : Int32
   mut root_must_hold : Array[(Json, SchemaResource, String, Bool)]
-  must_hold_cache : Map[
-    String,
-    (Array[(Json, SchemaResource, String, Bool)], Int32),
-  ]
-  mut max_cached_path_len : Int32
+  mut mh_trie : Array[PathTrieNode]
   mut last_mh_path : Array[PathSeg]?
   mut last_mh_schemas : Array[(Json, SchemaResource, String, Bool)]
   mut last_mh_cost : Int32
@@ -110,9 +132,34 @@ fn enqueue_schema_children(
 }
 
 ///|
-/// Check whether any schema-position node inside `root` declares the `"format"` keyword.
+/// Push any internal `#/...` `$ref` target reachable from `obj` onto `work` (cycle-safe)
+/// so conservative routing checks cover OpenAPI `#/components/schemas/...`, `#/definitions/...`,
+/// `#/default`, and custom containers.
+fn enqueue_internal_ref_target(
+  root : Json,
+  obj : Map[String, Json],
+  visited_refs : Map[String, Bool],
+  work : Array[Json],
+) -> Unit {
+  match obj.get("$ref") {
+    Some(String(ref_str)) if ref_str.has_prefix("#/") &&
+      !visited_refs.contains(ref_str) => {
+      visited_refs[ref_str] = true
+      match resolve_json_pointer(root, ref_str) {
+        Ok(target) => work.push(target)
+        Err(_) => ()
+      }
+    }
+    _ => ()
+  }
+}
+
+///|
+/// Check whether any schema-position or reachable internal `$ref` target inside `root`
+/// declares the `"format"` keyword.
 fn schema_contains_format(root : Json) -> Bool {
   let work : Array[Json] = [root]
+  let visited_refs : Map[String, Bool] = Map([])
   while work.length() > 0 {
     let node = match work.pop() {
       Some(n) => n
@@ -126,15 +173,18 @@ fn schema_contains_format(root : Json) -> Bool {
       Some(String(_)) => return true
       _ => ()
     }
+    enqueue_internal_ref_target(root, obj, visited_refs, work)
     enqueue_schema_children(obj, work, true)
   }
   false
 }
 
 ///|
-/// Check whether any non-root schema-position node inside `root` declares an embedded `"$id"`.
+/// Check whether any non-root schema-position or reachable internal `$ref` target inside
+/// `root` declares an embedded `"$id"`.
 fn schema_has_embedded_id(root : Json, is_root : Bool) -> Bool {
   let work : Array[(Json, Bool)] = [(root, is_root)]
+  let visited_refs : Map[String, Bool] = Map([])
   while work.length() > 0 {
     let (node, cur_is_root) = match work.pop() {
       Some(item) => item
@@ -151,6 +201,7 @@ fn schema_has_embedded_id(root : Json, is_root : Bool) -> Bool {
       }
     }
     let children : Array[Json] = []
+    enqueue_internal_ref_target(root, obj, visited_refs, children)
     enqueue_schema_children(obj, children, true)
     for child in children {
       work.push((child, false))
@@ -160,9 +211,11 @@ fn schema_has_embedded_id(root : Json, is_root : Bool) -> Bool {
 }
 
 ///|
-/// Check whether any schema-position node inside `root` uses `"$dynamicRef"` or `"$dynamicAnchor"`.
+/// Check whether any schema-position or reachable internal `$ref` target inside `root`
+/// uses `"$dynamicRef"` or `"$dynamicAnchor"`.
 fn schema_uses_dynamic_scope(root : Json) -> Bool {
   let work : Array[Json] = [root]
+  let visited_refs : Map[String, Bool] = Map([])
   while work.length() > 0 {
     let node = match work.pop() {
       Some(n) => n
@@ -175,6 +228,7 @@ fn schema_uses_dynamic_scope(root : Json) -> Bool {
     if obj.contains("$dynamicRef") || obj.contains("$dynamicAnchor") {
       return true
     }
+    enqueue_internal_ref_target(root, obj, visited_refs, work)
     enqueue_schema_children(obj, work, true)
   }
   false
@@ -409,8 +463,7 @@ pub fn SchemaDecoder::new(
           last_err: None,
           prune_eval_steps: 0,
           root_must_hold: [],
-          must_hold_cache: Map([]),
-          max_cached_path_len: 0,
+          mh_trie: [PathTrieNode::new()],
           last_mh_path: None,
           last_mh_schemas: [],
           last_mh_cost: 0,
@@ -464,8 +517,7 @@ pub fn SchemaDecoder::new(
     last_err: None,
     prune_eval_steps: 0,
     root_must_hold,
-    must_hold_cache: Map([]),
-    max_cached_path_len: 0,
+    mh_trie: [PathTrieNode::new()],
     last_mh_path: None,
     last_mh_schemas: [],
     last_mh_cost: 0,
@@ -511,8 +563,7 @@ fn SchemaDecoder::build_staged_layer2(self : SchemaDecoder) -> SchemaDecoder? {
     last_err: None,
     prune_eval_steps: 0,
     root_must_hold,
-    must_hold_cache: Map([]),
-    max_cached_path_len: 0,
+    mh_trie: [PathTrieNode::new()],
     last_mh_path: None,
     last_mh_schemas: [],
     last_mh_cost: 0,
@@ -540,9 +591,7 @@ fn SchemaDecoder::commit_staged_layer2(
   self.last_err = staged.last_err
   self.prune_eval_steps = staged.prune_eval_steps
   self.root_must_hold = staged.root_must_hold
-  self.must_hold_cache.clear()
-  staged.must_hold_cache.each(fn(k, v) { self.must_hold_cache[k] = v })
-  self.max_cached_path_len = staged.max_cached_path_len
+  self.mh_trie = staged.mh_trie
   self.last_mh_path = staged.last_mh_path
   self.last_mh_schemas = staged.last_mh_schemas
   self.last_mh_cost = staged.last_mh_cost
@@ -587,7 +636,7 @@ fn effective_res_and_ptr_for_schema(
   }
   match obj.get("$id") {
     Some(String(id_str)) if is_valid_id_value(id_str) =>
-      match res.embedded_children.get(schema_ptr) {
+      match res.lookup_embedded(schema_ptr) {
         Some(embedded) => (embedded, "", true)
         None => (res, schema_ptr, false)
       }
@@ -695,59 +744,100 @@ fn expand_unconditional_schemas(
 }
 
 ///|
-/// Build all prefix cache keys `keys[0..plen]` in a single O(plen) forward pass
-/// (avoiding O(plen^2) repeated prefix reconstruction).
-fn build_path_prefix_keys(
-  path : Array[PathSeg],
-  max_len : Int32,
-) -> Array[String] {
-  let limit = if max_len < path.length() { max_len } else { path.length() }
-  let keys : Array[String] = Array(capacity=limit)
-  let buf = StringBuilder()
-  for i = 0; i < limit; i = i + 1 {
-    match path[i] {
-      PathSeg::Key(k) => {
-        buf.write_string("K:")
-        buf.write_string(Json::string(k).stringify())
-        buf.write_char('\u0000')
-      }
-      PathSeg::Index(idx) => {
-        buf.write_string("I:")
-        buf.write_string(idx.to_string())
-        buf.write_char('\u0000')
-      }
-    }
-    keys.push(buf.to_string())
+/// Look up the child node ID in `self.mh_trie` for `seg` under `node_id` in O(1).
+fn SchemaDecoder::mh_trie_step(
+  self : SchemaDecoder,
+  node_id : Int32,
+  seg : PathSeg,
+) -> Int32? {
+  let node = self.mh_trie[node_id]
+  match seg {
+    PathSeg::Key(k) => node.key_edges.get(k)
+    PathSeg::Index(i) => node.idx_edges.get(i)
   }
-  keys
 }
 
 ///|
-/// Evict stale entries from `must_hold_cache` when reaching capacity while preserving
-/// active ancestor prefixes of the currently evaluated path.
-fn SchemaDecoder::evict_must_hold_cache_keeping_ancestors(
+/// Evict stale entries from `self.mh_trie` when reaching `max_mh_cache_entries` (512),
+/// retaining ONLY the active ancestor prefix chain of `path[0..<keep_depth]` strictly
+/// capped so the non-root node count never exceeds `max_mh_cache_entries` (512).
+fn SchemaDecoder::evict_mh_trie_keeping_ancestors(
   self : SchemaDecoder,
-  keep_keys : Array[String],
-) -> Unit {
+  path : Array[PathSeg],
+  keep_depth : Int32,
+) -> Int32 {
+  let max_keep = if keep_depth < max_mh_cache_entries - 1 {
+    keep_depth
+  } else {
+    max_mh_cache_entries - 1
+  }
   let saved : Array[
-    (String, (Array[(Json, SchemaResource, String, Bool)], Int32), Int32),
+    (PathSeg, (Array[(Json, SchemaResource, String, Bool)], Int32)?),
   ] = []
-  for i = 0; i < keep_keys.length(); i = i + 1 {
-    let k = keep_keys[i]
-    match self.must_hold_cache.get(k) {
-      Some(v) => saved.push((k, v, i + 1))
-      None => ()
+  let mut old_id : Int32 = 0
+  for i = 0; i < max_keep; i = i + 1 {
+    match self.mh_trie_step(old_id, path[i]) {
+      Some(next_id) => {
+        saved.push((path[i], self.mh_trie[next_id].cached))
+        old_id = next_id
+      }
+      None => break
     }
   }
-  self.must_hold_cache.clear()
-  let mut new_max_len : Int32 = 0
+  let fresh : Array[PathTrieNode] = [PathTrieNode::new()]
+  let mut cur_id : Int32 = 0
   for item in saved {
-    self.must_hold_cache[item.0] = item.1
-    if item.2 > new_max_len {
-      new_max_len = item.2
+    let (seg, cached_val) = item
+    let next_id = fresh.length()
+    let child = PathTrieNode::new()
+    child.cached = cached_val
+    fresh.push(child)
+    match seg {
+      PathSeg::Key(k) => fresh[cur_id].key_edges[k] = next_id
+      PathSeg::Index(idx) => fresh[cur_id].idx_edges[idx] = next_id
+    }
+    cur_id = next_id
+  }
+  self.mh_trie = fresh
+  cur_id
+}
+
+///|
+/// Ensure a trie node exists for `path[0..=depth_idx]` and store `(schemas, cost)`
+/// while strictly enforcing `self.mh_trie.length() - 1 <= max_mh_cache_entries` (512).
+fn SchemaDecoder::mh_trie_store_at(
+  self : SchemaDecoder,
+  path : Array[PathSeg],
+  depth_idx : Int32,
+  schemas : Array[(Json, SchemaResource, String, Bool)],
+  cost : Int32,
+) -> Unit {
+  if depth_idx >= max_mh_cache_entries {
+    return
+  }
+  let mut cur_id : Int32 = 0
+  for i = 0; i <= depth_idx; i = i + 1 {
+    let seg = path[i]
+    match self.mh_trie_step(cur_id, seg) {
+      Some(next_id) => cur_id = next_id
+      None => {
+        if self.mh_trie.length() - 1 >= max_mh_cache_entries {
+          cur_id = self.evict_mh_trie_keeping_ancestors(path, i)
+          if self.mh_trie.length() - 1 >= max_mh_cache_entries {
+            return
+          }
+        }
+        let next_id = self.mh_trie.length()
+        self.mh_trie.push(PathTrieNode::new())
+        match seg {
+          PathSeg::Key(k) => self.mh_trie[cur_id].key_edges[k] = next_id
+          PathSeg::Index(idx) => self.mh_trie[cur_id].idx_edges[idx] = next_id
+        }
+        cur_id = next_id
+      }
     }
   }
-  self.max_cached_path_len = new_max_len
+  self.mh_trie[cur_id].cached = Some((schemas, cost))
 }
 
 ///|
@@ -755,12 +845,12 @@ fn SchemaDecoder::evict_must_hold_cache_keeping_ancestors(
 /// apply unconditionally to the JSON value located at `path` from the root document.
 ///
 /// Cache invariants:
+/// - Compact integer path-trie (`mh_trie`) gives strictly O(1)-per-segment lookup
+///   with zero prefix-string allocation or quadratic hashing, bounded at `<= 512` nodes.
 /// - Every cached entry records its exact cumulative logical regex cost (`Int32`)
 ///   and charges that cost on hit (falling through if `prune_steps + cost` exceeds
 ///   `max_layer2_prune_steps`), guaranteeing cache-warming never alters pruning outcomes.
-/// - Speculative probes pass `allow_cache_write=false` so probing never mutates caches
-///   and skips prefix-key materialization completely when `must_hold_cache` is empty.
-/// - Ancestor prefixes are built in a single O(plen) pass and preserved across eviction.
+/// - Speculative probes pass `allow_cache_write=false` so probing never mutates caches.
 fn SchemaDecoder::resolve_must_hold(
   self : SchemaDecoder,
   path : Array[PathSeg],
@@ -779,39 +869,44 @@ fn SchemaDecoder::resolve_must_hold(
     }
     _ => ()
   }
-  let has_cache = !self.must_hold_cache.is_empty()
-  // Only materialize prefix keys when needed (either writing to cache or probing a
-  // non-empty cache up to `min(plen, max_cached_path_len)`), keeping speculative probes O(plen).
-  let prefix_keys : Array[String] = if allow_cache_write {
-    build_path_prefix_keys(path, plen)
-  } else if has_cache && self.max_cached_path_len > 0 {
-    build_path_prefix_keys(path, self.max_cached_path_len)
-  } else {
-    []
-  }
-  if has_cache && prefix_keys.length() >= plen {
-    let cache_key = prefix_keys[plen - 1]
-    match self.must_hold_cache.get(cache_key) {
-      Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
-        max_layer2_prune_steps => {
-        prune_steps.val += cached_cost
-        if allow_cache_write {
-          self.last_mh_path = Some(path)
-          self.last_mh_schemas = cached
-          self.last_mh_cost = cached_cost
-        }
-        return cached
-      }
-      _ => ()
-    }
-  }
   let mut current = self.root_must_hold
   let mut start_idx = 0
   let mut total_cost : Int32 = 0
-  // Reuse the longest cached ancestor prefix (checking `last_mh_path` first,
-  // then searching `prefix_keys` backwards in O(1) per level with zero extra allocations).
+  // Walk `mh_trie` from root in O(depth) (exiting immediately on first missing edge,
+  // zero string concatenation or prefix hashing) to find exact hit or longest cached ancestor.
+  if self.mh_trie.length() > 1 {
+    let mut cur_id : Int32 = 0
+    for i = 0; i < plen; i = i + 1 {
+      match self.mh_trie_step(cur_id, path[i]) {
+        Some(next_id) => {
+          cur_id = next_id
+          match self.mh_trie[cur_id].cached {
+            Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
+              max_layer2_prune_steps => {
+              current = cached
+              start_idx = i + 1
+              total_cost = cached_cost
+            }
+            _ => ()
+          }
+        }
+        None => break
+      }
+    }
+  }
+  if start_idx == plen {
+    prune_steps.val += total_cost
+    if allow_cache_write {
+      self.last_mh_path = Some(path)
+      self.last_mh_schemas = current
+      self.last_mh_cost = total_cost
+    }
+    return current
+  }
+  // Also check `last_mh_path` if it is an even longer strict prefix than `start_idx`.
   match self.last_mh_path {
-    Some(prev) if prev.length() < plen &&
+    Some(prev) if prev.length() > start_idx &&
+      prev.length() < plen &&
       prune_steps.val + self.last_mh_cost <= max_layer2_prune_steps => {
       let mut is_pref = true
       for i = 0; i < prev.length(); i = i + 1 {
@@ -827,25 +922,6 @@ fn SchemaDecoder::resolve_must_hold(
       }
     }
     _ => ()
-  }
-  if has_cache && prefix_keys.length() > 0 {
-    let mut prefix_len = if prefix_keys.length() < plen - 1 {
-      prefix_keys.length()
-    } else {
-      plen - 1
-    }
-    while prefix_len > start_idx {
-      match self.must_hold_cache.get(prefix_keys[prefix_len - 1]) {
-        Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
-          max_layer2_prune_steps => {
-          current = cached
-          start_idx = prefix_len
-          total_cost = cached_cost
-          break
-        }
-        _ => prefix_len -= 1
-      }
-    }
   }
   if total_cost > 0 {
     prune_steps.val += total_cost
@@ -1034,13 +1110,7 @@ fn SchemaDecoder::resolve_must_hold(
     }
     current = expand_unconditional_schemas(self.validator, next_seeds)
     if allow_cache_write && !deferred_regex && seg_i + 1 < plen {
-      if self.must_hold_cache.length() >= 512 {
-        self.evict_must_hold_cache_keeping_ancestors(prefix_keys)
-      }
-      self.must_hold_cache[prefix_keys[seg_i]] = (current, total_cost)
-      if seg_i + 1 > self.max_cached_path_len {
-        self.max_cached_path_len = seg_i + 1
-      }
+      self.mh_trie_store_at(path, seg_i, current, total_cost)
     }
     if current.length() == 0 {
       break
@@ -1050,13 +1120,7 @@ fn SchemaDecoder::resolve_must_hold(
     self.last_mh_path = Some(path)
     self.last_mh_schemas = current
     self.last_mh_cost = total_cost
-    if self.must_hold_cache.length() >= 512 {
-      self.evict_must_hold_cache_keeping_ancestors(prefix_keys)
-    }
-    self.must_hold_cache[prefix_keys[plen - 1]] = (current, total_cost)
-    if plen > self.max_cached_path_len {
-      self.max_cached_path_len = plen
-    }
+    self.mh_trie_store_at(path, plen - 1, current, total_cost)
   }
   current
 }
@@ -1874,8 +1938,8 @@ fn SchemaDecoder::check_post_char_pruning(
   prune_steps : Ref[Int32],
   allow_cache_write~ : Bool = true,
 ) -> Result[Unit, String] {
-  match inc.active_normal_string_info() {
-    Some((false, val_path, cur_cp_len)) =>
+  match inc.active_normal_value_string_info() {
+    Some((val_path, cur_cp_len)) =>
       match
         self.active_string_max_length(val_path, prune_steps, allow_cache_write~) {
         Some(limit) if cur_cp_len > limit =>
@@ -1884,7 +1948,7 @@ fn SchemaDecoder::check_post_char_pruning(
           )
         _ => ()
       }
-    _ => ()
+    None => ()
   }
   match inc.active_expecting_next_item_info() {
     Some((false, arr_path, cur_len)) if cur_len > 0 => {
@@ -2170,14 +2234,33 @@ pub fn SchemaDecoder::accept_char(self : SchemaDecoder, c : Char) -> Bool {
         self.last_err = Some("schema is unsatisfiable (false)")
         return false
       }
-      let gbnf_next = self.gbnf_state.clone()
-      if !gbnf_next.accept_char(c) {
-        self.last_err = Some("rejected by Layer 2 JSON domain grammar")
-        return false
-      }
       let inc = match self.inc_json {
         Some(st) => st
         None => return false
+      }
+      // Inside a normal JSON string body (`InString(_, StrNormal, _, _, 0)`), the
+      // Layer 2 static domain grammar (`char ::= [^"\\\x00-\x1F] | ...`) is a
+      // mathematical identity on `gbnf_state.stacks` for every unescaped char >= 0x20.
+      let gbnf_str_noop = inc.is_in_normal_string() &&
+        c.to_int() >= 0x20 &&
+        c != '"' &&
+        c != '\\' &&
+        self.gbnf_state.stacks.length() > 0
+      let next_gbnf_stacks_opt : Array[Array[StackFrame]]? = if gbnf_str_noop {
+        None
+      } else {
+        let ns = step_stacks_with(
+          self.gbnf_state.grammar,
+          self.gbnf_state.stacks,
+          c.to_int(),
+          self.gbnf_state.scratch,
+        )
+        if ns.length() == 0 {
+          self.gbnf_state.limit_exceeded = self.gbnf_state.scratch.overflowed
+          self.last_err = Some("rejected by Layer 2 JSON domain grammar")
+          return false
+        }
+        Some(ns)
       }
       let cp = inc.begin_tx()
       let tx_steps : Ref[Int32] = { val: self.prune_eval_steps, }
@@ -2202,7 +2285,14 @@ pub fn SchemaDecoder::accept_char(self : SchemaDecoder, c : Char) -> Bool {
                 Ok(_) => {
                   inc.commit_tx(cp)
                   self.prune_eval_steps = tx_steps.val
-                  self.gbnf_state = gbnf_next
+                  match next_gbnf_stacks_opt {
+                    Some(ns) => {
+                      self.gbnf_state.stacks = ns
+                      self.gbnf_state.limit_exceeded = false
+                      self.gbnf_state.invalidate_cache()
+                    }
+                    None => ()
+                  }
                   self.last_err = None
                   true
                 }
@@ -2326,14 +2416,30 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
       if s.length() == 0 {
         return true
       }
-      let gbnf_next = self.gbnf_state.clone()
-      if !gbnf_next.accept_str(s) {
-        self.last_err = Some("rejected by Layer 2 JSON domain grammar")
-        return false
-      }
       let inc = match self.inc_json {
         Some(st) => st
         None => return false
+      }
+      let gbnf_str_noop = inc.is_in_normal_string() &&
+        self.gbnf_state.stacks.length() > 0 &&
+        scan_open_string_body_token(s) is Some(_)
+      let next_gbnf_stacks_opt : Array[Array[StackFrame]]? = if gbnf_str_noop {
+        None
+      } else {
+        match
+          step_str_stacks(
+            self.gbnf_state.grammar,
+            self.gbnf_state.stacks,
+            s,
+            scratch=self.gbnf_state.scratch,
+          ) {
+          Some(ns) => Some(ns)
+          None => {
+            self.gbnf_state.limit_exceeded = self.gbnf_state.scratch.overflowed
+            self.last_err = Some("rejected by Layer 2 JSON domain grammar")
+            return false
+          }
+        }
       }
       let cp = inc.begin_tx()
       let tx_steps : Ref[Int32] = { val: self.prune_eval_steps, }
@@ -2374,7 +2480,14 @@ pub fn SchemaDecoder::accept_str(self : SchemaDecoder, s : String) -> Bool {
       }
       inc.commit_tx(cp)
       self.prune_eval_steps = tx_steps.val
-      self.gbnf_state = gbnf_next
+      match next_gbnf_stacks_opt {
+        Some(ns) => {
+          self.gbnf_state.stacks = ns
+          self.gbnf_state.limit_exceeded = false
+          self.gbnf_state.invalidate_cache()
+        }
+        None => ()
+      }
       self.last_err = None
       true
     }
@@ -2705,11 +2818,10 @@ pub fn SchemaDecoder::clone(self : SchemaDecoder) -> SchemaDecoder {
     Some(inc) => Some(inc.clone())
     None => None
   }
-  let cache_copy : Map[
-    String,
-    (Array[(Json, SchemaResource, String, Bool)], Int32),
-  ] = Map([])
-  self.must_hold_cache.each(fn(k, v) { cache_copy[k] = v })
+  let trie_copy : Array[PathTrieNode] = Array(capacity=self.mh_trie.length())
+  for n in self.mh_trie {
+    trie_copy.push(n.clone())
+  }
   {
     initial_mode: self.initial_mode,
     initial_gbnf_grammar: self.initial_gbnf_grammar,
@@ -2725,8 +2837,7 @@ pub fn SchemaDecoder::clone(self : SchemaDecoder) -> SchemaDecoder {
     last_err: self.last_err,
     prune_eval_steps: self.prune_eval_steps,
     root_must_hold: self.root_must_hold,
-    must_hold_cache: cache_copy,
-    max_cached_path_len: self.max_cached_path_len,
+    mh_trie: trie_copy,
     last_mh_path: self.last_mh_path,
     last_mh_schemas: self.last_mh_schemas,
     last_mh_cost: self.last_mh_cost,
@@ -2757,8 +2868,7 @@ pub fn SchemaDecoder::reset(self : SchemaDecoder) -> Unit {
   self.dead = self.initial_dead
   self.last_err = None
   self.prune_eval_steps = 0
-  self.must_hold_cache.clear()
-  self.max_cached_path_len = 0
+  self.mh_trie = [PathTrieNode::new()]
   self.last_mh_path = None
   self.last_mh_schemas = []
   self.last_mh_cost = 0

@@ -1206,6 +1206,61 @@ async function runSuiteA(bridge) {
   );
   assert.ok(performance.now() - tR14Cap0 < 2000);
 
+  // Regression R15: fail-closed 65536 indexing budget, OpenAPI #/components/schemas strict format, warm-cache PathTrie, embedded $id fanout trie, capture-free EAlt
+  const r15OpenApi = JSON.stringify({
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    components: { schemas: { Ip: { type: "string", format: "ipv4" } } },
+    $ref: "#/components/schemas/Ip",
+  });
+  assert.equal(
+    JSON.parse(bridge.step_decode_playground(r15OpenApi, "schema_strict_format", '"bad"', '["<eos>"]'))
+      .is_complete,
+    false,
+  );
+  assert.equal(
+    JSON.parse(bridge.step_decode_playground(r15OpenApi, "schema_strict_format", '"127.0.0.1"', '["<eos>"]'))
+      .is_complete,
+    true,
+  );
+
+  const r15First = "[".repeat(128) + "]".repeat(128);
+  const r15Second = "[".repeat(128) + "0" + "]".repeat(128);
+  const tR15Warm0 = performance.now();
+  const r15WarmMask = JSON.parse(
+    bridge.step_decode_playground(
+      JSON.stringify({ type: "array", uniqueItems: true }),
+      "schema",
+      "[" + r15First + ",",
+      JSON.stringify(["<eos>", r15Second + "]"]),
+    ),
+  );
+  assert.deepEqual(r15WarmMask.allowed_token_ids, [1]);
+  assert.ok(performance.now() - tR15Warm0 < 2000);
+
+  const r15EmbFan =
+    '{"items":'.repeat(512) +
+    '{"anyOf":[' +
+    Array.from({ length: 512 }, (_, i) => `{"$id":"https://x.test/id${i}"}`).join(",") +
+    "]}" +
+    "}".repeat(512);
+  const tR15Emb0 = performance.now();
+  assert.equal(
+    JSON.parse(bridge.validate_draft2020_playground(r15EmbFan, "[]", false)).valid,
+    true,
+  );
+  assert.ok(performance.now() - tR15Emb0 < 2000);
+
+  const r15AltCap = JSON.stringify({
+    type: "string",
+    pattern: "^(?:" + Array(512).fill("zz").join("|") + ")" + "()".repeat(4096),
+  });
+  const tR15Alt0 = performance.now();
+  assert.equal(
+    JSON.parse(bridge.validate_draft2020_playground(r15AltCap, '"a"', false)).valid,
+    false,
+  );
+  assert.ok(performance.now() - tR15Alt0 < 2000);
+
   // Regression R5: EvaluationLimit in Playground step_decode_playground populates eos_block_reason & layer2_error
   const selfRefStep = JSON.parse(
     bridge.step_decode_playground('{"$ref":"#"}', "schema", "1", '["<eos>"]'),

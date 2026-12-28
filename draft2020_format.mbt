@@ -2120,14 +2120,37 @@ fn fmt_is_valid_relative_json_pointer(s : String) -> Bool {
 }
 
 ///|
-/// Internal format validator supporting Draft 2020-12 Validation §7.2.3 policy:
-/// when `reject_unknown == true` (required `format-assertion` vocabulary),
-/// unrecognized format identifiers evaluate to `false`.
-fn validate_format_value_with_policy(
-  fmt : String,
-  s : String,
-  reject_unknown : Bool,
-) -> Bool {
+/// Return `true` iff `fmt` is one of the 19 built-in Draft 2020-12 format names.
+fn is_known_draft2020_format(fmt : String) -> Bool {
+  match fmt {
+    "date"
+    | "time"
+    | "date-time"
+    | "duration"
+    | "uuid"
+    | "email"
+    | "idn-email"
+    | "ipv4"
+    | "ipv6"
+    | "hostname"
+    | "idn-hostname"
+    | "uri"
+    | "uri-reference"
+    | "iri"
+    | "iri-reference"
+    | "uri-template"
+    | "json-pointer"
+    | "relative-json-pointer"
+    | "regex" => true
+    _ => false
+  }
+}
+
+///|
+/// Validate a string against a JSON Schema Draft 2020-12 `format` identifier.
+/// Unknown format names return `true` (unknown-format rejection under the
+/// Format-Assertion vocabulary is enforced directly by `Draft202012Validator`).
+pub fn validate_format_value(fmt : String, s : String) -> Bool {
   match fmt {
     "date" => fmt_is_valid_date(s)
     "time" => fmt_is_valid_time(s)
@@ -2148,13 +2171,6 @@ fn validate_format_value_with_policy(
     "json-pointer" => fmt_is_valid_json_pointer(s)
     "relative-json-pointer" => fmt_is_valid_relative_json_pointer(s)
     "regex" => ecma_regex_is_valid(s)
-    _ => !reject_unknown
+    _ => true
   }
-}
-
-///|
-/// Validate a string against a JSON Schema Draft 2020-12 `format` identifier.
-/// Unknown format names return `true`.
-pub fn validate_format_value(fmt : String, s : String) -> Bool {
-  validate_format_value_with_policy(fmt, s, false)
 }

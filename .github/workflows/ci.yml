@@ -100,4 +100,10 @@ jobs:
             echo "ERROR: excluded files leaked into moon package archive!"
             exit 1
           fi
+          for req in LICENSE NOTICE THIRD_PARTY_LICENSES.md README.md licenses/LICENSE-llama.cpp-MIT.txt licenses/LICENSE-JSON-Schema-Test-Suite-MIT.txt licenses/LICENSE-json-schema-spec-BSD3.txt licenses/LICENSE-unicode-v3.txt; do
+            if ! echo "$pkg_list" | grep -qxF "$req"; then
+              echo "ERROR: required attribution/doc file missing from moon package archive: $req"
+              exit 1
+            fi
+          done
           moon package

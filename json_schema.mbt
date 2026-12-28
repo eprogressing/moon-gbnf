@@ -1922,7 +1922,7 @@ fn validate_schema_node_shape(
   if depth > max_schema_compile_depth {
     return Err(
       UnsupportedSchema(
-        "schema nesting exceeds maximum compilation depth (\{max_schema_compile_depth})",
+        "schema nesting exceeds maximum nesting depth (\{max_schema_compile_depth})",
       ),
     )
   }
@@ -1953,7 +1953,7 @@ fn validate_schema_object_shape_depth(
   if depth > max_schema_compile_depth {
     return Err(
       UnsupportedSchema(
-        "schema nesting exceeds maximum compilation depth (\{max_schema_compile_depth})",
+        "schema nesting exceeds maximum nesting depth (\{max_schema_compile_depth})",
       ),
     )
   }
@@ -2146,17 +2146,34 @@ fn validate_schema_object_shape_depth(
       return Err(UnsupportedSchema("'dependentRequired' must be a JSON object"))
     None => ()
   }
-  for kw in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
+  for kw in ["minimum", "maximum"] {
     match m.get(kw) {
       Some(Number(_, ..)) | None => ()
       Some(_) => return Err(UnsupportedSchema("'\{kw}' must be a number"))
     }
   }
+  match m.get("exclusiveMinimum") {
+    Some(Number(_, ..)) | None => ()
+    Some(True) | Some(False) if m.contains("minimum") => ()
+    Some(_) =>
+      return Err(UnsupportedSchema("'exclusiveMinimum' must be a number"))
+  }
+  match m.get("exclusiveMaximum") {
+    Some(Number(_, ..)) | None => ()
+    Some(True) | Some(False) if m.contains("maximum") => ()
+    Some(_) =>
+      return Err(UnsupportedSchema("'exclusiveMaximum' must be a number"))
+  }
   match m.get("multipleOf") {
-    Some(Number(n, ..)) =>
-      if !(n > 0.0) {
+    Some(Number(n, repr~)) => {
+      let pos = match dec_from_json_number(n, repr) {
+        Some(d) => !d.neg && !d.coeff.is_zero()
+        None => n > 0.0
+      }
+      if !pos {
         return Err(UnsupportedSchema("'multipleOf' must be strictly positive"))
       }
+    }
     Some(_) => return Err(UnsupportedSchema("'multipleOf' must be a number"))
     None => ()
   }
@@ -2191,11 +2208,34 @@ fn validate_schema_object_shape_depth(
   }
   for
     kw in [
-      "$dynamicRef", "$id", "$schema", "contentMediaType", "contentEncoding",
+      "$dynamicRef", "$schema", "contentMediaType", "contentEncoding", "title", "description",
+      "$comment",
     ] {
     match m.get(kw) {
       None | Some(String(_)) => ()
       Some(_) => return Err(UnsupportedSchema("'\{kw}' must be a string"))
+    }
+  }
+  match m.get("$id") {
+    None => ()
+    Some(String(id_str)) =>
+      if !is_valid_id_value(id_str) {
+        return Err(
+          UnsupportedSchema(
+            "'$id' value '\{id_str}' must not contain a non-empty fragment",
+          ),
+        )
+      }
+    Some(_) => return Err(UnsupportedSchema("'$id' must be a string"))
+  }
+  match m.get("examples") {
+    None | Some(Array(_)) => ()
+    Some(_) => return Err(UnsupportedSchema("'examples' must be an array"))
+  }
+  for kw in ["deprecated", "readOnly", "writeOnly"] {
+    match m.get(kw) {
+      None | Some(True) | Some(False) => ()
+      Some(_) => return Err(UnsupportedSchema("'\{kw}' must be a boolean"))
     }
   }
   for kw in ["$anchor", "$dynamicAnchor"] {
@@ -4324,6 +4364,13 @@ fn compile_json_schema_with_gbnf(
     )
   }
   let compiler = SchemaCompiler::new(doc)
+  // Validate the entire schema document's keyword shapes and nested subschema
+  // structure ONCE in O(N) (bounded by `max_schema_compile_depth` and `work_steps`)
+  // so direct compilation and `allOf`/`maxItems: 0` paths enforce identical diagnostics.
+  match validate_schema_node_shape(doc, 0, compiler.work_steps) {
+    Ok(_) => ()
+    Err(err) => return Err(err)
+  }
   let root_expr = match compiler.compile_node(doc, "root-body") {
     Ok(e) => e
     Err(err) => return Err(err)

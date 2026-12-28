@@ -1745,6 +1745,36 @@ fn IncJsonState::arr_unique_key_insert(
 }
 
 ///|
+/// Return `true` iff the parser is currently inside a normal string body
+/// (`InString(_, StrNormal, _, _, 0)`) in O(1) with zero allocations.
+fn IncJsonState::is_in_normal_string(self : IncJsonState) -> Bool {
+  if self.in_error {
+    return false
+  }
+  match self.token_mode {
+    InString(_, StrNormal, _, _, 0) => true
+    _ => false
+  }
+}
+
+///|
+/// Internal fast-path inspection: if the parser is currently inside a normal VALUE
+/// string body (`InString(false, StrNormal, _, cp_len, 0)`), return `(val_path, cp_len)`.
+/// Returns `None` in O(1) without path allocation for object keys.
+fn IncJsonState::active_normal_value_string_info(
+  self : IncJsonState,
+) -> (Array[PathSeg], Int32)? {
+  if self.in_error {
+    return None
+  }
+  match self.token_mode {
+    InString(false, StrNormal, _, cp_len, 0) =>
+      Some((current_value_path(self.stack), cp_len))
+    _ => None
+  }
+}
+
+///|
 /// Internal fast-path inspection: if the parser is currently inside a normal string body
 /// (`InString(is_key, StrNormal, _, cp_len, 0)`), return `(is_key, current_value_path, cp_len)`
 /// in O(1) without re-decoding the open string prefix.

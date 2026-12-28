@@ -53,7 +53,7 @@ Run every check below from the repository root with `moonc >= 1.0.0-rc3` before 
      ```
    - Confirm `moon.mod` version (`0.3.0`), `license = "Apache-2.0"`, `readme = "README.mbt.md"`, `repository`, and `description` are accurate, and no secrets, `.env*`, or build artifacts appear in the archive.
 6. **License & Open-Source Attribution Audit**:
-   - Confirm [`LICENSE`](LICENSE) (verbatim Apache License 2.0), [`NOTICE`](NOTICE), [`licenses/LICENSE-llama.cpp-MIT.txt`](licenses/LICENSE-llama.cpp-MIT.txt), [`licenses/LICENSE-JSON-Schema-Test-Suite-MIT.txt`](licenses/LICENSE-JSON-Schema-Test-Suite-MIT.txt), [`licenses/LICENSE-json-schema-spec-BSD3.txt`](licenses/LICENSE-json-schema-spec-BSD3.txt), [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md), and [`e2e/fixtures/LICENSE_ATTRIBUTIONS.md`](e2e/fixtures/LICENSE_ATTRIBUTIONS.md) are intact and synchronized.
+   - Confirm [`LICENSE`](LICENSE) (verbatim Apache License 2.0), [`NOTICE`](NOTICE), [`licenses/LICENSE-llama.cpp-MIT.txt`](licenses/LICENSE-llama.cpp-MIT.txt), [`licenses/LICENSE-JSON-Schema-Test-Suite-MIT.txt`](licenses/LICENSE-JSON-Schema-Test-Suite-MIT.txt), [`licenses/LICENSE-json-schema-spec-BSD3.txt`](licenses/LICENSE-json-schema-spec-BSD3.txt), [`licenses/LICENSE-unicode-v3.txt`](licenses/LICENSE-unicode-v3.txt), [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md), and [`e2e/fixtures/LICENSE_ATTRIBUTIONS.md`](e2e/fixtures/LICENSE_ATTRIBUTIONS.md) are intact and synchronized.
 
 ---
 

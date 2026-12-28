@@ -204,7 +204,7 @@ priv struct VocabConfig {
   unevaluated : Bool
   validation : Bool
   format_assertion : Bool
-  format_assertion_required : Bool
+  format_assertion_vocab : Bool
 }
 
 ///|
@@ -270,7 +270,7 @@ fn default_vocab_config(format_assertion : Bool) -> VocabConfig {
     unevaluated: true,
     validation: true,
     format_assertion,
-    format_assertion_required: false,
+    format_assertion_vocab: false,
   }
 }
 
@@ -312,17 +312,13 @@ fn resolve_dialect_vocab_uri(
       }
     }
   }
-  let fmt_assert_req = match vocab_map.get(vocab_uri_format_assertion) {
-    Some(True) => true
-    _ => false
-  }
+  let has_fmt_assert_vocab = vocab_map.contains(vocab_uri_format_assertion)
   Ok({
     applicator: vocab_map.contains(vocab_uri_applicator),
     unevaluated: vocab_map.contains(vocab_uri_unevaluated),
     validation: vocab_map.contains(vocab_uri_validation),
-    format_assertion: global_format_assertion ||
-    vocab_map.contains(vocab_uri_format_assertion),
-    format_assertion_required: fmt_assert_req,
+    format_assertion: global_format_assertion || has_fmt_assert_vocab,
+    format_assertion_vocab: has_fmt_assert_vocab,
   })
 }
 
@@ -535,8 +531,10 @@ fn preindex_enum_cache(
   let max_total_items : Int32 = 100_000
   let max_item_key_steps : Int32 = 4096
   let max_preindex_nodes : Int32 = 16_384
+  let max_total_ptr_chars : Int32 = 500_000
   let mut total_items : Int32 = 0
   let mut total_nodes : Int32 = 0
+  let mut total_ptr_chars : Int32 = 0
 
   let index_tree = fn(start_res : SchemaResource, start_doc : Json) -> Unit {
     let work : Array[(SchemaResource, Json, PtrNode, Bool, Bool)] = [
@@ -561,9 +559,8 @@ fn preindex_enum_cache(
       }
       let (active_res, active_ptr, active_can_index) = if !is_resource_root {
         match obj.get("$id") {
-          Some(String(id_str)) if is_valid_id_value(id_str) => {
-            let parent_ptr_str = pointer_node.to_pointer_string()
-            match current_res.embedded_children.get(parent_ptr_str) {
+          Some(String(id_str)) if is_valid_id_value(id_str) =>
+            match current_res.lookup_embedded_ptr(pointer_node) {
               Some(embedded_res) =>
                 (
                   embedded_res,
@@ -572,7 +569,6 @@ fn preindex_enum_cache(
                 )
               None => (current_res, pointer_node, false)
             }
-          }
           _ => (current_res, pointer_node, can_index)
         }
       } else {
@@ -580,12 +576,15 @@ fn preindex_enum_cache(
       }
 
       // Only materialize the JSON Pointer string when this node actually declares a
-      // cacheable large `enum` (zero string allocations on enum-free deep schemas).
+      // cacheable large `enum` AND total materialized pointer budget permits.
       if active_can_index &&
+        cache.length() < max_tables &&
+        total_ptr_chars < max_total_ptr_chars &&
         !registry.collided_uris.contains(active_res.canonical_uri) {
         match obj.get("enum") {
           Some(Array(allowed) as enum_json) if allowed.length() >= 16 => {
             let ptr_str = active_ptr.to_pointer_string()
+            total_ptr_chars += ptr_str.length()
             let node_key = "\{active_res.canonical_uri}\u0000\{ptr_str}"
             match visited_enums.get(node_key) {
               Some(prev_enum_json) =>
@@ -632,24 +631,18 @@ fn preindex_enum_cache(
       obj.each(fn(k, v) {
         if is_single_subschema_keyword(k) {
           work.push(
-            (
-              active_res,
-              v,
-              PtrNode::PtrSeg(active_ptr, k),
-              false,
-              active_can_index,
-            ),
+            (active_res, v, ptr_seg(active_ptr, k), false, active_can_index),
           )
         } else if is_array_subschema_keyword(k) {
           match v {
             Array(arr) => {
-              let base_ptr = PtrNode::PtrSeg(active_ptr, k)
+              let base_ptr = ptr_seg(active_ptr, k)
               for i = 0; i < arr.length(); i = i + 1 {
                 work.push(
                   (
                     active_res,
                     arr[i],
-                    PtrNode::PtrSeg(base_ptr, i.to_string()),
+                    ptr_seg(base_ptr, i.to_string()),
                     false,
                     active_can_index,
                   ),
@@ -658,16 +651,19 @@ fn preindex_enum_cache(
             }
             _ => ()
           }
-        } else if is_map_subschema_keyword(k) {
+        } else if is_map_subschema_keyword_for_dialect(
+            k,
+            active_res.dialect_schema_uri,
+          ) {
           match v {
             Object(submap) => {
-              let base_ptr = PtrNode::PtrSeg(active_ptr, k)
+              let base_ptr = ptr_seg(active_ptr, k)
               submap.each(fn(subk, subv) {
                 work.push(
                   (
                     active_res,
                     subv,
-                    PtrNode::PtrSeg(base_ptr, subk),
+                    ptr_seg(base_ptr, subk),
                     false,
                     active_can_index,
                   ),
@@ -726,7 +722,10 @@ pub fn Draft202012Validator::new(
         )
     }
   }
-  let registry = SchemaRegistry::new(root_schema, parsed_remotes)
+  let registry = match SchemaRegistry::new(root_schema, parsed_remotes) {
+    Ok(r) => r
+    Err(msg) => return Err(Draft202012Error::EvaluationLimit(msg))
+  }
   // Validate root `$schema` vocabulary early so unsupported required vocabularies fail at init.
   let root_res = registry.root_res
   match
@@ -940,7 +939,7 @@ fn Draft202012Validator::eval_schema(
       if !entered_as_resource_root && self.in_schema_pos.val {
         match obj.get("$id") {
           Some(String(id_str)) if is_valid_id_value(id_str) =>
-            match current_res.embedded_children.get(schema_ptr) {
+            match current_res.lookup_embedded(schema_ptr) {
               Some(embedded_res) => {
                 active_res = embedded_res
                 active_ptr = ""
@@ -2303,21 +2302,32 @@ fn Draft202012Validator::eval_schema_object(
   // 4. Format assertion keyword
   // ---------------------------------------------------------------------------
   if vocab.format_assertion {
-    match (val, obj.get("format")) {
-      (String(s), Some(String(fmt_name))) =>
-        if !validate_format_value_with_policy(
-            fmt_name,
-            s,
-            vocab.format_assertion_required,
-          ) {
-          all_valid = false
-          errors.push({
-            instance_path,
-            schema_path: schema_loc(schema_ptr, "format"),
-            keyword: "format",
-            message: "string does not conform to format '\{fmt_name}'",
-          })
+    match obj.get("format") {
+      Some(String(fmt_name)) => {
+        // Draft 2020-12 Validation §7.2.3: when the Format-Assertion vocabulary
+        // is in effect, an unrecognized format MUST fail schema processing (never
+        // absorbed as a normal boolean mismatch by `not`/`anyOf`/`oneOf`).
+        if vocab.format_assertion_vocab && !is_known_draft2020_format(fmt_name) {
+          return Err(
+            Draft202012Error::InvalidSchema(
+              "unknown format '\{fmt_name}' is unsupported under format-assertion vocabulary",
+            ),
+          )
         }
+        match val {
+          String(s) =>
+            if !validate_format_value(fmt_name, s) {
+              all_valid = false
+              errors.push({
+                instance_path,
+                schema_path: schema_loc(schema_ptr, "format"),
+                keyword: "format",
+                message: "string does not conform to format '\{fmt_name}'",
+              })
+            }
+          _ => ()
+        }
+      }
       _ => ()
     }
   }

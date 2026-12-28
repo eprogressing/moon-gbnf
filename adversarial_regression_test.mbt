@@ -2693,3 +2693,265 @@ test "adversarial R14-P1-06..08 & R14-P2-01..02: O(N) speculative ancestor looku
     )
   }
 }
+
+///|
+test "adversarial R15-P0-01: fail-closed 65536-node resource indexing limit and O(N) embedded $id trie" {
+  // 1. Exceeding 65,536 indexed nodes fails closed with EvaluationLimit (never silently skips embedded $id)
+  let big_pi = StringBuilder()
+  big_pi.write_string(
+    "{\"$id\":\"https://x.test/root\",\"$defs\":{\"r\":{\"const\":0}},\"properties\":{\"x\":{\"$id\":\"https://x.test/child\",\"$defs\":{\"r\":{\"const\":1}},\"$ref\":\"#/$defs/r\"}},\"prefixItems\":[",
+  )
+  for i = 0; i < 65536; i = i + 1 {
+    if i > 0 {
+      big_pi.write_char(',')
+    }
+    big_pi.write_string("true")
+  }
+  big_pi.write_string("]}")
+  let big_s = big_pi.to_string()
+  assert_true(
+    @moon-gbnf.Draft202012Validator::new(big_s)
+    is Err(@moon-gbnf.Draft202012Error::EvaluationLimit(_)),
+  )
+  assert_true(
+    @moon-gbnf.SchemaDecoder::new(big_s)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 2. Deep embedded $id fanout uses amortized-O(1) segment trie (no quadratic pointer string allocation)
+  let emb_open = StringBuilder()
+  let emb_close = StringBuilder()
+  for _i = 0; _i < 512; _i = _i + 1 {
+    emb_open.write_string("{\"items\":")
+    emb_close.write_char('}')
+  }
+  let emb_any = StringBuilder()
+  emb_any.write_string("{\"anyOf\":[")
+  for i = 0; i < 512; i = i + 1 {
+    if i > 0 {
+      emb_any.write_char(',')
+    }
+    emb_any.write_string("{\"$id\":\"https://x.test/id\{i}\"}")
+  }
+  emb_any.write_string("]}")
+  let s_emb_fan = "\{emb_open.to_string()}\{emb_any.to_string()}\{emb_close.to_string()}"
+  let v_ef = @moon-gbnf.Draft202012Validator::new(s_emb_fan).unwrap()
+  assert_true(v_ef.is_valid("[]"))
+}
+
+///|
+test "adversarial R15-P0-02: retrieval URI aliases preserve inherited dialect across oneOf and $dynamicRef" {
+  let meta =
+    #|{"$id":"https://x.test/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true,"https://json-schema.org/draft/2020-12/vocab/validation":true,"https://json-schema.org/draft/2020-12/vocab/format-assertion":true}}
+  let child = "{\"$id\":\"https://x.test/child\",\"format\":\"ipv4\"}"
+  let root =
+    #|{"$schema":"https://x.test/meta","$id":"https://x.test/root","$defs":{"c":{"$id":"https://x.test/child","format":"ipv4"}},"oneOf":[{"$ref":"https://x.test/child"},{"$ref":"https://x.test/alias"}]}
+  let rems : Map[String, String] = Map([
+    ("https://x.test/meta", meta),
+    ("https://x.test/alias", child),
+  ])
+  let v = @moon-gbnf.Draft202012Validator::new(root, remotes=rems).unwrap()
+  assert_false(v.is_valid("\"bad\""))
+  assert_false(v.is_valid("\"127.0.0.1\""))
+  let d = @moon-gbnf.SchemaDecoder::new(root, remotes=rems).unwrap()
+  assert_false(d.matches("\"bad\""))
+  assert_false(d.matches("\"127.0.0.1\""))
+}
+
+///|
+test "adversarial R15-P0-01-Gemini & P2-01-Codex: reachable #/components/schemas and #/default strict format routing" {
+  for
+    s in [
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"components\":{\"schemas\":{\"Ip\":{\"type\":\"string\",\"format\":\"ipv4\"}}},\"$ref\":\"#/components/schemas/Ip\"}",
+      "{\"default\":{\"type\":\"string\",\"format\":\"ipv4\"},\"$ref\":\"#/default\"}",
+    ] {
+    let d = @moon-gbnf.SchemaDecoder::new(
+      s,
+      format_assertion=true,
+      canonical_layer1=true,
+    ).unwrap()
+    assert_eq(d.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+    assert_false(d.matches("\"bad\""))
+    assert_true(d.matches("\"127.0.0.1\""))
+  }
+  let s_date =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","components":{"schemas":{"D":{"type":"string","format":"date"}}},"$ref":"#/components/schemas/D"}
+  let d_date = @moon-gbnf.SchemaDecoder::new(
+    s_date,
+    format_assertion=true,
+    canonical_layer1=true,
+  ).unwrap()
+  assert_eq(d_date.mode(), @moon-gbnf.DecoderMode::StatefulLayer2)
+  assert_false(d_date.matches("\"2023-02-29\""))
+  assert_true(d_date.matches("\"2024-02-29\""))
+}
+
+///|
+test "adversarial R15-P1-01: conservative unresolved high-fanout refusal on 2045-char and 17-branch unions" {
+  // 253-char key × 17 branches × 241 enums = 4097 combined fanout > 4032
+  let kb253 = StringBuilder()
+  for _i = 0; _i < 253; _i = _i + 1 {
+    kb253.write_char('x')
+  }
+  let k253 = kb253.to_string()
+  let s17 = StringBuilder()
+  s17.write_string("{\"anyOf\":[")
+  for b = 0; b < 17; b = b + 1 {
+    if b > 0 {
+      s17.write_char(',')
+    }
+    s17.write_string(
+      "{\"type\":\"object\",\"properties\":{\"" + k253 + "\":{\"enum\":[",
+    )
+    for k = 0; k < 241; k = k + 1 {
+      if k > 0 {
+        s17.write_char(',')
+      }
+      s17.write_string((b * 241 + k).to_string())
+    }
+    s17.write_string(
+      "]}},\"required\":[\"" + k253 + "\"],\"additionalProperties\":false}",
+    )
+  }
+  s17.write_string("]}")
+  assert_true(
+    @moon-gbnf.compile_json_schema(s17.to_string())
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let d17 = @moon-gbnf.SchemaDecoder::new(
+    s17.to_string(),
+    canonical_layer1=true,
+  ).unwrap()
+  assert_true(d17.matches("{\"" + k253 + "\":0}"))
+
+  // 2045-char key × 2 branches × 2048 enums = 4096 combined fanout > 4032
+  let kb2045 = StringBuilder()
+  for _i = 0; _i < 2045; _i = _i + 1 {
+    kb2045.write_char('x')
+  }
+  let k2045 = kb2045.to_string()
+  let e1 = StringBuilder()
+  let e2 = StringBuilder()
+  e1.write_char('[')
+  e2.write_char('[')
+  for i = 0; i < 2048; i = i + 1 {
+    if i > 0 {
+      e1.write_char(',')
+      e2.write_char(',')
+    }
+    e1.write_string(i.to_string())
+    e2.write_string((i + 2048).to_string())
+  }
+  e1.write_char(']')
+  e2.write_char(']')
+  let s2045 = "{\"anyOf\":[{\"type\":\"object\",\"properties\":{\"" +
+    k2045 +
+    "\":{\"enum\":" +
+    e1.to_string() +
+    "}},\"required\":[\"" +
+    k2045 +
+    "\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"" +
+    k2045 +
+    "\":{\"enum\":" +
+    e2.to_string() +
+    "}},\"required\":[\"" +
+    k2045 +
+    "\"],\"additionalProperties\":false}]}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s2045)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let d2045 = @moon-gbnf.SchemaDecoder::new(s2045, canonical_layer1=true).unwrap()
+  assert_true(d2045.matches("{\"" + k2045 + "\":0}"))
+}
+
+///|
+test "adversarial R15-P1-02..03: warm-cache PathTrie O(depth) bounded eviction & capture-free/charged EAlt restore" {
+  // 1. Warm-cache sibling array probe stays O(depth) (no cubic hashing)
+  let s_u = "{\"type\":\"array\",\"uniqueItems\":true}"
+  let d_u = @moon-gbnf.SchemaDecoder::new(s_u).unwrap()
+  let o128 = StringBuilder()
+  let c128 = StringBuilder()
+  for _i = 0; _i < 128; _i = _i + 1 {
+    o128.write_char('[')
+    c128.write_char(']')
+  }
+  let first = o128.to_string() + c128.to_string()
+  let second = o128.to_string() + "0" + c128.to_string()
+  assert_true(d_u.accept_str("[" + first + ","))
+  assert_eq(d_u.allowed_token_ids(["<eos>", second + "]"], eos_token_id=0), [1])
+
+  // 2. Capture-free EAlt with 4096 trailing groups runs with zero capture restore cost
+  let alt_pat = StringBuilder()
+  alt_pat.write_string("^(?:")
+  for i = 0; i < 256; i = i + 1 {
+    if i > 0 {
+      alt_pat.write_char('|')
+    }
+    alt_pat.write_string("zz")
+  }
+  alt_pat.write_char(')')
+  for _i = 0; _i < 4096; _i = _i + 1 {
+    alt_pat.write_string("()")
+  }
+  assert_eq(@moon-gbnf.ecma_regex_matches(alt_pat.to_string(), "a"), Ok(false))
+
+  // 3. Capturing EAlt charges capture restoration proportionally and hits step budget
+  let cap_alt = StringBuilder()
+  cap_alt.write_string("^(?:")
+  for i = 0; i < 512; i = i + 1 {
+    if i > 0 {
+      cap_alt.write_char('|')
+    }
+    cap_alt.write_string("(zz)")
+  }
+  cap_alt.write_char(')')
+  for _i = 0; _i < 4096; _i = _i + 1 {
+    cap_alt.write_string("()")
+  }
+  assert_true(@moon-gbnf.ecma_regex_matches(cap_alt.to_string(), "a") is Err(_))
+}
+
+///|
+test "adversarial R15-P1-04..05 & P2-02: unknown format-assertion error propagation, default-dialect definitions $id, direct shape diagnostics" {
+  // 1. Unknown format under Format-Assertion vocabulary fails schema processing even inside not/anyOf/oneOf
+  let meta =
+    #|{"$id":"https://x.test/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true,"https://json-schema.org/draft/2020-12/vocab/validation":true,"https://json-schema.org/draft/2020-12/vocab/format-assertion":true}}
+  let rems : Map[String, String] = Map([("https://x.test/meta", meta)])
+  for
+    s in [
+      "{\"$schema\":\"https://x.test/meta\",\"not\":{\"format\":\"unknown-vendor-123\"}}",
+      "{\"$schema\":\"https://x.test/meta\",\"anyOf\":[{\"format\":\"unknown-vendor-123\"},true]}",
+      "{\"$schema\":\"https://x.test/meta\",\"oneOf\":[{\"format\":\"unknown-vendor-123\"},true]}",
+    ] {
+    let v = @moon-gbnf.Draft202012Validator::new(s, remotes=rems).unwrap()
+    assert_true(
+      v.validate("\"abc\"")
+      is Err(@moon-gbnf.Draft202012Error::InvalidSchema(_)),
+    )
+    let d = @moon-gbnf.SchemaDecoder::new(s, remotes=rems).unwrap()
+    assert_false(d.matches("\"abc\""))
+  }
+
+  // 2. Explicit default Draft 2020-12 metaschema recognizes legacy `definitions` embedded $id (Appendix A)
+  let s_def_id =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://x.test/root","$defs":{"r":{"const":0}},"definitions":{"x":{"$id":"https://x.test/child","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}},"$ref":"#/definitions/x"}
+  let v_di = @moon-gbnf.Draft202012Validator::new(s_def_id).unwrap()
+  assert_true(v_di.is_valid("1"))
+  assert_false(v_di.is_valid("0"))
+  let d_di = @moon-gbnf.SchemaDecoder::new(s_def_id).unwrap()
+  assert_true(d_di.matches("1"))
+  assert_false(d_di.matches("0"))
+
+  // 3. Direct Layer 1 compilation enforces full shape diagnostics consistently with nested allOf
+  for
+    bad_direct in [
+      "{\"type\":[\"string\",\"string\"]}", "{\"$schema\":42}", "{\"$anchor\":\"123bad\"}",
+      "{\"$id\":\"https://x.test/x#frag\"}", "{\"title\":42}", "{\"examples\":42}",
+    ] {
+    assert_true(
+      @moon-gbnf.compile_json_schema(bad_direct)
+      is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+    )
+  }
+}

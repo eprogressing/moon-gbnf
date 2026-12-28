@@ -119,11 +119,11 @@ priv enum EcmaNode {
   EEndAnchor
   EWordBoundary(Bool)
   ESeq(Array[EcmaNode])
-  EAlt(Array[EcmaNode], Bool)
+  EAlt(Array[EcmaNode], Bool, Bool)
   EGroup(Int32, EcmaNode)
   ERepeat(EcmaNode, Int32, Int32?, Bool, Int32, Int32, Bool)
-  ELookahead(Bool, EcmaNode)
-  ELookbehind(Bool, EcmaNode)
+  ELookahead(Bool, EcmaNode, Bool)
+  ELookbehind(Bool, EcmaNode, Bool)
   EBackref(Int32)
   ENamedBackref(String)
 }
@@ -888,14 +888,14 @@ fn EcmaParser::parse_group(self : EcmaParser) -> Result[EcmaNode, String] {
         Some('=') => {
           let _ = self.advance()
           match self.parse_alt() {
-            Ok(inner) => Ok(ELookahead(true, inner))
+            Ok(inner) => Ok(ELookahead(true, inner, false))
             Err(e) => Err(e)
           }
         }
         Some('!') => {
           let _ = self.advance()
           match self.parse_alt() {
-            Ok(inner) => Ok(ELookahead(false, inner))
+            Ok(inner) => Ok(ELookahead(false, inner, false))
             Err(e) => Err(e)
           }
         }
@@ -905,14 +905,14 @@ fn EcmaParser::parse_group(self : EcmaParser) -> Result[EcmaNode, String] {
             Some('=') => {
               let _ = self.advance()
               match self.parse_alt() {
-                Ok(inner) => Ok(ELookbehind(true, inner))
+                Ok(inner) => Ok(ELookbehind(true, inner, false))
                 Err(e) => Err(e)
               }
             }
             Some('!') => {
               let _ = self.advance()
               match self.parse_alt() {
-                Ok(inner) => Ok(ELookbehind(false, inner))
+                Ok(inner) => Ok(ELookbehind(false, inner, false))
                 Err(e) => Err(e)
               }
             }
@@ -1019,8 +1019,8 @@ fn ecma_is_assertion(node : EcmaNode) -> Bool {
     EStartAnchor
     | EEndAnchor
     | EWordBoundary(_)
-    | ELookahead(_, _)
-    | ELookbehind(_, _) => true
+    | ELookahead(_, _, _)
+    | ELookbehind(_, _, _) => true
     _ => false
   }
 }
@@ -1157,12 +1157,42 @@ fn EcmaParser::parse_alt(self : EcmaParser) -> Result[EcmaNode, String] {
   if branches.length() == 1 {
     Ok(branches[0])
   } else {
-    Ok(EAlt(branches, false))
+    Ok(EAlt(branches, false, false))
   }
 }
 
 ///|
 /// Resolve named backreferences and validate numeric backreference indices.
+
+///|
+fn ecma_node_has_captures(node : EcmaNode) -> Bool {
+  match node {
+    EGroup(gid, inner) => gid > 0 || ecma_node_has_captures(inner)
+    ESeq(items) => {
+      for item in items {
+        if ecma_node_has_captures(item) {
+          return true
+        }
+      }
+      false
+    }
+    EAlt(branches, _, _) => {
+      for br in branches {
+        if ecma_node_has_captures(br) {
+          return true
+        }
+      }
+      false
+    }
+    ERepeat(body, _, _, _, g_lo, g_hi, _) =>
+      g_lo <= g_hi || ecma_node_has_captures(body)
+    ELookahead(_, inner, _) | ELookbehind(_, inner, _) =>
+      ecma_node_has_captures(inner)
+    _ => false
+  }
+}
+
+///|
 fn ecma_resolve_refs(
   node : EcmaNode,
   num_groups : Int32,
@@ -1190,21 +1220,25 @@ fn ecma_resolve_refs(
       }
       Ok(ESeq(out))
     }
-    EAlt(branches, _) => {
+    EAlt(branches, _, _) => {
       let out : Array[EcmaNode] = []
       let mut all_single = branches.length() > 0
+      let mut any_caps = false
       for br in branches {
         match ecma_resolve_refs(br, num_groups, named_groups) {
           Ok(n) => {
             if all_single && !ecma_is_single_atom(n) {
               all_single = false
             }
+            if !any_caps && ecma_node_has_captures(n) {
+              any_caps = true
+            }
             out.push(n)
           }
           Err(e) => return Err(e)
         }
       }
-      Ok(EAlt(out, all_single))
+      Ok(EAlt(out, all_single, any_caps))
     }
     EGroup(gid, inner) =>
       match ecma_resolve_refs(inner, num_groups, named_groups) {
@@ -1227,14 +1261,14 @@ fn ecma_resolve_refs(
           )
         Err(e) => Err(e)
       }
-    ELookahead(pos_la, inner) =>
+    ELookahead(pos_la, inner, _) =>
       match ecma_resolve_refs(inner, num_groups, named_groups) {
-        Ok(n) => Ok(ELookahead(pos_la, n))
+        Ok(n) => Ok(ELookahead(pos_la, n, ecma_node_has_captures(n)))
         Err(e) => Err(e)
       }
-    ELookbehind(pos_lb, inner) =>
+    ELookbehind(pos_lb, inner, _) =>
       match ecma_resolve_refs(inner, num_groups, named_groups) {
-        Ok(n) => Ok(ELookbehind(pos_lb, n))
+        Ok(n) => Ok(ELookbehind(pos_lb, n, ecma_node_has_captures(n)))
         Err(e) => Err(e)
       }
     _ => Ok(node)
@@ -1247,7 +1281,7 @@ fn ecma_node_anchored_start(node : EcmaNode) -> Bool {
     EStartAnchor => true
     ESeq(items) => items.length() > 0 && ecma_node_anchored_start(items[0])
     EGroup(_, inner) => ecma_node_anchored_start(inner)
-    EAlt(branches, _) => {
+    EAlt(branches, _, _) => {
       for br in branches {
         if !ecma_node_anchored_start(br) {
           return false
@@ -1425,13 +1459,16 @@ fn ecma_clone_caps_charged(
 }
 
 ///|
-fn ecma_restore_caps(
+fn ecma_restore_caps_charged(
   dst : Array[(Int32, Int32)?],
   src : Array[(Int32, Int32)?],
+  steps : Ref[Int32],
+  budget_exceeded : Ref[Bool],
 ) -> Unit {
-  if src.length() != dst.length() {
+  if src.length() != dst.length() || dst.length() == 0 {
     return
   }
+  ecma_charge_caps_work(dst.length(), steps, budget_exceeded)
   for i = 0; i < dst.length(); i = i + 1 {
     dst[i] = src[i]
   }
@@ -1507,7 +1544,7 @@ fn ecma_match_single_atom(
       }
     EGroup(0, inner) =>
       ecma_match_single_atom(inner, text, pos, dir, steps, budget_exceeded)
-    EAlt(branches, all_single) => {
+    EAlt(branches, all_single, _) => {
       if !all_single {
         return None
       }
@@ -1535,7 +1572,7 @@ fn ecma_is_single_atom(node : EcmaNode) -> Bool {
   match node {
     ELit(_) | EDot | ECharClass(_, _, _) | EUnicodeProp(_, _) => true
     EGroup(0, inner) => ecma_is_single_atom(inner)
-    EAlt(_, all_single) => all_single
+    EAlt(_, all_single, _) => all_single
     _ => false
   }
 }
@@ -1557,7 +1594,7 @@ fn ecma_single_atom_matches_cp(node : EcmaNode, cp : Int32) -> Bool {
       }
     }
     EGroup(0, inner) => ecma_single_atom_matches_cp(inner, cp)
-    EAlt(branches, _) => {
+    EAlt(branches, _, _) => {
       for br in branches {
         if ecma_single_atom_matches_cp(br, cp) {
           return true
@@ -1682,7 +1719,7 @@ fn ecma_body_is_unique_match(node : EcmaNode) -> Bool {
       }
       true
     }
-    EAlt(branches, _) => {
+    EAlt(branches, _, _) => {
       // Bound compile-time pairwise disjointness checks (`<= 16` branches -> `<= 120` checks).
       if branches.length() == 0 || branches.length() > 16 {
         return false
@@ -1988,7 +2025,8 @@ fn ecma_match_repeat(
           if has_caps {
             if k == 0 {
               match saved {
-                Some(s) => ecma_restore_caps(caps, s)
+                Some(s) =>
+                  ecma_restore_caps_charged(caps, s, steps, budget_exceeded)
                 None => ()
               }
             } else {
@@ -2005,7 +2043,8 @@ fn ecma_match_repeat(
           } else {
             if has_caps {
               match saved {
-                Some(s) => ecma_restore_caps(caps, s)
+                Some(s) =>
+                  ecma_restore_caps_charged(caps, s, steps, budget_exceeded)
                 None => ()
               }
             }
@@ -2123,7 +2162,7 @@ fn ecma_match_repeat(
               break
             }
             if has_inner_caps {
-              ecma_restore_caps(caps, work_caps)
+              ecma_restore_caps_charged(caps, work_caps, steps, budget_exceeded)
             }
             if cont(cur_pos, caps) {
               ok = true
@@ -2131,7 +2170,8 @@ fn ecma_match_repeat(
             }
             if has_inner_caps {
               match saved_caps {
-                Some(s) => ecma_restore_caps(caps, s)
+                Some(s) =>
+                  ecma_restore_caps_charged(caps, s, steps, budget_exceeded)
                 None => ()
               }
             }
@@ -2175,7 +2215,8 @@ fn ecma_match_repeat(
         }
         if !ok {
           match saved_caps {
-            Some(s) => ecma_restore_caps(caps, s)
+            Some(s) =>
+              ecma_restore_caps_charged(caps, s, steps, budget_exceeded)
             None => ()
           }
         }
@@ -2220,7 +2261,8 @@ fn ecma_match_repeat(
         )
         if budget_exceeded.val {
           match saved_caps {
-            Some(s) => ecma_restore_caps(caps, s)
+            Some(s) =>
+              ecma_restore_caps_charged(caps, s, steps, budget_exceeded)
             None => ()
           }
           live_frames.val -= 1
@@ -2242,7 +2284,8 @@ fn ecma_match_repeat(
           )
           if budget_exceeded.val {
             match saved_caps {
-              Some(s) => ecma_restore_caps(caps, s)
+              Some(s) =>
+                ecma_restore_caps_charged(caps, s, steps, budget_exceeded)
               None => ()
             }
             live_frames.val -= 1
@@ -2252,7 +2295,7 @@ fn ecma_match_repeat(
       }
       if matched_k < min_v {
         match saved_caps {
-          Some(s) => ecma_restore_caps(caps, s)
+          Some(s) => ecma_restore_caps_charged(caps, s, steps, budget_exceeded)
           None => ()
         }
         live_frames.val -= 1
@@ -2261,14 +2304,15 @@ fn ecma_match_repeat(
       let mut ok = false
       let try_idx = fn(k : Int32) -> Bool {
         if has_inner_caps {
-          ecma_restore_caps(caps, cap_snaps[k])
+          ecma_restore_caps_charged(caps, cap_snaps[k], steps, budget_exceeded)
         }
         if cont(positions[k], caps) {
           true
         } else {
           if has_inner_caps {
             match saved_caps {
-              Some(s) => ecma_restore_caps(caps, s)
+              Some(s) =>
+                ecma_restore_caps_charged(caps, s, steps, budget_exceeded)
               None => ()
             }
           }
@@ -2293,7 +2337,7 @@ fn ecma_match_repeat(
       }
       if !ok {
         match saved_caps {
-          Some(s) => ecma_restore_caps(caps, s)
+          Some(s) => ecma_restore_caps_charged(caps, s, steps, budget_exceeded)
           None => ()
         }
       }
@@ -2356,7 +2400,7 @@ fn ecma_match_repeat(
     )
     if !ok {
       match saved {
-        Some(s) => ecma_restore_caps(caps, s)
+        Some(s) => ecma_restore_caps_charged(caps, s, steps, budget_exceeded)
         None => ()
       }
     }
@@ -2506,11 +2550,8 @@ fn ecma_match_node(
         cont,
       )
     }
-    EAlt(branches, _) => {
-      let saved = ecma_clone_caps_charged(caps, steps, budget_exceeded)
-      if budget_exceeded.val {
-        false
-      } else {
+    EAlt(branches, _, has_caps) =>
+      if !has_caps || caps.length() == 0 {
         let mut matched_br = false
         for br in branches {
           if ecma_match_node(
@@ -2520,14 +2561,35 @@ fn ecma_match_node(
             break
           }
           if budget_exceeded.val {
-            ecma_restore_caps(caps, saved)
             break
           }
-          ecma_restore_caps(caps, saved)
         }
         matched_br
+      } else {
+        let saved = ecma_clone_caps_charged(caps, steps, budget_exceeded)
+        if budget_exceeded.val {
+          false
+        } else {
+          let mut matched_br = false
+          for br in branches {
+            if ecma_match_node(
+                br, text, pos, dir, caps, steps, budget_exceeded, live_frames, cont,
+              ) {
+              matched_br = true
+              break
+            }
+            if budget_exceeded.val {
+              ecma_restore_caps_charged(caps, saved, steps, budget_exceeded)
+              break
+            }
+            ecma_restore_caps_charged(caps, saved, steps, budget_exceeded)
+            if budget_exceeded.val {
+              break
+            }
+          }
+          matched_br
+        }
       }
-    }
     EGroup(gid, inner) =>
       if gid == 0 {
         ecma_match_node(
@@ -2567,11 +2629,8 @@ fn ecma_match_node(
         body, min_v, max_v, greedy, g_lo, g_hi, unique_body, text, pos, 0, dir, caps,
         steps, budget_exceeded, live_frames, cont,
       )
-    ELookahead(positive, sub) => {
-      let saved = ecma_clone_caps_charged(caps, steps, budget_exceeded)
-      if budget_exceeded.val {
-        false
-      } else {
+    ELookahead(positive, sub, has_caps) =>
+      if !has_caps || caps.length() == 0 {
         let matched = ecma_match_node(
           sub,
           text,
@@ -2584,33 +2643,55 @@ fn ecma_match_node(
           fn(_, _) { true },
         )
         if budget_exceeded.val {
-          ecma_restore_caps(caps, saved)
           false
         } else if positive {
-          if !matched {
-            ecma_restore_caps(caps, saved)
-            false
-          } else if cont(pos, caps) {
-            true
-          } else {
-            ecma_restore_caps(caps, saved)
-            false
-          }
+          matched && cont(pos, caps)
+        } else if matched {
+          false
         } else {
-          ecma_restore_caps(caps, saved)
-          if matched {
+          cont(pos, caps)
+        }
+      } else {
+        let saved = ecma_clone_caps_charged(caps, steps, budget_exceeded)
+        if budget_exceeded.val {
+          false
+        } else {
+          let matched = ecma_match_node(
+            sub,
+            text,
+            pos,
+            1,
+            caps,
+            steps,
+            budget_exceeded,
+            live_frames,
+            fn(_, _) { true },
+          )
+          if budget_exceeded.val {
+            ecma_restore_caps_charged(caps, saved, steps, budget_exceeded)
             false
+          } else if positive {
+            if !matched {
+              ecma_restore_caps_charged(caps, saved, steps, budget_exceeded)
+              false
+            } else if cont(pos, caps) {
+              true
+            } else {
+              ecma_restore_caps_charged(caps, saved, steps, budget_exceeded)
+              false
+            }
           } else {
-            cont(pos, caps)
+            ecma_restore_caps_charged(caps, saved, steps, budget_exceeded)
+            if budget_exceeded.val || matched {
+              false
+            } else {
+              cont(pos, caps)
+            }
           }
         }
       }
-    }
-    ELookbehind(positive, sub) => {
-      let saved = ecma_clone_caps_charged(caps, steps, budget_exceeded)
-      if budget_exceeded.val {
-        false
-      } else {
+    ELookbehind(positive, sub, has_caps) =>
+      if !has_caps || caps.length() == 0 {
         let matched = ecma_match_node(
           sub,
           text,
@@ -2623,28 +2704,53 @@ fn ecma_match_node(
           fn(_, _) { true },
         )
         if budget_exceeded.val {
-          ecma_restore_caps(caps, saved)
           false
         } else if positive {
-          if !matched {
-            ecma_restore_caps(caps, saved)
-            false
-          } else if cont(pos, caps) {
-            true
-          } else {
-            ecma_restore_caps(caps, saved)
-            false
-          }
+          matched && cont(pos, caps)
+        } else if matched {
+          false
         } else {
-          ecma_restore_caps(caps, saved)
-          if matched {
+          cont(pos, caps)
+        }
+      } else {
+        let saved = ecma_clone_caps_charged(caps, steps, budget_exceeded)
+        if budget_exceeded.val {
+          false
+        } else {
+          let matched = ecma_match_node(
+            sub,
+            text,
+            pos,
+            -1,
+            caps,
+            steps,
+            budget_exceeded,
+            live_frames,
+            fn(_, _) { true },
+          )
+          if budget_exceeded.val {
+            ecma_restore_caps_charged(caps, saved, steps, budget_exceeded)
             false
+          } else if positive {
+            if !matched {
+              ecma_restore_caps_charged(caps, saved, steps, budget_exceeded)
+              false
+            } else if cont(pos, caps) {
+              true
+            } else {
+              ecma_restore_caps_charged(caps, saved, steps, budget_exceeded)
+              false
+            }
           } else {
-            cont(pos, caps)
+            ecma_restore_caps_charged(caps, saved, steps, budget_exceeded)
+            if budget_exceeded.val || matched {
+              false
+            } else {
+              cont(pos, caps)
+            }
           }
         }
       }
-    }
     EBackref(gid) =>
       match caps[gid - 1] {
         None => cont(pos, caps)

@@ -902,17 +902,21 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
   scratch : ExpandScratch,
   global_steps : Ref[Int32],
   high_arity_start~ : Bool = false,
+  can_exceed_cap~ : Bool = false,
 ) -> Bool {
   let max_global_steps : Int32 = 32_768
   // Pass A: Deep greedy trace along the #1 highest-overlap non-whitespace literal.
-  // Allow narrow lockstep corridors (`g_stacks.length() <= 16`, e.g., long shared object keys)
-  // to walk up to 2,048 characters cheaply, while bounding wide-frontier walks at 256 steps.
+  // Allow narrow lockstep corridors (`g_stacks.length() <= 16`) up to 2,048 characters,
+  // and wide frontiers up to 256 steps. If exploration hits a step horizon while STILL
+  // on an unresolved multi-stack shared prefix (`g_stacks.length() >= 2`) inside a rule
+  // whose combined reachable branch fanout exceeds `safe_cap`, fail closed (`return true`).
   let greedy_visited : Map[Int32, Bool] = Map([])
   greedy_visited[hash_stack_list(start_stacks)] = true
   let mut g_stacks = start_stacks
   let mut wide_steps : Int32 = 0
   let max_lockstep_depth : Int32 = 2048
   let max_wide_depth : Int32 = 256
+  let mut resolved_naturally = false
   for d = 0
       d < max_lockstep_depth &&
      wide_steps < max_wide_depth &&
@@ -926,6 +930,7 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
       cands = top_overlapping_codepoints(self, g_stacks, 1, min_overlap=1)
     }
     if cands.length() == 0 {
+      resolved_naturally = true
       break
     }
     global_steps.val += 1
@@ -944,19 +949,25 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
       }
     }
     if non_empty == 0 {
+      resolved_naturally = true
       break
     }
     if next_stacks.length() > 64 &&
       wide_steps >= 72 &&
       next_stacks.length() <= g_stacks.length() {
+      resolved_naturally = true
       break
     }
     let h = hash_stack_list(next_stacks)
     if greedy_visited.contains(h) {
+      resolved_naturally = true
       break
     }
     greedy_visited[h] = true
     g_stacks = next_stacks
+  }
+  if !resolved_naturally && can_exceed_cap && g_stacks.length() >= 2 {
+    return true
   }
   if high_arity_start {
     return false
@@ -1025,12 +1036,16 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
 fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let num_rules = self.rules.length()
   let safe_cap = max_active_stacks - 64
-  // 1. Fixed-point nullability and maximum reachable alternative count per rule.
+  // 1. Fixed-point nullability, max reachable alternative count, and combined
+  //    branch fanout upper bound per rule (`branch_sum_alts`).
   let nullable : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let max_reach_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
+  let branch_sum_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
+  let fanout_cap : Int32 = 100_000
   for r = 0; r < num_rules; r = r + 1 {
     let ac = self.rules[r].alts.length()
     max_reach_alts[r] = if ac > 1 { ac } else { 1 }
+    branch_sum_alts[r] = if ac > 1 { ac } else { 1 }
   }
   let mut changed = true
   let mut iters = 0
@@ -1039,8 +1054,10 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
     iters += 1
     for r = 0; r < num_rules; r = r + 1 {
       let alts = self.rules[r].alts
+      let mut sum_alts : Int32 = 0
       for alt in alts {
         let mut alt_null = true
+        let mut alt_max : Int32 = 1
         for elem in alt {
           match elem {
             CharRanges(_) => alt_null = false
@@ -1052,13 +1069,24 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                 max_reach_alts[r] = max_reach_alts[t]
                 changed = true
               }
+              if branch_sum_alts[t] > alt_max {
+                alt_max = branch_sum_alts[t]
+              }
             }
           }
+        }
+        sum_alts += alt_max
+        if sum_alts > fanout_cap {
+          sum_alts = fanout_cap
         }
         if alt_null && !nullable[r] {
           nullable[r] = true
           changed = true
         }
+      }
+      if sum_alts > branch_sum_alts[r] {
+        branch_sum_alts[r] = sum_alts
+        changed = true
       }
     }
   }
@@ -1129,6 +1157,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
           scratch,
           global_steps,
           high_arity_start=alts.length() > 256,
+          can_exceed_cap=branch_sum_alts[rule_id] > safe_cap,
         ) {
         return true
       }

@@ -19,7 +19,7 @@ fn SchemaRegistry::resolve_ref(
         canonical_uri: norm_base,
         schema: Json::object(Map([])),
         dialect_schema_uri: None,
-        embedded_children: Map([]),
+        embedded_trie: EmbeddedTrieNode::new(),
         anchors: Map([]),
         dynamic_anchors: Map([]),
       }
@@ -319,7 +319,7 @@ test "SchemaRegistry indexes nested $id boundaries and nearest-parent resolution
       #|}
     ),
   )
-  let reg = SchemaRegistry::new(root, Map([]))
+  let reg = SchemaRegistry::new(root, Map([])).unwrap()
   assert_eq(reg.root_uri, "http://example.com/a.json")
   assert_eq(reg.lookup_resource("http://example.com/b/c.json") is Some(_), true)
   assert_eq(reg.lookup_resource("http://example.com/b/d.json") is Some(_), true)
@@ -369,7 +369,7 @@ test "SchemaRegistry distinguishes $anchor and $dynamicAnchor across scopes" {
       #|}
     ),
   )
-  let reg = SchemaRegistry::new(root, Map([]))
+  let reg = SchemaRegistry::new(root, Map([])).unwrap()
 
   // child1#my_anchor resolves to allOf/1 (type: string), NOT child2 (type: number)
   match reg.resolve_ref("http://localhost:1234/foobar", "child1#my_anchor") {
@@ -462,7 +462,7 @@ test "SchemaRegistry ignores $id and $anchor inside const, enum, and unknown key
       #|}
     ),
   )
-  let reg = SchemaRegistry::new(root, Map([]))
+  let reg = SchemaRegistry::new(root, Map([])).unwrap()
 
   // Real $id won; enum/const/unknown fakes were ignored
   match reg.resolve_ref("", "https://localhost:1234/my_id.json") {
@@ -517,7 +517,7 @@ test "SchemaRegistry remote schema with different $id registers both URIs" {
       #|}
     ),
   )
-  let reg = SchemaRegistry::new(parse_test_json("{}"), remotes)
+  let reg = SchemaRegistry::new(parse_test_json("{}"), remotes).unwrap()
 
   // Looking up via HTTP retrieval URI yields resource whose canonical_uri is the URN
   match reg.resolve_ref("", "http://localhost:1234/urn-ref-string.json") {
@@ -547,7 +547,7 @@ test "builtin Draft 2020-12 metaschemas are pre-loaded and resolvable offline" {
   let metas = builtin_draft2020_12_metaschemas()
   assert_eq(metas.length(), 9)
 
-  let reg = SchemaRegistry::new(parse_test_json("true"), Map([]))
+  let reg = SchemaRegistry::new(parse_test_json("true"), Map([])).unwrap()
   let expected_uris : Array[String] = [
     "https://json-schema.org/draft/2020-12/schema", "https://json-schema.org/draft/2020-12/meta/core",
     "https://json-schema.org/draft/2020-12/meta/applicator", "https://json-schema.org/draft/2020-12/meta/unevaluated",
