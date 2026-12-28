@@ -3282,7 +3282,7 @@ test "adversarial R17: embedded-slot dialect consistency, conflicting-dialect fa
 }
 
 ///|
-test "adversarial R18: self-contained default-dialect isolation, bare-first conflict detection, divergent 30-char & 257-alt/33-key corridors, nested 1024-chain O(N) equality & overlapping #/default single-pass" {
+test "adversarial R18: self-contained default-dialect isolation, bare-first conflict detection, divergent 30-char & 257-alt/33-key corridors, nested 512-chain O(N) equality & overlapping #/default single-pass" {
   // 1. R18-P0-01 (self-contained single schema, no remotes): unused custom-dialect `$defs.p`
   //    must NEVER disable `allOf` embedded child's inherited default Draft 2020-12 dialect.
   let s_self =
@@ -3440,4 +3440,252 @@ test "adversarial R18: self-contained default-dialect isolation, bare-first conf
   let cg_ov = @moon-gbnf.compile_json_schema(s_ov).unwrap()
   assert_true(cg_ov.matches("\"ok\""))
   assert_false(cg_ov.matches("123"))
+}
+
+///|
+test "adversarial R19: key-order-independent uniform default dialect, alias/bare-remote collision isolation, 3rd+ range & recursive-SCC Layer 1 overflow guards & conflicting-dialect O(N) chain" {
+  let s_def = "https://json-schema.org/draft/2020-12/schema"
+  let child_defs =
+    #|{"$id":"https://x.test/child","$defs":{"r":{"const":0}},"definitions":{"x":{"$id":"https://x.test/g","$defs":{"r":{"const":1}},"$ref":"#/$defs/r"}},"$ref":"#/definitions/x"}
+  let parent_def = "{\"$id\":\"https://x.test/par\",\"$schema\":\"" +
+    s_def +
+    "\",\"$defs\":{\"c\":" +
+    child_defs +
+    "}}"
+
+  // 1. R19-P0-01: JSON key-order independence & uniform default Draft 2020-12 dialect
+  let oneof_ord1 = "{\"$id\":\"https://x.test/root\",\"oneOf\":[" +
+    child_defs +
+    ",{\"$ref\":\"https://x.test/child\"}],\"$defs\":{\"parent\":" +
+    parent_def +
+    "}}"
+  let oneof_ord2 = "{\"$id\":\"https://x.test/root\",\"$defs\":{\"parent\":" +
+    parent_def +
+    "},\"oneOf\":[" +
+    child_defs +
+    ",{\"$ref\":\"https://x.test/child\"}]}"
+  for s in [oneof_ord1, oneof_ord2] {
+    let v = @moon-gbnf.Draft202012Validator::new(s).unwrap()
+    assert_false(v.is_valid("0"))
+    assert_false(v.is_valid("1"))
+    let d = @moon-gbnf.SchemaDecoder::new(s).unwrap()
+    assert_false(d.matches("0"))
+    assert_false(d.matches("1"))
+  }
+  let allof_ord1 = "{\"$id\":\"https://x.test/root\",\"allOf\":[" +
+    child_defs +
+    "],\"$defs\":{\"parent\":" +
+    parent_def +
+    "}}"
+  let allof_ord2 = "{\"$id\":\"https://x.test/root\",\"$defs\":{\"parent\":" +
+    parent_def +
+    "},\"allOf\":[" +
+    child_defs +
+    "]}"
+  for s in [allof_ord1, allof_ord2] {
+    let v = @moon-gbnf.Draft202012Validator::new(s).unwrap()
+    assert_false(v.is_valid("0"))
+    assert_true(v.is_valid("1"))
+    let d = @moon-gbnf.SchemaDecoder::new(s).unwrap()
+    assert_false(d.matches("0"))
+    assert_true(d.matches("1"))
+  }
+  let s_alias_uni = "{\"$id\":\"https://x.test/root\",\"oneOf\":[{\"$ref\":\"https://x.test/alias\"},{\"$ref\":\"https://x.test/child\"}],\"$defs\":{\"parent\":" +
+    parent_def +
+    "},\"allOf\":[{\"anyOf\":[" +
+    child_defs +
+    ",true]}]}"
+  let v_au = @moon-gbnf.Draft202012Validator::new(
+    s_alias_uni,
+    remotes=Map([("https://x.test/alias", child_defs)]),
+  ).unwrap()
+  assert_false(v_au.is_valid("0"))
+  assert_false(v_au.is_valid("1"))
+
+  // 2. R19-P0-02 Part 1: retrieval-alias $ref, $dynamicRef, and explicit alias fail closed
+  //    with InvalidSchema whenever the target's canonical URI is dialect-collided.
+  let meta_noval =
+    #|{"$id":"https://x.test/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true}}
+  let u_str =
+    #|{"$id":"https://x.test/u","$dynamicAnchor":"meta","type":"string"}
+  let p_noval = "{\"$id\":\"https://x.test/p-noval\",\"$schema\":\"https://x.test/meta\",\"$defs\":{\"c\":" +
+    u_str +
+    "}}"
+  let u_expl_noval =
+    #|{"$id":"https://x.test/u","$schema":"https://x.test/meta","$dynamicAnchor":"meta","type":"string"}
+  let rems_alias : Map[String, String] = Map([
+    ("https://x.test/00-bare", u_str),
+    ("https://x.test/alias-noval", u_expl_noval),
+    ("https://x.test/meta", meta_noval),
+    ("https://x.test/p-noval", p_noval),
+  ])
+  for
+    ref_kw_val in [
+      ("\"$ref\"", "\"https://x.test/00-bare\""),
+      ("\"$dynamicRef\"", "\"https://x.test/00-bare#meta\""),
+      ("\"$ref\"", "\"https://x.test/alias-noval\""),
+    ] {
+    let root_a = "{\"$schema\":\"" +
+      s_def +
+      "\",\"$id\":\"https://x.test/root\",\"oneOf\":[" +
+      u_str +
+      ",{" +
+      ref_kw_val.0 +
+      ":" +
+      ref_kw_val.1 +
+      "}]}"
+    let va = @moon-gbnf.Draft202012Validator::new(root_a, remotes=rems_alias).unwrap()
+    assert_true(
+      va.validate("false") is Err(@moon-gbnf.Draft202012Error::InvalidSchema(_)),
+    )
+    let da = @moon-gbnf.SchemaDecoder::new(root_a, remotes=rems_alias).unwrap()
+    assert_false(da.matches("false"))
+  }
+
+  // 3. R19-P0-02 Part 2: bare remote parent (standalone OR aliased, in EITHER URI order)
+  //    cannot have its embedded `allOf[0]` hijacked by an unrelated custom-dialect remote.
+  let bare_parent = "{\"$id\":\"https://x.test/bp\",\"allOf\":[" + u_str + "]}"
+  for
+    pair in [
+      ("https://x.test/00-bp", "https://x.test/01-p-noval"),
+      ("https://x.test/01-bp", "https://x.test/00-p-noval"),
+      ("https://x.test/bp", "https://x.test/01-p-noval"),
+    ] {
+    let rems_bp : Map[String, String] = Map([
+      (pair.0, bare_parent),
+      (pair.1, p_noval),
+      ("https://x.test/meta", meta_noval),
+    ])
+    let root_bp = "{\"$schema\":\"" +
+      s_def +
+      "\",\"$id\":\"https://x.test/root\",\"oneOf\":[" +
+      u_str +
+      ",{\"$ref\":\"" +
+      pair.0 +
+      "\"}]}"
+    let vbp = @moon-gbnf.Draft202012Validator::new(root_bp, remotes=rems_bp).unwrap()
+    assert_false(vbp.is_valid("false"))
+    assert_false(vbp.is_valid("\"ok\""))
+    let dbp = @moon-gbnf.SchemaDecoder::new(root_bp, remotes=rems_bp).unwrap()
+    assert_false(dbp.matches("false"))
+    assert_false(dbp.matches("\"ok\""))
+  }
+
+  // 4. R19-P1-01a: 3rd+ non-literal character range ([1-2], [3-4], [5-6] + 2x2048 on v)
+  //    rejects statically in Layer 1 raw-GBNF export.
+  let build_range_branch = fn(
+    lo : Int32,
+    hi : Int32,
+    v_width : Int32,
+    v_off : Int32,
+  ) -> String {
+    let b = StringBuilder()
+    b.write_string(
+      "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\",\"minimum\":" +
+      lo.to_string() +
+      ",\"maximum\":" +
+      hi.to_string() +
+      "},\"v\":{\"enum\":[",
+    )
+    for k = 0; k < v_width; k = k + 1 {
+      if k > 0 {
+        b.write_char(',')
+      }
+      b.write_string((v_off + k).to_string())
+    }
+    b.write_string(
+      "]}},\"required\":[\"a\",\"v\"],\"additionalProperties\":false}",
+    )
+    b.to_string()
+  }
+  let s_3range = "{\"anyOf\":[" +
+    build_range_branch(1, 2, 1, 0) +
+    "," +
+    build_range_branch(1, 2, 1, 1) +
+    "," +
+    build_range_branch(1, 2, 1, 2) +
+    "," +
+    build_range_branch(3, 4, 1, 0) +
+    "," +
+    build_range_branch(3, 4, 1, 1) +
+    "," +
+    build_range_branch(3, 4, 1, 2) +
+    "," +
+    build_range_branch(5, 6, 2048, 0) +
+    "," +
+    build_range_branch(5, 6, 2048, 2048) +
+    "]}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_3range)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 5. R19-P1-01b: recursive `$defs.node` wrapping divergent 35-char prefix + 2x2048
+  //    rejects statically in Layer 1 raw-GBNF export.
+  let e1 = StringBuilder()
+  let e2 = StringBuilder()
+  e1.write_string("{\"enum\":[")
+  e2.write_string("{\"enum\":[")
+  for k = 0; k < 2048; k = k + 1 {
+    if k > 0 {
+      e1.write_char(',')
+      e2.write_char(',')
+    }
+    e1.write_string(k.to_string())
+    e2.write_string((2048 + k).to_string())
+  }
+  e1.write_string("]}")
+  e2.write_string("]}")
+  let p35 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  let s_rec_div35 = "{\"$defs\":{\"e1\":" +
+    e1.to_string() +
+    ",\"e2\":" +
+    e2.to_string() +
+    ",\"node\":{\"anyOf\":[{\"type\":\"array\",\"items\":{\"$ref\":\"#/$defs/node\"}},{\"type\":\"object\",\"properties\":{\"" +
+    p35 +
+    "x\":{\"$ref\":\"#/$defs/e1\"}},\"required\":[\"" +
+    p35 +
+    "x\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"" +
+    p35 +
+    "x\":{\"$ref\":\"#/$defs/e2\"}},\"required\":[\"" +
+    p35 +
+    "x\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"" +
+    p35 +
+    "a\":{\"const\":0}},\"required\":[\"" +
+    p35 +
+    "a\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"" +
+    p35 +
+    "a\":{\"const\":1}},\"required\":[\"" +
+    p35 +
+    "a\"],\"additionalProperties\":false},{\"type\":\"object\",\"properties\":{\"" +
+    p35 +
+    "a\":{\"const\":2}},\"required\":[\"" +
+    p35 +
+    "a\"],\"additionalProperties\":false}]}},\"$ref\":\"#/$defs/node\"}"
+  assert_true(
+    @moon-gbnf.compile_json_schema(s_rec_div35)
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 6. R19-P2-01: 512-deep conflicting-dialect identical `$id` chain stays O(N) via peer_trie
+  let co = StringBuilder()
+  let cc = StringBuilder()
+  for i = 0; i < 512; i = i + 1 {
+    co.write_string(
+      "{\"$id\":\"https://x.test/c" + i.to_string() + "\",\"items\":",
+    )
+    cc.write_char('}')
+  }
+  let conf_chain = co.to_string() + "{\"type\":\"integer\"}" + cc.to_string()
+  let s_conf512 = "{\"$schema\":\"" +
+    s_def +
+    "\",\"$id\":\"https://x.test/r-conf\",\"items\":" +
+    conf_chain +
+    ",\"$defs\":{\"m\":" +
+    meta_noval +
+    ",\"p\":{\"$id\":\"https://x.test/p-conf\",\"$schema\":\"https://x.test/meta\",\"items\":" +
+    conf_chain +
+    "}}}"
+  let vc = @moon-gbnf.Draft202012Validator::new(s_conf512).unwrap()
+  assert_true(vc.is_valid("[]"))
 }

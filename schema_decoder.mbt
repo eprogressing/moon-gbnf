@@ -906,8 +906,8 @@ fn SchemaDecoder::resolve_must_hold(
         prune_steps.val += self.last_mh_cost
         return self.last_mh_schemas
       }
-      // Fast O(1)-hash incremental continuation when extending `last_mh_path` by 1 segment
-      // (both within the <=512 trie cap AND beyond depth 512 where `last_mh_trie_id == -1`,
+      // Fast incremental continuation when extending `last_mh_path` by 1 segment
+      // (O(depth) prefix segment check with zero extra trie lookups beyond depth 512,
       // eliminating redundant root-to-leaf trie walks at deep nesting levels).
       if prev_len == plen - 1 {
         let mut is_pref = true

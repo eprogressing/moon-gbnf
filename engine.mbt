@@ -789,6 +789,7 @@ fn top_overlapping_codepoints_checked(
   stacks : Array[Array[StackFrame]],
   max_candidates : Int32,
   min_overlap~ : Int32 = 2,
+  keep_all_ranges~ : Bool = false,
 ) -> (Array[Int32], Bool) {
   let events : Array[(Int32, Int32)] = []
   let literal_counts : Map[Int32, Int32] = Map([])
@@ -878,7 +879,7 @@ fn top_overlapping_codepoints_checked(
   for i = 0; i < scored.length(); i = i + 1 {
     let item = scored[i]
     if item.2 == 0 {
-      if wildcard_added >= 2 && out.length() > 0 {
+      if !keep_all_ranges && wildcard_added >= 2 && out.length() > 0 {
         continue
       }
       if out.length() >= max_candidates {
@@ -949,7 +950,10 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
         }
         let max_cands : Int32 = if can_exceed_cap { 32 } else { 1 }
         let (cands_raw, trunc) = top_overlapping_codepoints_checked(
-          self, g_stacks, max_cands,
+          self,
+          g_stacks,
+          max_cands,
+          keep_all_ranges=can_exceed_cap,
         )
         if can_exceed_cap && trunc {
           return true
@@ -1076,7 +1080,10 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
       continue
     }
     let (candidates, trunc) = top_overlapping_codepoints_checked(
-      self, cur_stacks, 32,
+      self,
+      cur_stacks,
+      32,
+      keep_all_ranges=can_exceed_cap,
     )
     if can_exceed_cap && trunc {
       return true
@@ -1153,67 +1160,110 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let num_rules = self.rules.length()
   let safe_cap = max_active_stacks - 64
   // 1. Fixed-point nullability, max reachable alternative count (`max_reach_alts`),
-  //    cycle detection (`in_cycle`), and acyclic combined branch fanout (`branch_sum_alts`)
-  //    so right-recursive rules like `ws`/`char*` never artificially inflate fanout.
+  //    iterative O(V + E) Kosaraju SCC decomposition, and bottom-up SCC combined
+  //    branch fanout (`branch_sum_alts`) so tiny right-recursive helper loops like
+  //    `ws`/`char*` contribute 1 while recursive high-fanout unions (single- or
+  //    multi-rule SCCs) accurately reflect their full non-back-edge fanout.
   let nullable : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let max_reach_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
   let branch_sum_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
-  let in_cycle : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let fanout_cap : Int32 = 100_000
+  let adj : Array[Array[Int32]] = Array(capacity=num_rules)
+  let rev_adj : Array[Array[Int32]] = Array(capacity=num_rules)
+  let has_self_loop : FixedArray[Bool] = FixedArray::make(num_rules, false)
   for r = 0; r < num_rules; r = r + 1 {
     let ac = self.rules[r].alts.length()
     max_reach_alts[r] = if ac > 1 { ac } else { 1 }
     branch_sum_alts[r] = if ac > 1 { ac } else { 1 }
+    adj.push([])
+    rev_adj.push([])
   }
-  // Detect rules participating in a directed cycle (`r ->+ r`) via bounded BFS.
-  for start_r = 0; start_r < num_rules; start_r = start_r + 1 {
-    let seen : FixedArray[Bool] = FixedArray::make(num_rules, false)
-    let q : Array[Int32] = []
-    for alt in self.rules[start_r].alts {
+  for r = 0; r < num_rules; r = r + 1 {
+    for alt in self.rules[r].alts {
       for elem in alt {
         match elem {
-          RuleRef(t) =>
-            if t == start_r {
-              in_cycle[start_r] = true
-            } else if !seen[t] {
-              seen[t] = true
-              q.push(t)
+          RuleRef(t) => {
+            if t == r {
+              has_self_loop[r] = true
             }
+            adj[r].push(t)
+            rev_adj[t].push(r)
+          }
           _ => ()
         }
       }
     }
-    let mut qh = 0
-    while qh < q.length() && !in_cycle[start_r] {
-      let u = q[qh]
-      qh += 1
-      for alt in self.rules[u].alts {
-        for elem in alt {
-          match elem {
-            RuleRef(t) =>
-              if t == start_r {
-                in_cycle[start_r] = true
-              } else if !seen[t] {
-                seen[t] = true
-                q.push(t)
-              }
-            _ => ()
-          }
+  }
+  // Iterative Kosaraju Pass 1: finishing order on `adj`.
+  let vis1 : FixedArray[Bool] = FixedArray::make(num_rules, false)
+  let finish_order : Array[Int32] = Array(capacity=num_rules)
+  let dfs_stack : Array[(Int32, Int32)] = []
+  for start_r = 0; start_r < num_rules; start_r = start_r + 1 {
+    if vis1[start_r] {
+      continue
+    }
+    vis1[start_r] = true
+    dfs_stack.push((start_r, 0))
+    while dfs_stack.length() > 0 {
+      let top_idx = dfs_stack.length() - 1
+      let (u, ei) = dfs_stack[top_idx]
+      let nbrs = adj[u]
+      if ei < nbrs.length() {
+        dfs_stack[top_idx] = (u, ei + 1)
+        let v = nbrs[ei]
+        if !vis1[v] {
+          vis1[v] = true
+          dfs_stack.push((v, 0))
         }
+      } else {
+        let _ = dfs_stack.pop()
+        finish_order.push(u)
       }
     }
   }
+  // Iterative Kosaraju Pass 2: assign topological `scc_id` on `rev_adj`.
+  let scc_id : FixedArray[Int32] = FixedArray::make(num_rules, -1)
+  let scc_members : Array[Array[Int32]] = []
+  let comp_stack : Array[Int32] = []
+  for oi = finish_order.length() - 1; oi >= 0; oi = oi - 1 {
+    let start_r = finish_order[oi]
+    if scc_id[start_r] >= 0 {
+      continue
+    }
+    let sid = scc_members.length()
+    let members : Array[Int32] = []
+    scc_id[start_r] = sid
+    comp_stack.push(start_r)
+    while comp_stack.length() > 0 {
+      let u = match comp_stack.pop() {
+        Some(x) => x
+        None => break
+      }
+      members.push(u)
+      for v in rev_adj[u] {
+        if scc_id[v] < 0 {
+          scc_id[v] = sid
+          comp_stack.push(v)
+        }
+      }
+    }
+    scc_members.push(members)
+  }
+  let in_cycle : FixedArray[Bool] = FixedArray::make(num_rules, false)
+  for r = 0; r < num_rules; r = r + 1 {
+    if has_self_loop[r] || scc_members[scc_id[r]].length() > 1 {
+      in_cycle[r] = true
+    }
+  }
+  // Fixed-point nullability and `max_reach_alts`.
   let mut changed = true
   let mut iters = 0
   while changed && iters < 64 {
     changed = false
     iters += 1
     for r = 0; r < num_rules; r = r + 1 {
-      let alts = self.rules[r].alts
-      let mut sum_alts : Int32 = 0
-      for alt in alts {
+      for alt in self.rules[r].alts {
         let mut alt_null = true
-        let mut alt_max : Int32 = 1
         for elem in alt {
           match elem {
             CharRanges(_) => alt_null = false
@@ -1225,47 +1275,63 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                 max_reach_alts[r] = max_reach_alts[t]
                 changed = true
               }
-              let contrib = if in_cycle[t] {
-                if max_reach_alts[t] <= 2 {
-                  1
-                } else {
-                  max_reach_alts[t]
-                }
-              } else {
-                branch_sum_alts[t]
-              }
-              if contrib > alt_max {
-                alt_max = contrib
-              }
             }
           }
-        }
-        sum_alts += alt_max
-        if sum_alts > fanout_cap {
-          sum_alts = fanout_cap
         }
         if alt_null && !nullable[r] {
           nullable[r] = true
           changed = true
         }
       }
-      if !in_cycle[r] && sum_alts > branch_sum_alts[r] {
-        branch_sum_alts[r] = sum_alts
-        changed = true
-      } else if in_cycle[r] && max_reach_alts[r] > branch_sum_alts[r] {
-        branch_sum_alts[r] = max_reach_alts[r]
-        changed = true
-      }
     }
   }
-  // 2. Order rules by descending `max_reach_alts` (tie-breaking top-down by rule_id)
-  //    so high-fanout composite rules are ALWAYS probed before benign leaf rules.
+  // Bottom-up SCC DAG pass (`sid = num_sccs - 1` down to `0`) computing exact
+  // `branch_sum_alts` with back-edges (same SCC) and tiny `<= 2`-alt helper loops
+  // capped to 1 while summing all non-back-edge alternatives across the SCC.
+  for sid = scc_members.length() - 1; sid >= 0; sid = sid - 1 {
+    let members = scc_members[sid]
+    let mut scc_sum : Int32 = 0
+    for r in members {
+      for alt in self.rules[r].alts {
+        let mut alt_max : Int32 = 1
+        for elem in alt {
+          match elem {
+            RuleRef(t) =>
+              if scc_id[t] != sid {
+                let contrib = if in_cycle[t] &&
+                  max_reach_alts[t] <= 2 &&
+                  branch_sum_alts[t] <= 8 {
+                  1
+                } else {
+                  branch_sum_alts[t]
+                }
+                if contrib > alt_max {
+                  alt_max = contrib
+                }
+              }
+            CharRanges(_) => ()
+          }
+        }
+        scc_sum += alt_max
+        if scc_sum > fanout_cap {
+          scc_sum = fanout_cap
+        }
+      }
+    }
+    for r in members {
+      branch_sum_alts[r] = scc_sum
+    }
+  }
+  // 2. Order rules by descending `branch_sum_alts` then `max_reach_alts` (tie-breaking
+  //    top-down by rule_id) so high-fanout composite rules are ALWAYS probed first.
   let rule_order : Array[Int32] = Array(capacity=num_rules)
   for r = 0; r < num_rules; r = r + 1 {
     rule_order.push(r)
   }
   rule_order.sort_by(fn(a, b) {
-    if max_reach_alts[a] != max_reach_alts[b] {
+    if branch_sum_alts[a] != branch_sum_alts[b] {
+      branch_sum_alts[b].compare(branch_sum_alts[a])
+    } else if max_reach_alts[a] != max_reach_alts[b] {
       max_reach_alts[b].compare(max_reach_alts[a])
     } else {
       b.compare(a)
