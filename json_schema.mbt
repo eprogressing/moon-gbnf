@@ -1932,6 +1932,27 @@ fn ShapePtrTrie::step(self : ShapePtrTrie, seg : String) -> ShapePtrTrie {
 }
 
 ///|
+fn ShapePtrTrie::step_budgeted(
+  self : ShapePtrTrie,
+  seg : String,
+  alloc_count : Ref[Int32],
+  max_allocs : Int32,
+) -> ShapePtrTrie? {
+  match self.children.get(seg) {
+    Some(child) => Some(child)
+    None => {
+      alloc_count.val += 1
+      if alloc_count.val > max_allocs {
+        return None
+      }
+      let created = ShapePtrTrie::new()
+      self.children[seg] = created
+      Some(created)
+    }
+  }
+}
+
+///|
 fn step_shape_trie_opt(
   cur_trie_opt : ShapePtrTrie?,
   seg : String,
@@ -1943,9 +1964,11 @@ fn step_shape_trie_opt(
 }
 
 ///|
-fn resolve_shape_trie_ptr(
+fn resolve_shape_trie_ptr_budgeted(
   root_trie : ShapePtrTrie,
   decoded_ptr : String,
+  alloc_count : Ref[Int32],
+  max_allocs : Int32,
 ) -> ShapePtrTrie? {
   let raw_segs = match split_json_pointer_segments(decoded_ptr) {
     Some(s) => s
@@ -1956,7 +1979,11 @@ fn resolve_shape_trie_ptr(
     if !has_valid_pointer_escapes(raw) {
       return None
     }
-    cur = cur.step(json_pointer_unescape(raw))
+    match
+      cur.step_budgeted(json_pointer_unescape(raw), alloc_count, max_allocs) {
+      Some(next) => cur = next
+      None => return None
+    }
   }
   Some(cur)
 }
@@ -2001,8 +2028,6 @@ fn validate_schema_node_shape(
       )
   }
 }
-
-///|
 
 ///|
 /// Return `true` iff `decoded_ptr` (an RFC 6901 pointer starting with `/`)
@@ -2090,13 +2115,14 @@ fn validate_schema_object_shape_depth(
         let frag = ref_str.unsafe_substring(start=1, end=ref_str.length())
         match percent_decode_utf8(frag) {
           Ok(decoded_ptr) if decoded_ptr.has_prefix("/") =>
-            match resolve_shape_trie_ptr(root_trie, decoded_ptr) {
-              Some(target_trie) if !target_trie.visited =>
-                if is_pointer_covered_by_shape_walk(root_doc, decoded_ptr) {
-                  target_trie.visited = true
-                } else {
-                  match resolve_rfc6901_pointer(root_doc, decoded_ptr) {
-                    Some(target) =>
+            if !is_pointer_covered_by_shape_walk(root_doc, decoded_ptr) {
+              match resolve_rfc6901_pointer(root_doc, decoded_ptr) {
+                Some(target) =>
+                  match
+                    resolve_shape_trie_ptr_budgeted(
+                      root_trie, decoded_ptr, work_steps, max_schema_compile_steps,
+                    ) {
+                    Some(target_trie) if !target_trie.visited =>
                       match
                         validate_schema_node_shape(
                           root_doc,
@@ -2109,10 +2135,18 @@ fn validate_schema_object_shape_depth(
                         Ok(_) => ()
                         Err(e) => return Err(e)
                       }
-                    None => target_trie.visited = true
+                    Some(_) => ()
+                    None =>
+                      if work_steps.val > max_schema_compile_steps {
+                        return Err(
+                          UnsupportedSchema(
+                            "schema compilation exceeds maximum complexity step budget (\{max_schema_compile_steps})",
+                          ),
+                        )
+                      }
                   }
-                }
-              _ => ()
+                None => ()
+              }
             }
           _ => ()
         }

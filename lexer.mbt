@@ -129,8 +129,6 @@ fn hex_value(c : Char) -> Int32? {
 }
 
 ///|
-
-///|
 let max_gbnf_quantifier : Int32 = 10_000
 
 ///|

@@ -1031,7 +1031,8 @@ fn register_resource_uri(
               )
           }
       }
-      if !schemas_equal {
+      let same_base = existing.canonical_uri == candidate.canonical_uri
+      if !schemas_equal || !same_base {
         collided_uris[uri] = true
         if prefer_override {
           resources[uri] = candidate
@@ -1295,13 +1296,6 @@ fn doc_has_explicit_schema(doc : Json) -> Bool {
 /// Index a top-level schema document under `initial_base` (and its own `$id`,
 /// if declared) with a concrete effective dialect (`explicit $schema` or
 /// `default_draft2020_metaschema_uri`).
-///
-/// When `allow_phase1_alias_match == true` (Phase 2 bare remotes without `$schema`),
-/// first checks whether `canonical_uri` was already registered in Phase 1 with a
-/// structurally equal schema and unambiguous explicit dialect: if so, binds any
-/// retrieval-URI alias directly to that existing Phase-1 resource (recording its
-/// dialect claim on the alias URI) without ever indexing `definitions` speculatively;
-/// otherwise indexes the document cleanly under `Some(default_draft2020_metaschema_uri)`.
 fn index_document(
   resources : Map[String, SchemaResource],
   collided_uris : Map[String, Bool],
@@ -1313,7 +1307,6 @@ fn index_document(
   doc : Json,
   initial_base : String,
   prefer_override~ : Bool = false,
-  allow_phase1_alias_match~ : Bool = false,
 ) -> Result[(String, SchemaResource), String] {
   let base_norm = strip_empty_fragment(initial_base)
   let canonical_uri = match doc {
@@ -1324,42 +1317,6 @@ fn index_document(
         _ => base_norm
       }
     _ => base_norm
-  }
-  if allow_phase1_alias_match &&
-    canonical_uri.length() > 0 &&
-    !dialect_collided_uris.contains(canonical_uri) {
-    match resources.get(canonical_uri) {
-      Some(existing) =>
-        match
-          json_deep_equal_budgeted(
-            existing.schema,
-            doc,
-            eq_steps,
-            max_registry_eq_steps,
-          ) {
-          Ok(true) => {
-            top_level_uris[canonical_uri] = true
-            if base_norm.length() > 0 && base_norm != canonical_uri {
-              let alias_override = !top_level_uris.contains(base_norm)
-              match
-                register_resource_uri(
-                  resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri,
-                  eq_steps, base_norm, existing, alias_override,
-                ) {
-                Ok(_) => top_level_uris[base_norm] = true
-                Err(msg) => return Err(msg)
-              }
-            }
-            return Ok((canonical_uri, existing))
-          }
-          Ok(false) => ()
-          Err(_) =>
-            return Err(
-              "schema resource equality comparison exceeded complexity budget (\{max_registry_eq_steps})",
-            )
-        }
-      None => ()
-    }
   }
   let dialect_schema_uri = match doc {
     Object(obj) =>
@@ -1435,18 +1392,22 @@ fn index_document(
 }
 
 ///|
-/// Build a `SchemaRegistry` in two clean, order-independent phases so every
-/// registered `SchemaResource` has a concrete `Some(dialect_uri)` with zero
-/// speculative `definitions` indexing or post-hoc undo:
+/// Build a `SchemaRegistry` in two frozen-snapshot phases so every registered
+/// `SchemaResource` has a concrete `Some(dialect_uri)` and canonical-base identity
+/// with zero speculative `definitions` indexing or post-hoc undo:
 /// 1. Phase 1: built-in Draft 2020-12 standard metaschemas, explicit-`$schema`
 ///    caller remotes (sorted URI order), and `root_schema` (`default` when `$schema`
-///    is omitted).
-/// 2. Phase 2: bare caller remotes without `$schema` (sorted URI order) — matching
-///    unambiguous Phase-1 canonical resources cleanly as aliases without touching
-///    `definitions`, and indexing all standalone bare remotes under the uniform
+///    is omitted). At the end of Phase 1, freeze `phase1_eligible` containing only
+///    canonical (`res.canonical_uri == uri`), uncollided (`!collided_uris` and
+///    `!dialect_collided_uris`) Phase-1 resources.
+/// 2. Phase 2a: match bare caller remotes without `$schema` read-only against
+///    frozen `phase1_eligible` — binding identical preloads as aliases without
+///    observing Phase-2 mutations or touching `definitions`.
+/// 3. Phase 2b: index all remaining standalone bare remotes under the uniform
 ///    default Draft 2020-12 dialect (`Some(default_draft2020_metaschema_uri)`).
-///    Top-level document URIs (`top_level_uris`) always take precedence over
-///    colliding embedded `$id` subschemas regardless of phase or URI order.
+///    Top-level document URIs (`top_level_uris`) take precedence over colliding
+///    embedded `$id` subschemas, and resource reuse requires matching both
+///    structural schema equality and canonical base URI.
 ///
 /// Returns `Err(...)` if resource indexing exceeds the `65_536`-node or
 /// `250_000`-equality-step fail-closed safety budgets.
@@ -1525,24 +1486,85 @@ fn SchemaRegistry::new(
     Err(msg) => return Err(msg)
   }
 
-  // Phase 2: Index bare remotes without `$schema` — binding identical preloads
-  // to unambiguous Phase-1 resources without speculative `definitions` indexing,
-  // and indexing standalone bare remotes under the uniform default dialect.
+  // Freeze unambiguous, canonical Phase-1 resources before any Phase-2 bare
+  // remote executes so Phase-2 alias eligibility is immune to Phase-2 mutations,
+  // Phase-2 bare-remote ordering, and Phase-1 same-dialect or cross-dialect collisions.
+  let phase1_eligible : Map[String, SchemaResource] = Map([])
+  resources.each(fn(u, res) {
+    if !collided_uris.contains(u) &&
+      !dialect_collided_uris.contains(u) &&
+      res.canonical_uri == u {
+      phase1_eligible[u] = res
+    }
+  })
+
+  // Phase 2a: Read-only alias matching against frozen `phase1_eligible`.
+  let standalone_bare_uris : Array[String] = []
   for uri in bare_remote_uris {
+    match remotes.get(uri) {
+      Some(doc) => {
+        let base_norm = strip_empty_fragment(uri)
+        let canonical_uri = match doc {
+          Object(obj) =>
+            match obj.get("$id") {
+              Some(String(id_str)) if is_valid_id_value(id_str) =>
+                strip_empty_fragment(resolve_uri_ref(base_norm, id_str))
+              _ => base_norm
+            }
+          _ => base_norm
+        }
+        let mut matched_p1 = false
+        if canonical_uri.length() > 0 {
+          match phase1_eligible.get(canonical_uri) {
+            Some(p1_res) =>
+              match
+                json_deep_equal_budgeted(
+                  p1_res.schema,
+                  doc,
+                  eq_steps,
+                  max_registry_eq_steps,
+                ) {
+                Ok(true) => {
+                  top_level_uris[canonical_uri] = true
+                  if base_norm.length() > 0 && base_norm != canonical_uri {
+                    let alias_override = !top_level_uris.contains(base_norm)
+                    match
+                      register_resource_uri(
+                        resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri,
+                        eq_steps, base_norm, p1_res, alias_override,
+                      ) {
+                      Ok(_) => top_level_uris[base_norm] = true
+                      Err(msg) => return Err(msg)
+                    }
+                  }
+                  matched_p1 = true
+                }
+                Ok(false) => ()
+                Err(_) =>
+                  return Err(
+                    "schema resource equality comparison exceeded complexity budget (\{max_registry_eq_steps})",
+                  )
+              }
+            None => ()
+          }
+        }
+        if !matched_p1 {
+          standalone_bare_uris.push(uri)
+        }
+      }
+      None => ()
+    }
+  }
+
+  // Phase 2b: Index all remaining standalone bare remotes under the uniform
+  // default Draft 2020-12 dialect.
+  for uri in standalone_bare_uris {
     match remotes.get(uri) {
       Some(doc) =>
         match
           index_document(
-            resources,
-            collided_uris,
-            dialect_collided_uris,
-            seen_dialects_by_uri,
-            top_level_uris,
-            next_res_id,
-            eq_steps,
-            doc,
-            uri,
-            allow_phase1_alias_match=true,
+            resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri,
+            top_level_uris, next_res_id, eq_steps, doc, uri,
           ) {
           Ok(_) => ()
           Err(msg) => return Err(msg)

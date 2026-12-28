@@ -235,8 +235,6 @@ fn VocabStepCache::step(
 }
 
 ///|
-
-///|
 /// Per-token transition outcome distinguishing normal accept/reject from active-stack overflow.
 priv enum TokenStepResult {
   TokAllowed

@@ -1475,8 +1475,6 @@ fn ecma_restore_caps_charged(
 }
 
 ///|
-
-///|
 /// Fast single-codepoint matcher for simple non-capturing atoms so repetitions
 /// like `^a+$`, `\d+`, `.*`, `[a-z]*`, `\p{L}+` run iteratively in O(1) call stack.
 fn ecma_match_single_atom(
@@ -2826,8 +2824,6 @@ priv enum EcmaEvalOutcome {
   EcmaSyntaxError(String)
   EcmaBudgetExceeded(String)
 }
-
-///|
 
 ///|
 fn ecma_regex_eval_compiled_chars_budgeted(

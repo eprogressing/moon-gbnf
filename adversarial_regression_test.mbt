@@ -4296,3 +4296,272 @@ test "adversarial R21: 2-phase registry isolation (all 5 P0s), exact string=3 & 
     assert_true(cg_disj.matches("{\"x\":0}"))
   }
 }
+
+///|
+test "adversarial R22: frozen Phase-1 snapshot & canonical-base identity (all 4 P0s), overlapping/trailing/variable-length Layer 1 feasibility (all 4 P1s), benign regex controls & zero-alloc dangling pointer" {
+  let meta_noval =
+    #|{"$id":"https://x.test/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true}}
+
+  // 1. Gemini R22-P0-01 Variant A (pure $defs): frozen Phase-1 snapshot prevents
+  //    earlier Phase-2 bare remote mutations from flipping later Phase-2 alias matching.
+  let c_doc = "{\"$id\":\"https://x.test/c\",\"type\":\"string\"}"
+  let u_doc = "{\"$id\":\"https://x.test/u\",\"$defs\":{\"c\":" + c_doc + "}}"
+  let p_doc = "{\"$id\":\"https://x.test/p\",\"$schema\":\"https://x.test/meta\",\"$defs\":{\"u\":" +
+    u_doc +
+    "}}"
+  let b_doc = "{\"$id\":\"https://x.test/b\",\"$defs\":{\"u2\":{\"$id\":\"https://x.test/u\",\"type\":\"number\"}}}"
+  let root_1a = "{\"$ref\":\"https://x.test/c\"}"
+  for b_uri in ["https://x.test/b", "https://x.test/z"] {
+    let rems : Map[String, String] = Map([
+      ("https://x.test/meta", meta_noval),
+      ("https://x.test/p", p_doc),
+      ("https://x.test/u", u_doc),
+      (b_uri, b_doc),
+    ])
+    let v = @moon-gbnf.Draft202012Validator::new(root_1a, remotes=rems).unwrap()
+    assert_true(v.is_valid("false"))
+    let d = @moon-gbnf.SchemaDecoder::new(root_1a, remotes=rems).unwrap()
+    assert_true(d.matches("false"))
+  }
+
+  // 1b. Gemini R22-P0-01 Variant B (definitions): alias match never indexes `definitions`
+  //     regardless of whether colliding Phase-2 bare remote sorts before or after `a_uri`.
+  let u_def = "{\"$id\":\"https://x.test/u\",\"definitions\":{\"x\":{\"$id\":\"https://x.test/g\",\"const\":1}}}"
+  let p_def = "{\"$id\":\"https://x.test/p\",\"$schema\":\"https://x.test/meta\",\"$defs\":{\"u\":" +
+    u_def +
+    "}}"
+  let root_1b = "{\"$ref\":\"https://x.test/g\"}"
+  for a_uri in ["https://x.test/0", "https://x.test/z"] {
+    let rems : Map[String, String] = Map([
+      ("https://x.test/meta", meta_noval),
+      ("https://x.test/p", p_def),
+      ("https://x.test/b", b_doc),
+      (a_uri, u_def),
+    ])
+    let v = @moon-gbnf.Draft202012Validator::new(root_1b, remotes=rems).unwrap()
+    assert_true(
+      v.validate("1") is Err(@moon-gbnf.Draft202012Error::UnresolvedRef(_)),
+    )
+  }
+
+  // 2. Gemini R22-P0-02: Phase-1 same-dialect `collided_uris` excluded from `phase1_eligible`
+  //    so Phase-2 bare remote produces identical InvalidSchema in both P1/P2 orders.
+  let u1 = "{\"$id\":\"https://x.test/u\",\"type\":\"string\"}"
+  let u2 = "{\"$id\":\"https://x.test/u\",\"type\":\"number\"}"
+  let p1 = "{\"$id\":\"https://x.test/p1\",\"$schema\":\"https://x.test/meta\",\"$defs\":{\"u\":" +
+    u1 +
+    "}}"
+  let p2 = "{\"$id\":\"https://x.test/p2\",\"$schema\":\"https://x.test/meta\",\"$defs\":{\"u\":" +
+    u2 +
+    "}}"
+  let root_2 = "{\"$ref\":\"https://x.test/u\"}"
+  for
+    pair in [
+      ("https://x.test/1", "https://x.test/2"),
+      ("https://x.test/2", "https://x.test/1"),
+    ] {
+    let rems : Map[String, String] = Map([
+      ("https://x.test/meta", meta_noval),
+      (pair.0, p1),
+      (pair.1, p2),
+      ("https://x.test/b", u2),
+    ])
+    let v = @moon-gbnf.Draft202012Validator::new(root_2, remotes=rems).unwrap()
+    assert_true(
+      v.validate("false") is Err(@moon-gbnf.Draft202012Error::InvalidSchema(_)),
+    )
+    let d = @moon-gbnf.SchemaDecoder::new(root_2, remotes=rems).unwrap()
+    assert_true(d.accept_str("0"))
+    assert_false(d.is_complete())
+    assert_eq(d.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+  }
+
+  // 3. Codex R22-P0-01: Phase-2 bare remote never aliases a resource created in Phase 2.
+  let child_3 = "{\"$id\":\"https://x.test/u\",\"type\":\"string\"}"
+  let b_3 = "{\"$defs\":{\"p\":{\"$id\":\"https://x.test/p\",\"$schema\":\"https://x.test/meta\",\"$defs\":{\"child\":" +
+    child_3 +
+    "}}}}"
+  let root_3 = "{\"$ref\":\"https://x.test/u\"}"
+  for key in ["a", "z"] {
+    let rems : Map[String, String] = Map([
+      ("https://x.test/meta", meta_noval),
+      ("https://x.test/b", b_3),
+      ("https://x.test/" + key, child_3),
+    ])
+    let v = @moon-gbnf.Draft202012Validator::new(root_3, remotes=rems).unwrap()
+    assert_true(
+      v.validate("false") is Err(@moon-gbnf.Draft202012Error::InvalidSchema(_)),
+    )
+    for force_l2 in [false, true] {
+      let d = @moon-gbnf.SchemaDecoder::new(
+        root_3,
+        remotes=rems,
+        force_layer2=force_l2,
+      ).unwrap()
+      assert_true(d.accept_str("0"))
+      assert_false(d.is_complete())
+      assert_eq(d.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+    }
+  }
+
+  // 4. Codex R22-P0-02: Equal JSON schemas with different canonical bases are never reused.
+  let rel_4 = "{\"$id\":\"d/\",\"$ref\":\"v\"}"
+  let w_4 = "{\"$id\":\"https://x.test/w\",\"allOf\":[" + rel_4 + "]}"
+  let root_4 = "{\"$ref\":\"https://x.test/w\"}"
+  for key in ["aa", "zz"] {
+    let rems : Map[String, String] = Map([
+      ("https://x.test/" + key, w_4),
+      ("https://x.test/d/", rel_4),
+      ("https://x.test/d/v", "{\"type\":\"string\"}"),
+      ("https://x.test/d/d/v", "{\"type\":\"boolean\"}"),
+    ])
+    let v = @moon-gbnf.Draft202012Validator::new(root_4, remotes=rems).unwrap()
+    assert_true(v.is_valid("\"ok\""))
+    assert_false(v.is_valid("false"))
+    let d = @moon-gbnf.SchemaDecoder::new(root_4, remotes=rems).unwrap()
+    assert_true(d.matches("\"ok\""))
+    assert_false(d.matches("false"))
+    d.reset()
+    assert_false(d.accept_str("false"))
+    assert_false(d.is_complete())
+    assert_eq(d.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+  }
+
+  // 5. Gemini R22-P1-01: Overlapping cyclic nullable prefixes (`format:email`,
+  //    unanchored `pattern:"a"`) and large trailing-nullable alternations reject in Layer 1.
+  let build_k70_union = fn(n : Int32, val_schema : String) -> String {
+    let k70 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    let b = StringBuilder()
+    b.write_string("{\"anyOf\":[")
+    for i = 0; i < n; i = i + 1 {
+      if i > 0 {
+        b.write_char(',')
+      }
+      b.write_string(
+        "{\"type\":\"object\",\"properties\":{\"" +
+        k70 +
+        "\":" +
+        val_schema +
+        ",\"z\":{\"const\":" +
+        i.to_string() +
+        "}},\"required\":[\"" +
+        k70 +
+        "\",\"z\"],\"additionalProperties\":false}",
+      )
+    }
+    b.write_string("]}")
+    b.to_string()
+  }
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      build_k70_union(1050, "{\"type\":\"string\",\"format\":\"email\"}"),
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let build_nest_email = fn(n : Int32) -> String {
+    let build_layer = fn(val_schema : String) -> String {
+      let b = StringBuilder()
+      b.write_string("{\"anyOf\":[")
+      for i = 0; i < n; i = i + 1 {
+        if i > 0 {
+          b.write_char(',')
+        }
+        b.write_string(
+          "{\"type\":\"object\",\"properties\":{\"x\":" +
+          val_schema +
+          ",\"t\":{\"const\":" +
+          i.to_string() +
+          "}},\"required\":[\"x\",\"t\"],\"additionalProperties\":false}",
+        )
+      }
+      b.write_string("]}")
+      b.to_string()
+    }
+    let inner = build_layer("{\"type\":\"string\",\"format\":\"email\"}")
+    let outer = build_layer("{\"$ref\":\"#/$defs/n\"}")
+    "{\"$defs\":{\"n\":" +
+    inner +
+    "}," +
+    outer.unsafe_substring(start=1, end=outer.length())
+  }
+  assert_true(
+    @moon-gbnf.compile_json_schema(build_nest_email(40))
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      build_k70_union(600, "{\"type\":\"string\",\"pattern\":\"a\"}"),
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let tail_pat = StringBuilder()
+  tail_pat.write_string("^(?:x|a(?:")
+  for i = 0; i <= 1025; i = i + 1 {
+    if i > 0 {
+      tail_pat.write_char('|')
+    }
+    tail_pat.write_string("b" + i.to_string())
+  }
+  tail_pat.write_string(")?)(?:")
+  for i = 0; i <= 1025; i = i + 1 {
+    if i > 0 {
+      tail_pat.write_char('|')
+    }
+    tail_pat.write_string("b" + i.to_string())
+  }
+  tail_pat.write_string(")$")
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      "{\"type\":\"string\",\"pattern\":\"" + tail_pat.to_string() + "\"}",
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 6. Gemini R22-P1-02, Codex R22-P1-01 & Codex R22-P1-02: unrolled, optional-outer,
+  //    2-alt wrapped, cnt=2 inner-fanout, prefix-char, and union-enclosed repetitions.
+  for
+    pat in [
+      "^a{1,350}a{1,350}a{1,350}a{1,350}a{1,350}a{1,350}a{1,350}$", "^(?:a{1,350}){1,7}$",
+      "^(?:z|(?:a{1,350}){7})$", "^(?:z|(?:a1|a2|a3|a4|b{1,120}?){40})$", "^(?:(?:a|a1|a2){1,700}){2}$",
+      "^\\\\na{1,350}a{1,350}a{1,350}a{1,350}a{1,350}a{1,350}a{1,350}$",
+    ] {
+    assert_true(
+      @moon-gbnf.compile_json_schema(
+        "{\"type\":\"string\",\"pattern\":\"" + pat + "\"}",
+      )
+      is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+    )
+  }
+  assert_true(
+    @moon-gbnf.compile_json_schema(
+      build_k70_union(
+        42, "{\"type\":\"string\",\"pattern\":\"^(?:a{1,8}){8}$\"}",
+      ),
+    )
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+
+  // 7. Gemini R22-P2-01, Codex R22-P2-01 & Codex R22-P2-02: benign bounded regex
+  //    controls compile cleanly & dangling 65,537-slash `$ref` allocates 0 trie nodes.
+  let cg_delim = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:(?:foo|bar|baz|qux){1,10}-){3}end$\"}",
+  ).unwrap()
+  assert_true(cg_delim.matches("\"foo-bar-baz-end\""))
+  let cg_9x8 = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:a{1,9}){8}$\"}",
+  ).unwrap()
+  assert_true(cg_9x8.matches("\"aaaaaaaaaaaa\""))
+  let cg_8_72 = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^a{8,72}$\"}",
+  ).unwrap()
+  assert_true(cg_8_72.matches("\"aaaaaaaa\""))
+
+  let slashes = StringBuilder()
+  slashes.write_string("{\"type\":\"string\",\"$defs\":{\"foo\":{\"$ref\":\"#")
+  for _i = 0; _i < 65537; _i = _i + 1 {
+    slashes.write_char('/')
+  }
+  slashes.write_string("\"}}}")
+  let cg_dangling = @moon-gbnf.compile_json_schema(slashes.to_string()).unwrap()
+  assert_true(cg_dangling.matches("\"ok\""))
+}

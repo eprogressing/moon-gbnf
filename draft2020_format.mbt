@@ -229,8 +229,6 @@ fn fmt_is_valid_time(s : String) -> Bool {
 }
 
 ///|
-
-///|
 /// Official IERS / NIST UTC positive leap-second dates (1972-06-30 through 2016-12-31;
 /// no positive leap seconds have been announced by IERS Bulletin C since 2016-12-31).
 fn fmt_is_announced_utc_leap_second_date(
