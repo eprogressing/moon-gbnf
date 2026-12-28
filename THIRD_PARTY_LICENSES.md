@@ -153,9 +153,9 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## Unicode Character Database (UCD) 16.0.0 Property Range & NFC Normalization Tables
+## Unicode Character Database (UCD) 16.0.0 Property Range, NFC & IDNA2008 Tables
 
-- **Component**: 69 compact inclusive `[start, end]` Unicode scalar value range tables derived from the Unicode Character Database 16.0.0 (`General_Category` 30 categories, key binary properties such as `White_Space`/`ASCII_Hex_Digit`/`ID_Start`/`ID_Continue`/`Alphabetic`/`Uppercase`/`Lowercase`/`Default_Ignorable_Code_Point`/`Noncharacter_Code_Point`/`Emoji`, and distinct `Script` / `Script_Extensions` tables) for offline zero-FFI ECMAScript RegExp Unicode (`/u`) property escapes `\p{...}` / `\P{...}`, plus exact Unicode 16.0.0 UAX #15 canonical decomposition, Canonical Combining Class (CCC), and primary canonical composition tables for offline zero-FFI RFC 5891 §5.4 IDNA A-label NFC validation
+- **Component**: 69 compact inclusive `[start, end]` Unicode scalar value range tables derived from the Unicode Character Database 16.0.0 (`General_Category` 30 categories, key binary properties such as `White_Space`/`ASCII_Hex_Digit`/`ID_Start`/`ID_Continue`/`Alphabetic`/`Uppercase`/`Lowercase`/`Default_Ignorable_Code_Point`/`Noncharacter_Code_Point`/`Emoji`, and distinct `Script` / `Script_Extensions` tables) for offline zero-FFI ECMAScript RegExp Unicode (`/u`) property escapes `\p{...}` / `\P{...}`, plus exact Unicode 16.0.0 UAX #15 canonical decomposition/CCC/composition tables and RFC 5892 §3 IDNA2008 `PVALID`/`CONTEXTJ`/`CONTEXTO` derived-category tables for offline zero-FFI RFC 5891/5892 IDNA validation
 - **Upstream Source**: <https://www.unicode.org/Public/16.0.0/ucd/> (`UnicodeData.txt`, `CompositionExclusions.txt`, `PropList.txt`, `DerivedCoreProperties.txt`, `Scripts.txt`, `ScriptExtensions.txt`, `emoji/emoji-data.txt`)
 - **License**: **Unicode License v3** (OSI-approved `Unicode-3.0`; verbatim copy distributed at [`licenses/LICENSE-unicode-v3.txt`](licenses/LICENSE-unicode-v3.txt))
 - **Files in `moon-gbnf` containing derived tables**:

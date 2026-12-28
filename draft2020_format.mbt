@@ -913,48 +913,10 @@ fn idna_is_cjk_or_kana(cp : Int32) -> Bool {
 }
 
 ///|
+/// Return `true` iff `cp` is disallowed under RFC 5892 §3 IDNA2008 derived
+/// categories (Unicode 16.0.0 `PVALID`, `CONTEXTJ`, `CONTEXTO`).
 fn idna_is_disallowed(cp : Int32) -> Bool {
-  // RFC 5892 Section 2.6 DISALLOWED exceptions
-  if cp == 0x0640 ||
-    cp == 0x07FA ||
-    cp == 0x302E ||
-    cp == 0x302F ||
-    (cp >= 0x3031 && cp <= 0x3035) ||
-    cp == 0x303B {
-    return true
-  }
-  // ASCII: only lowercase a-z, 0-9, '-' allowed in U-labels
-  if cp < 0x80 {
-    return !((cp >= 0x61 && cp <= 0x7A) ||
-      (cp >= 0x30 && cp <= 0x39) ||
-      cp == 0x2D)
-  }
-  // RFC 5892 Section 2.6 PVALID exceptions
-  if cp == 0x00DF ||
-    cp == 0x03C2 ||
-    cp == 0x0F0B ||
-    cp == 0x3007 ||
-    cp == 0x06FD ||
-    cp == 0x06FE {
-    return false
-  }
-  // CONTEXTJ / CONTEXTO allowed (context checked separately)
-  if cp == 0x200C ||
-    cp == 0x200D ||
-    cp == 0x00B7 ||
-    cp == 0x0375 ||
-    cp == 0x05F3 ||
-    cp == 0x05F4 ||
-    cp == 0x30FB {
-    return false
-  }
-  // General allowed non-ASCII: Letters, Marks, Decimal Digits
-  if ecma_match_unicode_prop(Letter, cp) ||
-    idna_is_combining_mark(cp) ||
-    ecma_match_unicode_prop(DecimalDigit, cp) {
-    return false
-  }
-  true
+  !idna_is_rfc5892_allowed(cp)
 }
 
 ///|

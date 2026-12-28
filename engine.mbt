@@ -931,7 +931,7 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
     ]
     let max_lockstep_depth : Int32 = 2048
     let max_wide_depth : Int32 = 256
-    let max_branches : Int32 = 64
+    let max_branches : Int32 = 256
     let mut branches_used : Int32 = 1
     while branch_stack.length() > 0 {
       let (init_st, init_d, init_w) = match branch_stack.pop() {
@@ -1074,8 +1074,8 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
   let frontier : Array[(Array[Array[StackFrame]], Int32)] = [(start_stacks, 0)]
   let mut head : Int32 = 0
   let mut local_steps : Int32 = 0
-  let max_local_steps : Int32 = 160
-  let max_depth : Int32 = 32
+  let max_local_steps : Int32 = 1024
+  let max_depth : Int32 = 128
   while head < frontier.length() &&
         local_steps < max_local_steps &&
         global_steps.val < max_global_steps {
@@ -1921,6 +1921,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let bucket_tail_entry : FixedArray[Int32] = FixedArray::make(129, 0)
   let bucket_tail_peak : FixedArray[Int32] = FixedArray::make(129, 0)
   let bucket_non_tail : FixedArray[Int32] = FixedArray::make(129, 0)
+  let bucket_count : FixedArray[Int32] = FixedArray::make(129, 0)
   let bucket_all_lo : FixedArray[UInt64] = FixedArray::make(129, 0UL)
   let bucket_all_hi : FixedArray[UInt64] = FixedArray::make(129, 0UL)
   let bucket_all_na : FixedArray[Bool] = FixedArray::make(129, false)
@@ -2026,6 +2027,26 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         }
       }
     }
+    let mut uniform_unit : Int32 = -1
+    let mut is_uniform_rep = scc_finite_acyclic && is_acyclic_single
+    if is_uniform_rep {
+      for alt in self.rules[members[0]].alts {
+        for elem in alt {
+          match elem {
+            RuleRef(t) if var_len_span[t] == 0 && !nullable[t] =>
+              if uniform_unit < 0 {
+                uniform_unit = t
+              } else if uniform_unit != t {
+                is_uniform_rep = false
+              }
+            _ => is_uniform_rep = false
+          }
+        }
+      }
+      if uniform_unit < 0 {
+        is_uniform_rep = false
+      }
+    }
     if use_buckets {
       for b = 0; b < 129; b = b + 1 {
         bucket_sum[b] = 0
@@ -2034,6 +2055,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         bucket_max_len[b] = 0
         bucket_tail_entry[b] = 0
         bucket_tail_peak[b] = 0
+        bucket_count[b] = 0
         bucket_all_lo[b] = 0UL
         bucket_all_hi[b] = 0UL
         bucket_all_na[b] = false
@@ -2824,6 +2846,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
             null_multi_sum = clamp_cap(null_multi_sum + alt_multi)
           }
           let update_bucket = fn(b : Int32) {
+            bucket_count[b] += 1
             let nv = clamp_cap(bucket_sum[b] + alt_peak)
             bucket_sum[b] = nv
             if nv > max_bucket_sum {
@@ -2908,23 +2931,47 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
       scc_tail_entry = max_bucket_tail_entry
       scc_tail_peak = max_bucket_tail_peak
       for b = 0; b < 129; b = b + 1 {
-        if bucket_min_len[b] >= 0 && bucket_max_len[b] > bucket_min_len[b] {
+        if bucket_count[b] >= 2 &&
+          bucket_min_len[b] >= 0 &&
+          bucket_max_len[b] > bucket_min_len[b] {
           let bspan = bucket_max_len[b] - bucket_min_len[b]
           if bspan > scc_span {
             scc_span = bspan
           }
-          // Always merge variable-length bucket entry bits into `scc_vt_*` and
-          // full-body chars into `scc_vb_*` even if another alt set `scc_vt_*`.
-          if b < 64 {
-            scc_vt_lo = scc_vt_lo | (1UL << b)
-          } else if b < 128 {
-            scc_vt_hi = scc_vt_hi | (1UL << (b - 64))
-          } else {
-            scc_vt_na = true
-            scc_vt_na_m1 = scc_vt_na_m1 | bucket_first_na_m1
-            scc_vt_na_m2 = scc_vt_na_m2 | bucket_first_na_m2
-          }
-          if scc_finite_acyclic {
+          // Uniform repetition of one fixed-length unit (`u | u u | ...`) stays
+          // phase-synchronized at unit boundaries (`scc_vt` = entry char `b`,
+          // `scc_vb` = full unit chars). Any non-uniform variable-length bucket
+          // (`a|ab`, `ab|abc`, `α|αβ`) is non-prefix-free and merges full bucket
+          // characters into BOTH `scc_vt_*` and `scc_vb_*`.
+          if is_uniform_rep {
+            if b < 64 {
+              scc_vt_lo = scc_vt_lo | (1UL << b)
+            } else if b < 128 {
+              scc_vt_hi = scc_vt_hi | (1UL << (b - 64))
+            } else {
+              scc_vt_na = true
+              scc_vt_na_m1 = scc_vt_na_m1 | bucket_first_na_m1
+              scc_vt_na_m2 = scc_vt_na_m2 | bucket_first_na_m2
+            }
+            scc_vb_lo = scc_vb_lo | bucket_all_lo[b]
+            scc_vb_hi = scc_vb_hi | bucket_all_hi[b]
+            if bucket_all_na[b] {
+              scc_vb_na = true
+              scc_vb_na_m1 = scc_vb_na_m1 | bucket_all_na_m1[b]
+              scc_vb_na_m2 = scc_vb_na_m2 | bucket_all_na_m2[b]
+            }
+            if bucket_all_rbs[b] {
+              scc_vb_real_bs = true
+              scc_vt_real_bs = true
+            }
+          } else if scc_finite_acyclic {
+            scc_vt_lo = scc_vt_lo | bucket_all_lo[b]
+            scc_vt_hi = scc_vt_hi | bucket_all_hi[b]
+            if bucket_all_na[b] {
+              scc_vt_na = true
+              scc_vt_na_m1 = scc_vt_na_m1 | bucket_all_na_m1[b]
+              scc_vt_na_m2 = scc_vt_na_m2 | bucket_all_na_m2[b]
+            }
             scc_vb_lo = scc_vb_lo | bucket_all_lo[b]
             scc_vb_hi = scc_vb_hi | bucket_all_hi[b]
             if bucket_all_na[b] {
@@ -2937,10 +2984,15 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
               scc_vt_real_bs = true
             }
           } else if b < 64 {
+            scc_vt_lo = scc_vt_lo | (1UL << b)
             scc_vb_lo = scc_vb_lo | (1UL << b)
           } else if b < 128 {
+            scc_vt_hi = scc_vt_hi | (1UL << (b - 64))
             scc_vb_hi = scc_vb_hi | (1UL << (b - 64))
           } else {
+            scc_vt_na = true
+            scc_vt_na_m1 = scc_vt_na_m1 | bucket_first_na_m1
+            scc_vt_na_m2 = scc_vt_na_m2 | bucket_first_na_m2
             scc_vb_na = true
             scc_vb_na_m1 = scc_vb_na_m1 | bucket_first_na_m1
             scc_vb_na_m2 = scc_vb_na_m2 | bucket_first_na_m2

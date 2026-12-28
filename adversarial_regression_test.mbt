@@ -5322,3 +5322,133 @@ test "adversarial R26/R27: anchored metaschema URIs, cyclic repeat feasibility, 
     }
   }
 }
+
+///|
+test "adversarial R27/R28: cycle-safe JSON-Pointer $schema, RFC 3986 host case normalization, RFC 5892 IDNA2008 categories, non-prefix-free buckets, ECMA group names, percent-decoded #meta, and safe cyclic a{1,64}+" {
+  // 1. Codex & Gemini R27-P0-01: Self-referential, relative, inherited, and
+  //    mutually cyclic JSON-Pointer `$schema` URIs never recurse infinitely or crash.
+  let self_ptr_ok =
+    #|{"$id":"https://x.test/r","$schema":"https://x.test/r#/$defs/m","$defs":{"m":{}}}
+  let v_sp = @moon-gbnf.Draft202012Validator::new(self_ptr_ok).unwrap()
+  assert_true(v_sp.is_valid("0"))
+  for force_l2 in [false, true] {
+    let d_sp = @moon-gbnf.SchemaDecoder::new(self_ptr_ok, force_layer2=force_l2).unwrap()
+    assert_true(d_sp.matches("0"))
+  }
+
+  let self_ptr_core =
+    #|{"$id":"https://x.test/s","$schema":"https://x.test/s#/$defs/m","$defs":{"m":{"$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true}}},"type":"string"}
+  let v_spc = @moon-gbnf.Draft202012Validator::new(self_ptr_core).unwrap()
+  assert_true(v_spc.is_valid("{}"))
+  let d_spc = @moon-gbnf.SchemaDecoder::new(self_ptr_core).unwrap()
+  assert_true(d_spc.matches("{}"))
+
+  for
+    bad_ptr_schema in [
+      "{\"$schema\":\"https://x.test/meta#/$defs/m\",\"$defs\":{\"meta\":{\"$id\":\"https://x.test/meta\",\"$defs\":{\"m\":{\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://x.test/unknown\":true}}}}}}",
+      "{\"$schema\":\"#/$defs/m\",\"$defs\":{\"m\":{\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true,\"https://x.test/unknown\":true}}}}",
+    ] {
+    assert_true(
+      @moon-gbnf.Draft202012Validator::new(bad_ptr_schema)
+      is Err(@moon-gbnf.Draft202012Error::InvalidSchema(_)),
+    )
+    assert_true(@moon-gbnf.SchemaDecoder::new(bad_ptr_schema) is Err(_))
+  }
+
+  // Two-document mutual JSON-Pointer `$schema` cycle terminates cleanly.
+  let mutual_a =
+    #|{"$id":"https://x.test/a","$schema":"https://x.test/b#/$defs/m","$defs":{"m":{"$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true}}}}
+  let mutual_b =
+    #|{"$id":"https://x.test/b","$schema":"https://x.test/a#/$defs/m","$defs":{"m":{"$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true}}}}
+  let v_mut = @moon-gbnf.Draft202012Validator::new(
+    mutual_a,
+    remotes=Map([("https://x.test/b", mutual_b)]),
+  ).unwrap()
+  assert_true(v_mut.is_valid("42"))
+
+  // 2. Codex R27-P0-02: RFC 3986 §6.2.2.1 case-insensitive scheme & host
+  //    equivalence enforces required vocabularies across `https://X.test/m` & `https://x.test/m`.
+  let host_case_vocab =
+    #|{"$schema":"https://x.test/m#d","$defs":{"m":{"$id":"https://X.test/m","$anchor":"d","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://x.test/new":true}}}}
+  assert_true(
+    @moon-gbnf.Draft202012Validator::new(host_case_vocab)
+    is Err(@moon-gbnf.Draft202012Error::InvalidSchema(_)),
+  )
+  assert_true(@moon-gbnf.SchemaDecoder::new(host_case_vocab) is Err(_))
+  assert_true(
+    @moon-gbnf.SchemaDecoder::new(host_case_vocab, force_layer2=true) is Err(_),
+  )
+
+  // 3. Codex R27-P1-01: RFC 5892 §3 IDNA2008 derived categories reject
+  //    uppercase / compatibility-prohibited NFC A-labels (`xn--dca.org`, `xn--ph7c.org`).
+  for fmt_name in ["idn-hostname", "hostname"] {
+    let s_fmt = "{\"format\":\"" + fmt_name + "\"}"
+    let v_f = @moon-gbnf.Draft202012Validator::new(s_fmt, format_assertion=true).unwrap()
+    assert_false(v_f.is_valid("\"xn--dca.org\""))
+    assert_false(v_f.is_valid("\"xn--ph7c.org\""))
+    assert_true(v_f.is_valid("\"xn--9ca.org\""))
+    let d_f = @moon-gbnf.SchemaDecoder::new(s_fmt, format_assertion=true).unwrap()
+    assert_false(d_f.matches("\"xn--dca.org\""))
+    assert_false(d_f.matches("\"xn--ph7c.org\""))
+    assert_true(d_f.matches("\"xn--9ca.org\""))
+  }
+
+  // 4. Gemini R27-P1-01: Non-prefix-free variable-length buckets (`a|ab`, `ab|abc`,
+  //    `ab|aba`, `α|αβ`) are rejected statically in both Layer 1 direct exports.
+  for
+    bad_npf in [
+      "^(?:(?:a|ab){1,5}b){185}$", "^(?:(?:a|ab){1,3}b){400}$", "^(?:(?:ab|abc){1,3}c){1,500}$",
+      "^(?:(?:ab|aba){1,3}b){500}$", "^(?:(?:α|αβ){1,3}β){500}$",
+    ] {
+    let s_npf = "{\"type\":\"string\",\"pattern\":\"" + bad_npf + "\"}"
+    match @moon-gbnf.compile_json_schema(s_npf) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+        assert_true(msg.contains("safe active-stack threshold"))
+      _ => abort("expected safe active-stack threshold rejection on " + bad_npf)
+    }
+    match @moon-gbnf.json_schema_to_gbnf(s_npf) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+        assert_true(msg.contains("safe active-stack threshold"))
+      _ =>
+        abort(
+          "expected safe active-stack threshold GBNF rejection on " + bad_npf,
+        )
+    }
+  }
+
+  // 5. Codex R27-P2-01: ECMA-262 RegExpIdentifierName rules in `(?<name>...)`
+  //    and `\k<name>` (reject emoji, accept `\u0061` & `β` & `\u{1D49C}`).
+  let v_re = @moon-gbnf.Draft202012Validator::new(
+    "{\"format\":\"regex\"}",
+    format_assertion=true,
+  ).unwrap()
+  assert_false(v_re.is_valid("\"(?<😀>a)\""))
+  assert_true(v_re.is_valid("\"(?<\\\\u0061>a)\""))
+  assert_true(v_re.is_valid("\"(?<β>a)\""))
+  assert_true(v_re.is_valid("\"(?<\\\\u{1D49C}>a)\\\\k<\\\\u{1D49C}>\""))
+  assert_false(v_re.is_valid("\"(?<\\\\u0030>a)\""))
+
+  // 6. Codex & Gemini R27-P2-02: Percent-decoded default dialect `#%6Deta`
+  //    preserves Draft 2020-12 Appendix A `definitions` resolution.
+  let pct_meta =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema#%6Deta","definitions":{"m":{"$anchor":"a","type":"boolean"}},"$ref":"#a"}
+  let v_pm = @moon-gbnf.Draft202012Validator::new(pct_meta).unwrap()
+  assert_true(v_pm.is_valid("true"))
+  assert_false(v_pm.is_valid("1"))
+  let d_pm = @moon-gbnf.SchemaDecoder::new(pct_meta).unwrap()
+  assert_true(d_pm.matches("true"))
+  assert_false(d_pm.matches("1"))
+
+  // 7. Codex R27-P2-03: Safe cyclic `^(?:a{1,64})+$` (peak 129 stacks << 4,032)
+  //    compiles cleanly in both direct Layer 1 exports and matches valid input.
+  let cg_a64 = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:a{1,64})+$\"}",
+  ).unwrap()
+  let a200 = StringBuilder()
+  a200.write_char('"')
+  for _i = 0; _i < 200; _i = _i + 1 {
+    a200.write_char('a')
+  }
+  a200.write_char('"')
+  assert_true(cg_a64.matches(a200.to_string()))
+}

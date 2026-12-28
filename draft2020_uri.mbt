@@ -121,13 +121,99 @@ fn split_uri_fragment(uri : String) -> (String, String?) {
 }
 
 ///|
-/// Strip a trailing empty fragment (`#`) from `uri`, leaving non-empty
-/// fragments intact.
+/// Return ASCII lowercase of `c` (`'A'..'Z'` -> `'a'..'z'`).
+fn uri_ascii_lower(c : Char) -> Char {
+  let cp = c.to_int()
+  if cp >= 65 && cp <= 90 {
+    Int32::unsafe_to_char(cp + 32)
+  } else {
+    c
+  }
+}
+
+///|
+/// Normalize RFC 3986 §6.2.2.1 case-insensitive components (`scheme` and
+/// authority `host`, including IPv6 literals) to ASCII lowercase while preserving
+/// case-sensitive `userinfo`, `path`, `query`, and non-empty `fragment`.
+fn normalize_rfc3986_scheme_host(uri : String) -> String {
+  if uri.length() == 0 {
+    return uri
+  }
+  let parts = parse_uri_parts(uri)
+  let norm_scheme = match parts.scheme {
+    Some(s) => {
+      let b = StringBuilder()
+      for c in s {
+        b.write_char(uri_ascii_lower(c))
+      }
+      Some(b.to_string())
+    }
+    None => None
+  }
+  let norm_auth = match parts.authority {
+    Some(a) => {
+      let chars = uri_str_to_chars(a)
+      let n = chars.length()
+      let mut at_idx = -1
+      for i = 0; i < n; i = i + 1 {
+        if chars[i] == '@' {
+          at_idx = i
+          break
+        }
+      }
+      let host_start = if at_idx >= 0 { at_idx + 1 } else { 0 }
+      let host_end = if host_start < n && chars[host_start] == '[' {
+        let mut close_idx = n
+        for i = host_start + 1; i < n; i = i + 1 {
+          if chars[i] == ']' {
+            close_idx = i + 1
+            break
+          }
+        }
+        close_idx
+      } else {
+        let mut colon_idx = n
+        for i = host_start; i < n; i = i + 1 {
+          if chars[i] == ':' {
+            colon_idx = i
+            break
+          }
+        }
+        colon_idx
+      }
+      let b = StringBuilder()
+      for i = 0; i < host_start; i = i + 1 {
+        b.write_char(chars[i])
+      }
+      for i = host_start; i < host_end; i = i + 1 {
+        b.write_char(uri_ascii_lower(chars[i]))
+      }
+      for i = host_end; i < n; i = i + 1 {
+        b.write_char(chars[i])
+      }
+      Some(b.to_string())
+    }
+    None => None
+  }
+  recompose_uri_parts({
+    scheme: norm_scheme,
+    authority: norm_auth,
+    path: parts.path,
+    query: parts.query,
+    fragment: parts.fragment,
+  })
+}
+
+///|
+/// Strip a trailing empty fragment (`#`) from `uri` and apply RFC 3986 §6.2.2.1
+/// case normalization on scheme and authority host while leaving non-empty
+/// fragments, userinfo, path, and query intact.
 fn strip_empty_fragment(uri : String) -> String {
-  match split_uri_fragment(uri) {
+  let no_empty = match split_uri_fragment(uri) {
     (before, Some("")) => before
     _ => uri
   }
+  normalize_rfc3986_scheme_host(no_empty)
 }
 
 ///|
@@ -944,13 +1030,25 @@ fn is_map_subschema_keyword(key : String) -> Bool {
 
 ///|
 /// Return `true` iff `dialect_uri` identifies the default Draft 2020-12 metaschema
-/// (including `None` for bare resources that omit `$schema`, normalizing any
-/// trailing empty `#` fragment per Core §8.2.1).
+/// (including `None` for bare resources that omit `$schema`, normalizing scheme/host
+/// case per RFC 3986 §6.2.2.1, empty `#` fragments, and percent-encoded `#meta`
+/// anchors such as `#%6Deta` per Core §8.2.1 / RFC 3986 §2.3).
 fn is_default_draft2020_dialect(dialect_uri : String?) -> Bool {
   match dialect_uri {
-    Some(d) =>
-      strip_empty_fragment(d) == default_draft2020_metaschema_uri ||
-      d == "https://json-schema.org/draft/2020-12/schema#meta"
+    Some(d) => {
+      let (base, frag_opt) = split_uri_fragment(d)
+      if strip_empty_fragment(base) != default_draft2020_metaschema_uri {
+        return false
+      }
+      match frag_opt {
+        None | Some("") => true
+        Some(frag) =>
+          match percent_decode_utf8(frag) {
+            Ok(decoded) => decoded == "meta"
+            Err(_) => false
+          }
+      }
+    }
     None => true
   }
 }
@@ -983,13 +1081,22 @@ fn builtin_single_vocab_schema_flags(uri : String) -> (Bool, Bool, Bool)? {
 }
 
 ///|
-/// Resolve a `$schema` metaschema URI (including anchored URIs such as
-/// `https://x.test/meta#d`, percent-encoded `#%64`, built-in `#meta`, or JSON
-/// Pointer fragments `#/$defs/m`) to `(owner_resource, target_schema, is_builtin_root)`.
-fn SchemaRegistry::resolve_metaschema_target(
+let max_metaschema_resolve_depth : Int32 = 16
+
+///|
+/// Cycle-guarded internal metaschema target resolver (`resolve_metaschema_target`)
+/// that breaks self-referential or mutually cyclic JSON-Pointer `$schema` URIs
+/// cleanly without unbounded call-stack recursion.
+fn SchemaRegistry::resolve_metaschema_target_inner(
   self : SchemaRegistry,
   meta_uri : String,
+  visiting : Map[String, Bool],
+  depth : Int32,
 ) -> (SchemaResource, Json, Bool)? {
+  let norm_key = strip_empty_fragment(meta_uri)
+  if depth >= max_metaschema_resolve_depth || visiting.contains(norm_key) {
+    return None
+  }
   let (base_uri, frag_opt) = split_uri_fragment(meta_uri)
   let base_res = if base_uri.length() == 0 {
     self.root_res
@@ -1006,7 +1113,14 @@ fn SchemaRegistry::resolve_metaschema_target(
         Err(_) => None
         Ok(decoded) =>
           if decoded.has_prefix("/") {
-            match self.traverse_pointer_with_resources(base_res, decoded) {
+            visiting[norm_key] = true
+            let res_opt = match
+              self.traverse_pointer_with_resources_inner(
+                base_res,
+                decoded,
+                visiting,
+                depth + 1,
+              ) {
               Some((active_res, target_json, rel_ptr, _)) =>
                 Some(
                   (
@@ -1017,6 +1131,8 @@ fn SchemaRegistry::resolve_metaschema_target(
                 )
               None => None
             }
+            visiting.remove(norm_key)
+            res_opt
           } else {
             match base_res.dynamic_anchors.get(decoded) {
               Some((sub, ptr_node)) =>
@@ -1048,21 +1164,38 @@ fn SchemaRegistry::resolve_metaschema_target(
 }
 
 ///|
-/// Derive effective `(applicator, unevaluated, content)` schema-position flags
-/// for a registered metaschema resource directly from `self.resources` (including
-/// anchored or JSON-Pointer `$schema` URIs) so post-initialization traversals
-/// (`traverse_pointer_with_resources`, `preindex_enum_cache`) and fixed-point
-/// indexing can never diverge from `resolve_dialect_vocab_uri`.
-fn SchemaRegistry::lookup_vocab_flags(
+/// Resolve a `$schema` metaschema URI (including anchored URIs such as
+/// `https://x.test/meta#d`, percent-encoded `#%64`, built-in `#meta`, or JSON
+/// Pointer fragments `#/$defs/m`) to `(owner_resource, target_schema, is_builtin_root)`.
+fn SchemaRegistry::resolve_metaschema_target(
+  self : SchemaRegistry,
+  meta_uri : String,
+) -> (SchemaResource, Json, Bool)? {
+  self.resolve_metaschema_target_inner(meta_uri, Map([]), 0)
+}
+
+///|
+/// Cycle-guarded internal vocabulary-flag lookup used by both `lookup_vocab_flags`
+/// and `traverse_pointer_with_resources_inner`. On cycle re-entry (e.g., a
+/// self-referential `$schema: "https://x.test/s#/$defs/m"`), returns Core-only
+/// `(false, false, false)` so Core `$defs` pointer traversal still resolves
+/// deterministically without stack overflow.
+fn SchemaRegistry::lookup_vocab_flags_inner(
   self : SchemaRegistry,
   dialect_uri : String?,
+  visiting : Map[String, Bool],
+  depth : Int32,
 ) -> (Bool, Bool, Bool) {
   let meta_uri = match dialect_uri {
     Some(s) => s
     None => return (true, true, true)
   }
+  let norm_key = strip_empty_fragment(meta_uri)
+  if depth >= max_metaschema_resolve_depth || visiting.contains(norm_key) {
+    return (false, false, false)
+  }
   let (meta_res, meta_schema, is_builtin_root) = match
-    self.resolve_metaschema_target(meta_uri) {
+    self.resolve_metaschema_target_inner(meta_uri, visiting, depth) {
     Some(triple) => triple
     None => return (true, true, true)
   }
@@ -1077,6 +1210,19 @@ fn SchemaRegistry::lookup_vocab_flags(
         (true, true, true)
       }
   }
+}
+
+///|
+/// Derive effective `(applicator, unevaluated, content)` schema-position flags
+/// for a registered metaschema resource directly from `self.resources` (including
+/// anchored or JSON-Pointer `$schema` URIs) so post-initialization traversals
+/// (`traverse_pointer_with_resources`, `preindex_enum_cache`) and fixed-point
+/// indexing can never diverge from `resolve_dialect_vocab_uri`.
+fn SchemaRegistry::lookup_vocab_flags(
+  self : SchemaRegistry,
+  dialect_uri : String?,
+) -> (Bool, Bool, Bool) {
+  self.lookup_vocab_flags_inner(dialect_uri, Map([]), 0)
 }
 
 ///|
@@ -1976,13 +2122,15 @@ priv enum PointerSchemaState {
 }
 
 ///|
-/// Traverse a decoded JSON Pointer from `start_res`, updating the active
-/// `SchemaResource` whenever traversal enters an embedded `$id` subschema.
-/// Returns `(active_res, target_node, rel_ptr, in_schema_pos)`.
-fn SchemaRegistry::traverse_pointer_with_resources(
+/// Traverse a decoded JSON Pointer from `start_res` with cycle-guarded dialect
+/// flag lookup, updating the active `SchemaResource` whenever traversal enters
+/// an embedded `$id` subschema.
+fn SchemaRegistry::traverse_pointer_with_resources_inner(
   self : SchemaRegistry,
   start_res : SchemaResource,
   decoded_ptr : String,
+  visiting : Map[String, Bool],
+  depth : Int32,
 ) -> (SchemaResource, Json, String, Bool)? {
   if decoded_ptr.length() == 0 {
     return Some((start_res, start_res.schema, "", true))
@@ -2016,8 +2164,10 @@ fn SchemaRegistry::traverse_pointer_with_resources(
       _ => return None
     }
 
-    let (has_app, has_uneval, has_content) = self.lookup_vocab_flags(
+    let (has_app, has_uneval, has_content) = self.lookup_vocab_flags_inner(
       active_res.dialect_schema_uri,
+      visiting,
+      depth,
     )
     let next_state = match state {
       AtSchema =>
@@ -2075,6 +2225,18 @@ fn SchemaRegistry::traverse_pointer_with_resources(
 
   let in_schema_pos = state is PointerSchemaState::AtSchema
   Some((active_res, cur, rel_ptr, in_schema_pos))
+}
+
+///|
+/// Traverse a decoded JSON Pointer from `start_res`, updating the active
+/// `SchemaResource` whenever traversal enters an embedded `$id` subschema.
+/// Returns `(active_res, target_node, rel_ptr, in_schema_pos)`.
+fn SchemaRegistry::traverse_pointer_with_resources(
+  self : SchemaRegistry,
+  start_res : SchemaResource,
+  decoded_ptr : String,
+) -> (SchemaResource, Json, String, Bool)? {
+  self.traverse_pointer_with_resources_inner(start_res, decoded_ptr, Map([]), 0)
 }
 
 ///|

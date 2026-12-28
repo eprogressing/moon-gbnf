@@ -624,7 +624,9 @@ fn EcmaParser::read_unicode_prop(
 }
 
 ///|
-/// Parse group identifier name up to `'>'`.
+/// Parse ECMA-262 `RegExpIdentifierName` up to `'>'` (enforcing `ID_Start` / `$`
+/// / `_` on the first scalar, `ID_Continue` / `$` / ZWNJ / ZWJ on subsequent
+/// scalars, and `\uXXXX` / `\u{...}` Unicode escape sequences).
 fn EcmaParser::read_group_name(self : EcmaParser) -> Result[String, String] {
   let buf = StringBuilder()
   let mut first = true
@@ -636,25 +638,36 @@ fn EcmaParser::read_group_name(self : EcmaParser) -> Result[String, String] {
         break
       }
       Some(c) => {
-        let cp = c.to_int()
-        let ok = if first {
-          (c >= 'a' && c <= 'z') ||
-          (c >= 'A' && c <= 'Z') ||
-          c == '_' ||
-          c == '$' ||
-          cp >= 0x80
+        let cp = if c == '\\' {
+          match self.advance() {
+            Some('u') =>
+              match self.read_unicode_escape() {
+                Ok(u) =>
+                  if u >= 0xD800 && u <= 0xDFFF {
+                    return Err("lone surrogate in group name")
+                  } else {
+                    u
+                  }
+                Err(e) => return Err(e)
+              }
+            _ => return Err("invalid escape in group name")
+          }
         } else {
-          (c >= 'a' && c <= 'z') ||
-          (c >= 'A' && c <= 'Z') ||
-          (c >= '0' && c <= '9') ||
-          c == '_' ||
-          c == '$' ||
-          cp >= 0x80
+          c.to_int()
+        }
+        let ok = if first {
+          cp == 0x24 || cp == 0x5F || ecma_match_unicode_prop(IdStart, cp)
+        } else {
+          cp == 0x24 ||
+          cp == 0x5F ||
+          cp == 0x200C ||
+          cp == 0x200D ||
+          ecma_match_unicode_prop(IdContinue, cp)
         }
         if !ok {
           return Err("invalid character in group name")
         }
-        buf.write_char(c)
+        buf.write_char(Int32::unsafe_to_char(cp))
         first = false
       }
       None => break
