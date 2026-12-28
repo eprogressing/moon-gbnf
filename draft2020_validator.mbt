@@ -1078,7 +1078,16 @@ fn Draft202012Validator::eval_schema_object(
   // 1. Core reference keywords: `$ref` and `$dynamicRef`
   // ---------------------------------------------------------------------------
   match obj.get("$ref") {
-    Some(String(ref_str)) =>
+    Some(String(ref_str)) => {
+      match self.registry.dialect_collided_ref_uri(active_res, ref_str) {
+        Some(ambig_uri) =>
+          return Err(
+            Draft202012Error::InvalidSchema(
+              "ambiguous schema resource URI '\{ambig_uri}' registered under conflicting $schema dialects",
+            ),
+          )
+        None => ()
+      }
       match self.registry.resolve_ref_from_checked(active_res, ref_str) {
         None =>
           return Err(
@@ -1131,11 +1140,21 @@ fn Draft202012Validator::eval_schema_object(
           }
         }
       }
+    }
     _ => ()
   }
 
   match obj.get("$dynamicRef") {
-    Some(String(ref_str)) =>
+    Some(String(ref_str)) => {
+      match self.registry.dialect_collided_ref_uri(active_res, ref_str) {
+        Some(ambig_uri) =>
+          return Err(
+            Draft202012Error::InvalidSchema(
+              "ambiguous schema resource URI '\{ambig_uri}' registered under conflicting $schema dialects",
+            ),
+          )
+        None => ()
+      }
       match self.registry.resolve_ref_from_checked(active_res, ref_str) {
         None =>
           return Err(
@@ -1220,6 +1239,7 @@ fn Draft202012Validator::eval_schema_object(
           }
         }
       }
+    }
     _ => ()
   }
 

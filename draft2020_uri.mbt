@@ -882,6 +882,7 @@ fn SchemaResource::lookup_embedded(
 priv struct SchemaRegistry {
   resources : Map[String, SchemaResource]
   collided_uris : Map[String, Bool]
+  dialect_collided_uris : Map[String, Bool]
   root_uri : String
   root_res : SchemaResource
 }
@@ -954,15 +955,83 @@ fn is_map_subschema_keyword_for_dialect(
 }
 
 ///|
+fn record_alias_key(
+  aliases_by_canonical : Map[String, Array[String]],
+  canonical_uri : String,
+  alias_key : String,
+) -> Unit {
+  match aliases_by_canonical.get(canonical_uri) {
+    Some(arr) => arr.push(alias_key)
+    None => aliases_by_canonical[canonical_uri] = [alias_key]
+  }
+}
+
+///|
+fn record_embedded_slot(
+  embedded_slots_by_canonical : Map[String, Array[EmbeddedTrieNode]],
+  canonical_uri : String,
+  slot : EmbeddedTrieNode,
+) -> Unit {
+  match embedded_slots_by_canonical.get(canonical_uri) {
+    Some(arr) => arr.push(slot)
+    None => embedded_slots_by_canonical[canonical_uri] = [slot]
+  }
+}
+
+///|
+fn rebind_bare_aliases_and_slots(
+  resources : Map[String, SchemaResource],
+  aliases_by_canonical : Map[String, Array[String]],
+  embedded_slots_by_canonical : Map[String, Array[EmbeddedTrieNode]],
+  uri : String,
+  candidate : SchemaResource,
+) -> Unit {
+  match aliases_by_canonical.get(uri) {
+    Some(keys) => {
+      for k in keys {
+        match resources.get(k) {
+          Some(r) if r.canonical_uri == uri &&
+            r.dialect_schema_uri is None &&
+            json_deep_equal(r.schema, candidate.schema) =>
+            resources[k] = candidate
+          _ => ()
+        }
+      }
+      aliases_by_canonical.remove(uri)
+    }
+    None => ()
+  }
+  match embedded_slots_by_canonical.get(uri) {
+    Some(slots) => {
+      for slot in slots {
+        match slot.resource {
+          Some(r) if r.canonical_uri == uri &&
+            r.dialect_schema_uri is None &&
+            json_deep_equal(r.schema, candidate.schema) =>
+            slot.resource = Some(candidate)
+          _ => ()
+        }
+      }
+      embedded_slots_by_canonical.remove(uri)
+    }
+    None => ()
+  }
+}
+
+///|
 /// Register a `SchemaResource` into `resources[uri]` while keeping resource identity
-/// and effective dialect 100% consistent across canonical URIs and all preloaded
-/// retrieval-URI aliases, without ever mutating any `SchemaResource` in place.
+/// and effective dialect 100% consistent across canonical URIs, retrieval-URI aliases,
+/// and embedded trie slots in O(1) amortized time (via reverse indices, zero full-registry scans),
+/// without ever mutating any `SchemaResource` in place.
 ///
 /// Returns `(effective_resource, reused_identical)` where `reused_identical` is `true`
 /// iff an existing byte-identical resource was retained in place of `candidate`.
 fn register_resource_uri(
   resources : Map[String, SchemaResource],
   collided_uris : Map[String, Bool],
+  dialect_collided_uris : Map[String, Bool],
+  aliases_by_canonical : Map[String, Array[String]],
+  embedded_slots_by_canonical : Map[String, Array[EmbeddedTrieNode]],
   uri : String,
   candidate : SchemaResource,
   prefer_override : Bool,
@@ -975,6 +1044,11 @@ fn register_resource_uri(
     Some(existing) =>
       if !json_deep_equal(existing.schema, candidate.schema) {
         collided_uris[uri] = true
+        match (existing.dialect_schema_uri, candidate.dialect_schema_uri) {
+          (Some(d1), Some(d2)) if strip_empty_fragment(d1) !=
+            strip_empty_fragment(d2) => dialect_collided_uris[uri] = true
+          _ => ()
+        }
         if prefer_override {
           resources[uri] = candidate
           (candidate, false)
@@ -984,30 +1058,34 @@ fn register_resource_uri(
       } else {
         match (existing.dialect_schema_uri, candidate.dialect_schema_uri) {
           (None, Some(_)) => {
-            // Rebind `uri` AND every retrieval-URI alias currently pointing to any
-            // bare (`None`-dialect) byte-identical resource with `canonical_uri == uri`
-            // directly to `candidate`, so all aliases share `candidate`'s effective
-            // dialect, `embedded_trie`, `anchors`, and `dynamic_anchors`.
+            // Rebind `uri`, all bare retrieval-URI aliases, and all bare embedded trie
+            // slots for `uri` directly to `candidate` in O(aliases + slots) time.
             resources[uri] = candidate
-            let alias_keys : Array[String] = []
-            resources.each(fn(k, r) {
-              if r.canonical_uri == uri &&
-                r.dialect_schema_uri is None &&
-                json_deep_equal(r.schema, candidate.schema) {
-                alias_keys.push(k)
-              }
-            })
-            for k in alias_keys {
-              resources[k] = candidate
-            }
+            rebind_bare_aliases_and_slots(
+              resources, aliases_by_canonical, embedded_slots_by_canonical, uri,
+              candidate,
+            )
             (candidate, false)
           }
-          (Some(_), None) => (existing, true)
+          (Some(d1), None) =>
+            if prefer_override && !is_default_draft2020_dialect(Some(d1)) {
+              // Top-level root document omits `$schema` (implicit Draft 2020-12 default),
+              // conflicting with an explicit non-default dialect on the same canonical URI.
+              collided_uris[uri] = true
+              dialect_collided_uris[uri] = true
+              resources[uri] = candidate
+              (candidate, false)
+            } else {
+              (existing, true)
+            }
           (Some(d1), Some(d2)) =>
             if strip_empty_fragment(d1) != strip_empty_fragment(d2) {
               // Conflicting explicit dialects: never mutate `existing` in place so
-              // remote embedded subtrees keep their own declared/inherited dialect.
+              // remote embedded subtrees keep their own declared/inherited dialect,
+              // and record `dialect_collided_uris[uri]` so ambiguous canonical `$ref: uri`
+              // fails closed rather than silently splitting evaluation.
               collided_uris[uri] = true
+              dialect_collided_uris[uri] = true
               if prefer_override {
                 resources[uri] = candidate
                 (candidate, false)
@@ -1023,6 +1101,10 @@ fn register_resource_uri(
           (None, None) =>
             if prefer_override {
               resources[uri] = candidate
+              rebind_bare_aliases_and_slots(
+                resources, aliases_by_canonical, embedded_slots_by_canonical, uri,
+                candidate,
+              )
               (candidate, false)
             } else {
               (existing, true)
@@ -1042,6 +1124,9 @@ fn register_resource_uri(
 fn index_subschema(
   resources : Map[String, SchemaResource],
   collided_uris : Map[String, Bool],
+  dialect_collided_uris : Map[String, Bool],
+  aliases_by_canonical : Map[String, Array[String]],
+  embedded_slots_by_canonical : Map[String, Array[EmbeddedTrieNode]],
   initial_res : SchemaResource,
   initial_node : Json,
   initial_ptr : PtrNode,
@@ -1089,14 +1174,29 @@ fn index_subschema(
             anchors: Map([]),
             dynamic_anchors: Map([]),
           }
+          let (winner, reused_identical) = register_resource_uri(
+            resources, collided_uris, dialect_collided_uris, aliases_by_canonical,
+            embedded_slots_by_canonical, new_uri, new_res, false,
+          )
           let trie_slot = ensure_embedded_trie_node(
             current_res.embedded_trie,
             pointer_node,
           )
+          if reused_identical {
+            trie_slot.resource = Some(winner)
+            if winner.dialect_schema_uri is None {
+              record_embedded_slot(
+                embedded_slots_by_canonical, new_uri, trie_slot,
+              )
+            }
+            continue
+          }
           trie_slot.resource = Some(new_res)
-          let _ = register_resource_uri(
-            resources, collided_uris, new_uri, new_res, false,
-          )
+          if new_res.dialect_schema_uri is None {
+            record_embedded_slot(
+              embedded_slots_by_canonical, new_uri, trie_slot,
+            )
+          }
           (new_res, PtrNode::PtrRoot)
         }
         _ => (current_res, pointer_node)
@@ -1172,6 +1272,9 @@ fn index_subschema(
 fn index_document(
   resources : Map[String, SchemaResource],
   collided_uris : Map[String, Bool],
+  dialect_collided_uris : Map[String, Bool],
+  aliases_by_canonical : Map[String, Array[String]],
+  embedded_slots_by_canonical : Map[String, Array[EmbeddedTrieNode]],
   doc : Json,
   initial_base : String,
   prefer_override~ : Bool = false,
@@ -1203,19 +1306,34 @@ fn index_document(
     dynamic_anchors: Map([]),
   }
   let (winner, reused_identical) = register_resource_uri(
-    resources, collided_uris, canonical_uri, res, prefer_override,
+    resources, collided_uris, dialect_collided_uris, aliases_by_canonical, embedded_slots_by_canonical,
+    canonical_uri, res, prefer_override,
   )
   let bound_res = if reused_identical { winner } else { res }
   if base_norm.length() > 0 && base_norm != canonical_uri {
     let _ = register_resource_uri(
-      resources, collided_uris, base_norm, bound_res, false,
+      resources, collided_uris, dialect_collided_uris, aliases_by_canonical, embedded_slots_by_canonical,
+      base_norm, bound_res, false,
     )
+    if bound_res.dialect_schema_uri is None {
+      record_alias_key(aliases_by_canonical, canonical_uri, base_norm)
+    }
   }
   if reused_identical {
     return Ok((canonical_uri, bound_res))
   }
   match
-    index_subschema(resources, collided_uris, res, doc, PtrNode::PtrRoot, true) {
+    index_subschema(
+      resources,
+      collided_uris,
+      dialect_collided_uris,
+      aliases_by_canonical,
+      embedded_slots_by_canonical,
+      res,
+      doc,
+      PtrNode::PtrRoot,
+      true,
+    ) {
     Ok(_) => Ok((canonical_uri, res))
     Err(msg) => Err(msg)
   }
@@ -1232,6 +1350,9 @@ fn SchemaRegistry::new(
 ) -> Result[SchemaRegistry, String] {
   let resources : Map[String, SchemaResource] = Map([])
   let collided_uris : Map[String, Bool] = Map([])
+  let dialect_collided_uris : Map[String, Bool] = Map([])
+  let aliases_by_canonical : Map[String, Array[String]] = Map([])
+  let embedded_slots_by_canonical : Map[String, Array[EmbeddedTrieNode]] = Map([])
 
   // 1. Pre-load official Draft 2020-12 standard metaschemas offline.
   let metas = builtin_draft2020_12_metaschemas()
@@ -1239,7 +1360,10 @@ fn SchemaRegistry::new(
     let parsed : Json? = Some(@json.parse(json_str)) catch { _ => None }
     match parsed {
       Some(doc) => {
-        let _ = index_document(resources, collided_uris, doc, uri)
+        let _ = index_document(
+          resources, collided_uris, dialect_collided_uris, aliases_by_canonical,
+          embedded_slots_by_canonical, doc, uri,
+        )
       }
       None => ()
     }
@@ -1248,15 +1372,19 @@ fn SchemaRegistry::new(
   // 2. Index caller-supplied remote schemas in deterministic sorted URI order
   //    before `root_schema` so explicit remotes take precedence over conflicting
   //    unused embedded `$id`s inside `root_schema`, while `register_resource_uri`
-  //    upgrades any byte-identical preloaded remote (and its retrieval aliases)
-  //    to the enclosing resource's inherited `$schema` dialect during step 3.
+  //    rebinds bare byte-identical remotes, aliases, and embedded slots in O(1)
+  //    amortized time when an explicit inherited `$schema` dialect arrives.
   let remote_uris : Array[String] = []
   remotes.each(fn(uri, _) { remote_uris.push(uri) })
   remote_uris.sort()
   for uri in remote_uris {
     match remotes.get(uri) {
       Some(doc) =>
-        match index_document(resources, collided_uris, doc, uri) {
+        match
+          index_document(
+            resources, collided_uris, dialect_collided_uris, aliases_by_canonical,
+            embedded_slots_by_canonical, doc, uri,
+          ) {
           Ok(_) => ()
           Err(msg) => return Err(msg)
         }
@@ -1265,11 +1393,14 @@ fn SchemaRegistry::new(
   }
 
   // 3. Index the root schema itself (preserving root resource identity and
-  //    propagating inherited dialects onto byte-identical embedded `$id` resources).
+  //    rebind-upgrading bare byte-identical embedded `$id` resources).
   let (root_uri, root_res) = match
     index_document(
       resources,
       collided_uris,
+      dialect_collided_uris,
+      aliases_by_canonical,
+      embedded_slots_by_canonical,
       root_schema,
       "",
       prefer_override=true,
@@ -1277,7 +1408,7 @@ fn SchemaRegistry::new(
     Ok(pair) => pair
     Err(msg) => return Err(msg)
   }
-  Ok({ resources, collided_uris, root_uri, root_res, })
+  Ok({ resources, collided_uris, dialect_collided_uris, root_uri, root_res, })
 }
 
 ///|
@@ -1397,9 +1528,34 @@ fn SchemaRegistry::traverse_pointer_with_resources(
 }
 
 ///|
+/// Return `Some(target_doc_uri)` iff `ref_str` resolves to an external canonical
+/// URI registered under genuinely conflicting explicit `$schema` dialects.
+fn SchemaRegistry::dialect_collided_ref_uri(
+  self : SchemaRegistry,
+  from_res : SchemaResource,
+  ref_str : String,
+) -> String? {
+  if ref_str.has_prefix("#") {
+    return None
+  }
+  let full = resolve_uri_ref(from_res.canonical_uri, ref_str)
+  let (target_doc_uri, _) = split_uri_fragment(full)
+  let norm = strip_empty_fragment(target_doc_uri)
+  if norm == from_res.canonical_uri {
+    return None
+  }
+  if self.dialect_collided_uris.contains(norm) {
+    Some(norm)
+  } else {
+    None
+  }
+}
+
+///|
 /// Resolve a `$ref` or `$dynamicRef` URI reference `ref_str` from an active
 /// `SchemaResource`, preserving same-resource `#...` fragment resolution even
-/// when two embedded subschemas declare the same `$id`.
+/// when two embedded subschemas declare the same `$id`, and refusing ambiguous
+/// canonical URIs registered under conflicting explicit `$schema` dialects.
 fn SchemaRegistry::resolve_ref_from_checked(
   self : SchemaRegistry,
   from_res : SchemaResource,
@@ -1407,11 +1563,13 @@ fn SchemaRegistry::resolve_ref_from_checked(
 ) -> (SchemaResource, Json, String, Bool, Bool)? {
   let full = resolve_uri_ref(from_res.canonical_uri, ref_str)
   let (target_doc_uri, frag_opt) = split_uri_fragment(full)
+  let norm_doc_uri = strip_empty_fragment(target_doc_uri)
   // Same-resource fragment reference (`#...` or matching canonical URI): resolve
   // directly against `from_res` so embedded resources never lose their own `$defs`.
-  let res = if ref_str.has_prefix("#") ||
-    strip_empty_fragment(target_doc_uri) == from_res.canonical_uri {
+  let res = if ref_str.has_prefix("#") || norm_doc_uri == from_res.canonical_uri {
     from_res
+  } else if self.dialect_collided_uris.contains(norm_doc_uri) {
+    return None
   } else {
     match self.resources.get(target_doc_uri) {
       Some(r) => r

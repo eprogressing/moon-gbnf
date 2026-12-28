@@ -1238,17 +1238,38 @@ async function runSuiteA(bridge) {
   assert.ok(performance.now() - tR15Warm0 < 2000);
 
   const r15EmbFan =
-    '{"items":'.repeat(512) +
+    '{"items":'.repeat(1024) +
     '{"anyOf":[' +
-    Array.from({ length: 512 }, (_, i) => `{"$id":"https://x.test/id${i}"}`).join(",") +
+    Array.from({ length: 1024 }, (_, i) => `{"$id":"https://x.test/id${i}"}`).join(",") +
     "]}" +
-    "}".repeat(512);
+    "}".repeat(1024);
   const tR15Emb0 = performance.now();
   assert.equal(
     JSON.parse(bridge.validate_draft2020_playground(r15EmbFan, "[]", false)).valid,
     true,
   );
   assert.ok(performance.now() - tR15Emb0 < 2000);
+
+  // Regression R16/R17: percent-encoded #%2F strict format routing & embedded $id guard in Playground
+  const r16PctIp = JSON.stringify({
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    components: { schemas: { Ip: { type: "string", format: "ipv4" } } },
+    $ref: "#%2Fcomponents%2Fschemas%2FIp",
+  });
+  const r16PctStepBad = JSON.parse(
+    bridge.step_decode_playground(r16PctIp, "schema_canonical", '"bad"', '["<eos>"]'),
+  );
+  assert.equal(r16PctStepBad.ok, true);
+  assert.equal(
+    JSON.parse(bridge.step_decode_playground(r16PctIp, "schema_strict_format", '"bad"', '["<eos>"]'))
+      .is_complete,
+    false,
+  );
+  assert.equal(
+    JSON.parse(bridge.step_decode_playground(r16PctIp, "schema_strict_format", '"127.0.0.1"', '["<eos>"]'))
+      .is_complete,
+    true,
+  );
 
   const r15AltCap = JSON.stringify({
     type: "string",

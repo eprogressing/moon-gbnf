@@ -3118,3 +3118,165 @@ test "adversarial R16: #%2F routing, 70x65x63/64 feasibility, ...schema# & alias
   let v_fan1024 = @moon-gbnf.Draft202012Validator::new(s_fan1024).unwrap()
   assert_true(v_fan1024.is_valid("[]"))
 }
+
+///|
+test "adversarial R17: embedded-slot dialect consistency, conflicting-dialect fail-closed, bare root isolation, secondary 29x2x2048 corridor, linear multi-upgrade & 19 encoded $ref single-pass" {
+  // 1. R17-P0-01 (bare root): remote parent with no-validation dialect embeds child $id: U;
+  //    bare root embeds identical child at oneOf[0] and $refs U at oneOf[1] -> both agree!
+  let meta_noval =
+    #|{"$id":"https://x.test/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true}}
+  let child_str = "{\"$id\":\"https://x.test/child\",\"type\":\"string\"}"
+  let parent_noval = "{\"$id\":\"https://x.test/parent\",\"$schema\":\"https://x.test/meta\",\"$defs\":{\"c\":" +
+    child_str +
+    "}}"
+  let rems_p : Map[String, String] = Map([
+    ("https://x.test/meta", meta_noval),
+    ("https://x.test/parent", parent_noval),
+  ])
+  let bare_root = "{\"$id\":\"https://x.test/root\",\"oneOf\":[" +
+    child_str +
+    ",{\"$ref\":\"https://x.test/child\"}]}"
+  let v_bare = @moon-gbnf.Draft202012Validator::new(bare_root, remotes=rems_p).unwrap()
+  assert_false(v_bare.is_valid("false"))
+  assert_false(v_bare.is_valid("123"))
+  assert_false(v_bare.is_valid("\"ok\""))
+  let d_bare = @moon-gbnf.SchemaDecoder::new(bare_root, remotes=rems_p).unwrap()
+  assert_false(d_bare.matches("false"))
+  assert_false(d_bare.matches("123"))
+  assert_false(d_bare.matches("\"ok\""))
+
+  // 2. R17-P0-01 (explicit conflicting dialects on canonical URI U):
+  //    referencing ambiguous canonical URI U fails closed with InvalidSchema & blocks EOS.
+  let expl_root = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$id\":\"https://x.test/root\",\"oneOf\":[" +
+    child_str +
+    ",{\"$ref\":\"https://x.test/child\"}]}"
+  let v_expl = @moon-gbnf.Draft202012Validator::new(expl_root, remotes=rems_p).unwrap()
+  assert_true(
+    v_expl.validate("false")
+    is Err(@moon-gbnf.Draft202012Error::InvalidSchema(_)),
+  )
+  let d_expl = @moon-gbnf.SchemaDecoder::new(expl_root, remotes=rems_p).unwrap()
+  assert_false(d_expl.matches("false"))
+  assert_false(d_expl.matches("123"))
+
+  // 3. R17-P2-01 (Gemini): bare top-level root omitting `$schema` must not inherit
+  //    a conflicting non-default dialect from an unrelated remote sharing `$id`.
+  let v_top_bare = @moon-gbnf.Draft202012Validator::new(
+    child_str,
+    remotes=rems_p,
+  ).unwrap()
+  assert_false(v_top_bare.is_valid("123"))
+  assert_true(v_top_bare.is_valid("\"ok\""))
+
+  // 4. R17-P1-01: secondary shared-prefix corridor (29-char key × 2 × 2048 + 3 competing 'a' branches)
+  //    rejects statically in Layer 1, while 29 × 2 × 2000 + 3 'a' compiles and accepts.
+  let build_sec = fn(len : Int32, width : Int32) -> String {
+    let kb = StringBuilder()
+    for _i = 0; _i < len; _i = _i + 1 {
+      kb.write_char('x')
+    }
+    let key = kb.to_string()
+    let b = StringBuilder()
+    b.write_string("{\"anyOf\":[")
+    for i = 0; i < 2; i = i + 1 {
+      if i > 0 {
+        b.write_char(',')
+      }
+      b.write_string(
+        "{\"type\":\"object\",\"properties\":{\"" + key + "\":{\"enum\":[",
+      )
+      for k = 0; k < width; k = k + 1 {
+        if k > 0 {
+          b.write_char(',')
+        }
+        b.write_string((i * width + k).to_string())
+      }
+      b.write_string(
+        "]}},\"required\":[\"" + key + "\"],\"additionalProperties\":false}",
+      )
+    }
+    for i = 0; i < 3; i = i + 1 {
+      b.write_string(
+        ",{\"type\":\"object\",\"properties\":{\"a\":{\"enum\":[" +
+        i.to_string() +
+        "]}},\"required\":[\"a\"],\"additionalProperties\":false}",
+      )
+    }
+    b.write_string("]}")
+    b.to_string()
+  }
+  assert_true(
+    @moon-gbnf.compile_json_schema(build_sec(29, 2048))
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  assert_true(
+    @moon-gbnf.compile_json_schema(build_sec(28, 2048))
+    is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+  )
+  let cg_sec_ok = @moon-gbnf.compile_json_schema(build_sec(29, 2000)).unwrap()
+  let st_sec_ok = @moon-gbnf.GrammarState::new(cg_sec_ok)
+  let k29 = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  assert_true(st_sec_ok.accept_str("{\"" + k29 + "\":0}"))
+  assert_true(st_sec_ok.is_complete())
+  assert_false(st_sec_ok.stack_limit_exceeded())
+
+  // 5. R17-P1-02: 1024 shared bare-to-explicit embedded `$id`s upgrade in O(N) via reverse index
+  let defs_1024 = StringBuilder()
+  defs_1024.write_char('{')
+  for i = 0; i < 1024; i = i + 1 {
+    if i > 0 {
+      defs_1024.write_char(',')
+    }
+    defs_1024.write_string(
+      "\"c" +
+      i.to_string() +
+      "\":{\"$id\":\"https://x.test/u" +
+      i.to_string() +
+      "\"}",
+    )
+  }
+  defs_1024.write_char('}')
+  let defs_str = defs_1024.to_string()
+  let rem_1024 = "{\"$id\":\"https://x.test/p\",\"$defs\":" + defs_str + "}"
+  let root_1024 = "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$id\":\"https://x.test/r\",\"$defs\":" +
+    defs_str +
+    "}"
+  let v_1024 = @moon-gbnf.Draft202012Validator::new(
+    root_1024,
+    remotes=Map([("https://x.test/p", rem_1024)]),
+  ).unwrap()
+  assert_true(v_1024.is_valid("1"))
+
+  // 6. R17-P2-01 (Codex): 19 distinct percent-encoded spellings of `#/$defs/target`
+  //    (with 250 `$defs`) compile in true single-pass O(N) without step-budget exhaustion.
+  let target_defs = StringBuilder()
+  target_defs.write_string("{\"type\":\"string\",\"$defs\":{")
+  for i = 0; i < 250; i = i + 1 {
+    if i > 0 {
+      target_defs.write_char(',')
+    }
+    target_defs.write_string("\"t" + i.to_string() + "\":{}")
+  }
+  target_defs.write_string("}}")
+  let enc_refs = [
+    "#/$defs/target", "#/$defs/%74arget", "#/$defs/t%61rget", "#/$defs/ta%72get",
+    "#/$defs/tar%67et", "#/$defs/targ%65t", "#/$defs/targe%74", "#/$defs/%74%61rget",
+    "#/$defs/%74a%72get", "#/$defs/%74ar%67et", "#/$defs/%74arg%65t", "#/$defs/%74arge%74",
+    "#/$defs/t%61%72get", "#/$defs/t%61r%67et", "#/$defs/t%61rg%65t", "#/$defs/t%61rge%74",
+    "#/%24defs/target", "#%2F$defs/target", "#%2F%24defs%2Ftarget",
+  ]
+  let enc_schema = StringBuilder()
+  enc_schema.write_string(
+    "{\"$defs\":{\"target\":" + target_defs.to_string() + "},\"allOf\":[",
+  )
+  for i = 0; i < enc_refs.length(); i = i + 1 {
+    if i > 0 {
+      enc_schema.write_char(',')
+    }
+    enc_schema.write_string("{\"$ref\":\"" + enc_refs[i] + "\"}")
+  }
+  enc_schema.write_string("]}")
+  let cg_enc = @moon-gbnf.compile_json_schema(enc_schema.to_string()).unwrap()
+  assert_true(cg_enc.matches("\"ok\""))
+  assert_false(cg_enc.matches("123"))
+}

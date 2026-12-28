@@ -907,10 +907,9 @@ fn SchemaDecoder::resolve_must_hold(
         return self.last_mh_schemas
       }
       // Fast O(1)-hash incremental continuation when extending `last_mh_path` by 1 segment
-      // (the dominant path during deep JSON descent, eliminating O(D^2*L) re-hashing).
-      if prev_len == plen - 1 &&
-        self.last_mh_trie_id >= 0 &&
-        self.last_mh_trie_id < self.mh_trie.length() {
+      // (both within the <=512 trie cap AND beyond depth 512 where `last_mh_trie_id == -1`,
+      // eliminating redundant root-to-leaf trie walks at deep nesting levels).
+      if prev_len == plen - 1 {
         let mut is_pref = true
         for i = 0; i < prev_len; i = i + 1 {
           if prev[i] != path[i] {
@@ -920,33 +919,41 @@ fn SchemaDecoder::resolve_must_hold(
         }
         if is_pref {
           matched_last_prefix = true
-          match self.mh_trie_step(self.last_mh_trie_id, path[plen - 1]) {
-            Some(child_id) =>
-              match self.mh_trie[child_id].cached {
-                Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
-                  max_layer2_prune_steps => {
-                  prune_steps.val += cached_cost
-                  if allow_cache_write {
-                    self.last_mh_path = Some(path)
-                    self.last_mh_schemas = cached
-                    self.last_mh_cost = cached_cost
-                    self.last_mh_trie_id = child_id
+          if self.last_mh_trie_id >= 0 &&
+            self.last_mh_trie_id < self.mh_trie.length() {
+            match self.mh_trie_step(self.last_mh_trie_id, path[plen - 1]) {
+              Some(child_id) =>
+                match self.mh_trie[child_id].cached {
+                  Some((cached, cached_cost)) if prune_steps.val + cached_cost <=
+                    max_layer2_prune_steps => {
+                    prune_steps.val += cached_cost
+                    if allow_cache_write {
+                      self.last_mh_path = Some(path)
+                      self.last_mh_schemas = cached
+                      self.last_mh_cost = cached_cost
+                      self.last_mh_trie_id = child_id
+                    }
+                    return cached
                   }
-                  return cached
+                  _ => {
+                    current = self.last_mh_schemas
+                    start_idx = prev_len
+                    total_cost = self.last_mh_cost
+                    write_trie_id = self.last_mh_trie_id
+                  }
                 }
-                _ => {
-                  current = self.last_mh_schemas
-                  start_idx = prev_len
-                  total_cost = self.last_mh_cost
-                  write_trie_id = self.last_mh_trie_id
-                }
+              None => {
+                current = self.last_mh_schemas
+                start_idx = prev_len
+                total_cost = self.last_mh_cost
+                write_trie_id = self.last_mh_trie_id
               }
-            None => {
-              current = self.last_mh_schemas
-              start_idx = prev_len
-              total_cost = self.last_mh_cost
-              write_trie_id = self.last_mh_trie_id
             }
+          } else {
+            current = self.last_mh_schemas
+            start_idx = prev_len
+            total_cost = self.last_mh_cost
+            write_trie_id = -1
           }
         }
       }

@@ -905,75 +905,88 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
   can_exceed_cap~ : Bool = false,
 ) -> Bool {
   let max_global_steps : Int32 = 32_768
-  // Pass A: Deep greedy trace along the #1 highest-overlap non-whitespace literal.
+  // Reusable deep greedy corridor trace along the #1 highest-overlap literal.
   // Allow narrow lockstep corridors (`g_stacks.length() <= 16`) up to 2,048 characters,
   // and wide frontiers up to 256 steps. If exploration hits a step horizon while STILL
   // on an unresolved multi-stack shared prefix (`g_stacks.length() >= 2`) inside a rule
   // whose combined reachable branch fanout exceeds `safe_cap`, fail closed (`return true`).
-  let greedy_visited : Map[Int32, Bool] = Map([])
-  greedy_visited[hash_stack_list(start_stacks)] = true
-  let mut g_stacks = start_stacks
-  let mut wide_steps : Int32 = 0
-  let max_lockstep_depth : Int32 = 2048
-  let max_wide_depth : Int32 = 256
-  let mut resolved_naturally = false
-  for d = 0
-      d < max_lockstep_depth &&
-     wide_steps < max_wide_depth &&
-     global_steps.val < max_global_steps
-      d = d + 1 {
-    if g_stacks.length() > 16 {
-      wide_steps += 1
-    }
-    let mut cands = top_overlapping_codepoints(self, g_stacks, 1)
-    if cands.length() == 0 {
-      cands = top_overlapping_codepoints(self, g_stacks, 1, min_overlap=1)
-    }
-    if cands.length() == 0 {
-      resolved_naturally = true
-      break
-    }
-    global_steps.val += 1
-    let next_stacks = step_stacks_with(self, g_stacks, cands[0], scratch)
-    if scratch.overflowed || next_stacks.length() > safe_cap {
-      return true
-    }
-    // High-arity (>256) enum/literal rules that strictly shrink on step 1 need no deeper walk.
-    if high_arity_start && d == 0 && next_stacks.length() <= g_stacks.length() {
-      return false
-    }
-    let mut non_empty : Int32 = 0
-    for st in next_stacks {
-      if st.length() > 0 {
-        non_empty += 1
+  let run_greedy = fn(
+    seed : Array[Array[StackFrame]],
+    is_root_start : Bool,
+  ) -> Bool {
+    let greedy_visited : Map[Int32, Bool] = Map([])
+    greedy_visited[hash_stack_list(seed)] = true
+    let mut g_stacks = seed
+    let mut wide_steps : Int32 = 0
+    let max_lockstep_depth : Int32 = 2048
+    let max_wide_depth : Int32 = 256
+    let mut resolved_naturally = false
+    for d = 0
+        d < max_lockstep_depth &&
+       wide_steps < max_wide_depth &&
+       global_steps.val < max_global_steps
+        d = d + 1 {
+      if g_stacks.length() > 16 {
+        wide_steps += 1
       }
+      let mut cands = top_overlapping_codepoints(self, g_stacks, 1)
+      if cands.length() == 0 {
+        cands = top_overlapping_codepoints(self, g_stacks, 1, min_overlap=1)
+      }
+      if cands.length() == 0 {
+        resolved_naturally = true
+        break
+      }
+      global_steps.val += 1
+      let next_stacks = step_stacks_with(self, g_stacks, cands[0], scratch)
+      if scratch.overflowed || next_stacks.length() > safe_cap {
+        return true
+      }
+      // High-arity (>256) enum/literal rules that strictly shrink on step 1 need no deeper walk.
+      if high_arity_start &&
+        is_root_start &&
+        d == 0 &&
+        next_stacks.length() <= g_stacks.length() {
+        return false
+      }
+      let mut non_empty : Int32 = 0
+      for st in next_stacks {
+        if st.length() > 0 {
+          non_empty += 1
+        }
+      }
+      if non_empty == 0 {
+        resolved_naturally = true
+        break
+      }
+      if !can_exceed_cap &&
+        next_stacks.length() > 64 &&
+        wide_steps >= 72 &&
+        next_stacks.length() <= g_stacks.length() {
+        resolved_naturally = true
+        break
+      }
+      let h = hash_stack_list(next_stacks)
+      if greedy_visited.contains(h) {
+        resolved_naturally = true
+        break
+      }
+      greedy_visited[h] = true
+      g_stacks = next_stacks
     }
-    if non_empty == 0 {
-      resolved_naturally = true
-      break
-    }
-    if !can_exceed_cap &&
-      next_stacks.length() > 64 &&
-      wide_steps >= 72 &&
-      next_stacks.length() <= g_stacks.length() {
-      resolved_naturally = true
-      break
-    }
-    let h = hash_stack_list(next_stacks)
-    if greedy_visited.contains(h) {
-      resolved_naturally = true
-      break
-    }
-    greedy_visited[h] = true
-    g_stacks = next_stacks
+    !resolved_naturally && can_exceed_cap && g_stacks.length() >= 2
   }
-  if !resolved_naturally && can_exceed_cap && g_stacks.length() >= 2 {
+  // Pass A: Deep greedy trace from `start_stacks`.
+  if run_greedy(start_stacks, true) {
     return true
   }
   if high_arity_start {
     return false
   }
   // Pass B: BFS across up to 32 shared literal characters (plus up to 2 wildcards).
+  // Any unresolved secondary corridor reaching `max_depth` (or remaining in the
+  // frontier on step exhaustion) under a high-fanout rule (`can_exceed_cap`) is
+  // continued greedily and fails closed if still unresolved.
   let visited : Map[Int32, Bool] = Map([])
   visited[hash_stack_list(start_stacks)] = true
   let frontier : Array[(Array[Array[StackFrame]], Int32)] = [(start_stacks, 0)]
@@ -987,6 +1000,11 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
     let (cur_stacks, depth) = frontier[head]
     head += 1
     if depth >= max_depth {
+      if can_exceed_cap &&
+        cur_stacks.length() >= 2 &&
+        run_greedy(cur_stacks, false) {
+        return true
+      }
       continue
     }
     let candidates = top_overlapping_codepoints(self, cur_stacks, 32)
@@ -1018,6 +1036,19 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
       if !visited.contains(h) {
         visited[h] = true
         frontier.push((next_stacks, depth + 1))
+      }
+    }
+  }
+  if can_exceed_cap && head < frontier.length() {
+    let mut probed : Int32 = 0
+    while head < frontier.length() && probed < 16 {
+      let (rem_stacks, _) = frontier[head]
+      head += 1
+      if rem_stacks.length() >= 2 {
+        probed += 1
+        if global_steps.val >= max_global_steps || run_greedy(rem_stacks, false) {
+          return true
+        }
       }
     }
   }

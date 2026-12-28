@@ -1950,6 +1950,64 @@ fn validate_schema_node_shape(
 }
 
 ///|
+
+///|
+/// Return `true` iff `decoded_ptr` (an RFC 6901 pointer starting with `/`)
+/// traverses strictly through schema-position keywords already visited once by
+/// the root `validate_schema_node_shape` tree walk (avoiding redundant re-walks).
+fn is_pointer_covered_by_shape_walk(
+  root_doc : Json,
+  decoded_ptr : String,
+) -> Bool {
+  let raw_segs = match split_json_pointer_segments(decoded_ptr) {
+    Some(s) => s
+    None => return false
+  }
+  let mut cur = root_doc
+  // 0 = AtSchema, 1 = AtSchemaArray, 2 = AtSchemaMap
+  let mut state : Int32 = 0
+  for raw in raw_segs {
+    let key = json_pointer_unescape(raw)
+    match (state, cur) {
+      (0, Object(m)) =>
+        match m.get(key) {
+          Some(next_v) => {
+            cur = next_v
+            if is_single_subschema_keyword(key) {
+              state = 0
+            } else if is_array_subschema_keyword(key) {
+              state = 1
+            } else if is_map_subschema_keyword(key) || key == "definitions" {
+              state = 2
+            } else {
+              return false
+            }
+          }
+          None => return false
+        }
+      (1, Array(arr)) =>
+        match parse_json_pointer_index(key, arr.length()) {
+          Some(idx) => {
+            cur = arr[idx]
+            state = 0
+          }
+          None => return false
+        }
+      (2, Object(m)) =>
+        match m.get(key) {
+          Some(next_v) => {
+            cur = next_v
+            state = 0
+          }
+          None => return false
+        }
+      _ => return false
+    }
+  }
+  state == 0
+}
+
+///|
 fn validate_schema_object_shape_depth(
   root_doc : Json,
   m : Map[String, Json],
@@ -1974,24 +2032,31 @@ fn validate_schema_object_shape_depth(
   }
   match m.get("$ref") {
     Some(String(ref_str)) =>
-      if ref_str.has_prefix("#") &&
-        ref_str.length() > 1 &&
-        !visited_refs.contains(ref_str) {
-        visited_refs[ref_str] = true
-        match resolve_json_pointer(root_doc, ref_str) {
-          Ok(target) =>
-            match
-              validate_schema_node_shape(
-                root_doc,
-                target,
-                depth + 1,
-                work_steps,
-                visited_refs,
-              ) {
-              Ok(_) => ()
-              Err(e) => return Err(e)
+      if ref_str.has_prefix("#") && ref_str.length() > 1 {
+        let frag = ref_str.unsafe_substring(start=1, end=ref_str.length())
+        match percent_decode_utf8(frag) {
+          Ok(decoded_ptr) if decoded_ptr.has_prefix("/") =>
+            if !visited_refs.contains(decoded_ptr) {
+              visited_refs[decoded_ptr] = true
+              if !is_pointer_covered_by_shape_walk(root_doc, decoded_ptr) {
+                match resolve_rfc6901_pointer(root_doc, decoded_ptr) {
+                  Some(target) =>
+                    match
+                      validate_schema_node_shape(
+                        root_doc,
+                        target,
+                        depth + 1,
+                        work_steps,
+                        visited_refs,
+                      ) {
+                      Ok(_) => ()
+                      Err(e) => return Err(e)
+                    }
+                  None => ()
+                }
+              }
             }
-          Err(_) => ()
+          _ => ()
         }
       }
     Some(_) => return Err(InvalidRef("$ref must be a string"))

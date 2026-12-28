@@ -638,3 +638,82 @@ test "inc_json iterative clone_json_deep handles 6000-level nesting without stac
   let cloned = clone_json_deep(deep)
   assert_true(json_deep_equal(deep, cloned))
 }
+
+///|
+test "schema_decoder genuine runtime stack-overflow fallback is transactional, per-token isolated, clone-safe, and resettable" {
+  // Construct a PureGbnf SchemaDecoder backed by an intentionally ambiguous non-tail
+  // grammar (`r_i ::= "x" r_{i+1} "z" | "x" r_{i+1} "z"` for i=0..12) whose 13 binary
+  // frames remain on the stack, creating `2^13 = 8192` distinct active stacks
+  // (> `max_active_stacks = 4096`) on `"xxxxxxxxxxxxxzzzzzzzzzzzzz"` while valid under `{"type":"string"}`.
+  let gbnf =
+    #|root ::= "\"" r0 "\""
+    #|r0 ::= "x" r1 "z" | "x" r1 "z"
+    #|r1 ::= "x" r2 "z" | "x" r2 "z"
+    #|r2 ::= "x" r3 "z" | "x" r3 "z"
+    #|r3 ::= "x" r4 "z" | "x" r4 "z"
+    #|r4 ::= "x" r5 "z" | "x" r5 "z"
+    #|r5 ::= "x" r6 "z" | "x" r6 "z"
+    #|r6 ::= "x" r7 "z" | "x" r7 "z"
+    #|r7 ::= "x" r8 "z" | "x" r8 "z"
+    #|r8 ::= "x" r9 "z" | "x" r9 "z"
+    #|r9 ::= "x" r10 "z" | "x" r10 "z"
+    #|r10 ::= "x" r11 "z" | "x" r11 "z"
+    #|r11 ::= "x" r12 "z" | "x" r12 "z"
+    #|r12 ::= "x" "z" | "x" "z"
+  let cg = compile(gbnf).unwrap()
+  // Confirm the raw grammar genuinely overflows `max_active_stacks = 4096`.
+  let raw_st = GrammarState::new(cg)
+  let good = "\"xxxxxxxxxxxxxzzzzzzzzzzzzz\""
+  assert_false(raw_st.accept_str(good))
+  assert_true(raw_st.stack_limit_exceeded())
+
+  let validator = Draft202012Validator::new("{\"type\":\"string\"}").unwrap()
+  let dec : SchemaDecoder = {
+    initial_mode: DecoderMode::PureGbnf,
+    initial_gbnf_grammar: cg,
+    mode: DecoderMode::PureGbnf,
+    validator,
+    gbnf_state: GrammarState::new(cg),
+    inc_json: None,
+    raw_buf: [],
+    domain_gbnf_text: None,
+    has_dynamic_ref: false,
+    initial_dead: false,
+    dead: false,
+    last_err: None,
+    prune_eval_steps: 0,
+    root_must_hold: [],
+    mh_trie: [PathTrieNode::new()],
+    last_mh_path: None,
+    last_mh_schemas: [],
+    last_mh_cost: 0,
+    last_mh_trie_id: -1,
+  }
+  // 1. Non-mutating probes & per-token isolated mask_vocab do not poison subsequent tokens or mutate mode
+  assert_false(dec.can_accept_str("["))
+  assert_true(dec.can_accept_str(good))
+  assert_false(dec.can_accept_str("["))
+  assert_eq(dec.mode(), DecoderMode::PureGbnf)
+  assert_eq(dec.allowed_token_ids(["<eos>", "[", good], eos_token_id=0), [2])
+  assert_eq(dec.allowed_token_ids(["<eos>", good, "["], eos_token_id=0), [1])
+  assert_eq(dec.mode(), DecoderMode::PureGbnf)
+
+  // 2. Rejected overflowing transaction rolls back cleanly keeping PureGbnf mode
+  assert_false(dec.accept_str("\"xxxxxxxxxxxxxzzzzzzzzzzzzz\"!"))
+  assert_eq(dec.mode(), DecoderMode::PureGbnf)
+  assert_false(dec.is_complete())
+
+  // 3. Clone preserves independent PureGbnf state; committing good transitions to StatefulLayer2
+  let branch = dec.clone()
+  assert_true(dec.accept_str(good))
+  assert_eq(dec.mode(), DecoderMode::StatefulLayer2)
+  assert_true(dec.is_complete())
+  assert_eq(dec.allowed_token_ids(["<eos>"], eos_token_id=0), [0])
+  assert_eq(branch.mode(), DecoderMode::PureGbnf)
+  assert_false(branch.is_complete())
+
+  // 4. reset() restores initial PureGbnf mode cleanly
+  dec.reset()
+  assert_eq(dec.mode(), DecoderMode::PureGbnf)
+  assert_false(dec.is_complete())
+}
