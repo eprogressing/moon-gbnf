@@ -1011,107 +1011,6 @@ fn SchemaRegistry::lookup_vocab_flags(
 }
 
 ///|
-/// Pre-collect embedded `$id` metaschema `$vocabulary` flags from `doc` using
-/// the currently known `dialect_vocab_flags`, bounded by `budget` nodes and
-/// never overwriting top-level document winners in `top_level_flag_uris`.
-/// Returns `true` if any new embedded metaschema flag entry was added.
-fn precollect_embedded_vocab_flags(
-  doc : Json,
-  initial_base : String,
-  dialect_vocab_flags : Map[String, (Bool, Bool, Bool)],
-  top_level_flag_uris : Map[String, Bool],
-  budget : Ref[Int32],
-) -> Bool {
-  let base_norm = strip_empty_fragment(initial_base)
-  let root_uri = match doc {
-    Object(obj) =>
-      match obj.get("$id") {
-        Some(String(id_str)) if is_valid_id_value(id_str) =>
-          strip_empty_fragment(resolve_uri_ref(base_norm, id_str))
-        _ => base_norm
-      }
-    _ => base_norm
-  }
-  let root_dialect : String? = match doc {
-    Object(obj) =>
-      match obj.get("$schema") {
-        Some(String(s)) => Some(s)
-        _ => Some(default_draft2020_metaschema_uri)
-      }
-    _ => Some(default_draft2020_metaschema_uri)
-  }
-  let work : Array[(Json, String, String?, Bool)] = [
-    (doc, root_uri, root_dialect, true),
-  ]
-  let mut added = false
-  let max_precollect_nodes : Int32 = 65_536
-  while work.length() > 0 && budget.val < max_precollect_nodes {
-    let (node, cur_base, cur_dialect, is_root) = match work.pop() {
-      Some(item) => item
-      None => break
-    }
-    budget.val += 1
-    let obj = match node {
-      Object(m) => m
-      _ => continue
-    }
-    let (active_base, active_dialect) = if !is_root {
-      match obj.get("$id") {
-        Some(String(id_str)) if is_valid_id_value(id_str) => {
-          let new_uri = strip_empty_fragment(resolve_uri_ref(cur_base, id_str))
-          let child_dialect = match obj.get("$schema") {
-            Some(String(s)) => Some(s)
-            _ => cur_dialect
-          }
-          if new_uri.length() > 0 &&
-            !top_level_flag_uris.contains(new_uri) &&
-            !dialect_vocab_flags.contains(new_uri) {
-            match extract_metaschema_vocab_flags(node) {
-              Some(flags) => {
-                dialect_vocab_flags[new_uri] = flags
-                added = true
-              }
-              None => ()
-            }
-          }
-          (new_uri, child_dialect)
-        }
-        _ => (cur_base, cur_dialect)
-      }
-    } else {
-      (cur_base, cur_dialect)
-    }
-    let (has_app, has_uneval, has_content) = lookup_dialect_schema_flags(
-      dialect_vocab_flags, active_dialect,
-    )
-    obj.each(fn(k, v) {
-      if is_single_subschema_keyword_for_vocab(
-          k, has_app, has_uneval, has_content,
-        ) {
-        work.push((v, active_base, active_dialect, false))
-      } else if is_array_subschema_keyword_for_vocab(k, has_app) {
-        match v {
-          Array(arr) =>
-            for item in arr {
-              work.push((item, active_base, active_dialect, false))
-            }
-          _ => ()
-        }
-      } else if is_map_subschema_keyword_for_vocab(k, active_dialect, has_app) {
-        match v {
-          Object(submap) =>
-            submap.each(fn(_, subv) {
-              work.push((subv, active_base, active_dialect, false))
-            })
-          _ => ()
-        }
-      }
-    })
-  }
-  added
-}
-
-///|
 /// Extract `(applicator, unevaluated, content)` schema-position vocabulary flags
 /// from a metaschema document declaring `$vocabulary`.
 fn extract_metaschema_vocab_flags(doc : Json) -> (Bool, Bool, Bool)? {
@@ -1138,18 +1037,23 @@ fn extract_metaschema_vocab_flags(doc : Json) -> (Bool, Bool, Bool)? {
 
 ///|
 /// Look up `(applicator, unevaluated, content)` schema-position vocabulary flags
-/// for `dialect_uri`, defaulting to `(true, true, true)` when the metaschema is
-/// unknown or omits `$vocabulary` (matching `default_vocab_config`).
+/// for `dialect_uri`, recording the consulted `(norm_uri -> flags)` pair so
+/// `SchemaRegistry::new` can verify exact fixed-point convergence against live
+/// `SchemaRegistry::lookup_vocab_flags` after building `resources`.
 fn lookup_dialect_schema_flags(
   dialect_vocab_flags : Map[String, (Bool, Bool, Bool)],
+  consulted_dialects : Map[String, (Bool, Bool, Bool)],
   dialect_uri : String?,
+  unknown_default : (Bool, Bool, Bool),
 ) -> (Bool, Bool, Bool) {
   match dialect_uri {
-    Some(d) =>
-      dialect_vocab_flags
-      .get(strip_empty_fragment(d))
-      .unwrap_or((true, true, true))
-    None => (true, true, true)
+    Some(d) => {
+      let norm = strip_empty_fragment(d)
+      let flags = dialect_vocab_flags.get(norm).unwrap_or(unknown_default)
+      consulted_dialects[norm] = flags
+      flags
+    }
+    None => unknown_default
   }
 }
 
@@ -1204,12 +1108,17 @@ fn is_map_subschema_keyword_for_vocab(
     key == "dependentSchemas" {
     has_applicator
   } else {
-    key == "definitions" && is_default_draft2020_dialect(dialect_uri)
+    key == "definitions" &&
+    has_applicator &&
+    is_default_draft2020_dialect(dialect_uri)
   }
 }
 
 ///|
 let max_registry_eq_steps : Int32 = 250_000
+
+///|
+let max_total_index_nodes : Int32 = 524_288
 
 ///|
 fn record_seen_dialect(
@@ -1340,8 +1249,11 @@ fn index_subschema(
   dialect_collided_uris : Map[String, Bool],
   seen_dialects_by_uri : Map[String, String],
   dialect_vocab_flags : Map[String, (Bool, Bool, Bool)],
+  consulted_dialects : Map[String, (Bool, Bool, Bool)],
+  unknown_default : (Bool, Bool, Bool),
   next_res_id : Ref[Int32],
   eq_steps : Ref[Int32],
+  total_nodes : Ref[Int32],
   initial_res : SchemaResource,
   initial_node : Json,
   initial_ptr : PtrNode,
@@ -1365,12 +1277,18 @@ fn index_subschema(
         "schema resource indexing exceeded maximum node budget (\{max_index_nodes})",
       )
     }
+    if total_nodes.val >= max_total_index_nodes {
+      return Err(
+        "schema resource indexing exceeded total cross-document node budget (\{max_total_index_nodes})",
+      )
+    }
     let (current_res, node, pointer_node, cur_peer_trie, is_resource_root) = match
       work.pop() {
       Some(item) => item
       None => break
     }
     visited_nodes += 1
+    total_nodes.val += 1
     let obj = match node {
       Object(m) => m
       _ => continue
@@ -1454,14 +1372,16 @@ fn index_subschema(
 
     // Enqueue Draft 2020-12 schema-position children gated strictly by the
     // active resource's declared/inherited vocabulary (never const/enum/disabled
-    // vocabulary keywords). Under the default Draft 2020-12 metaschema
-    // (Validation Appendix A), push legacy `definitions` BEFORE `$defs` on the
-    // LIFO stack so `$defs` is always processed first regardless of key order.
+    // vocabulary keywords). Push legacy `definitions` first, non-Core keywords
+    // second, and Core `$defs` LAST on the LIFO stack so Core `$defs` is always
+    // processed first regardless of JSON object key order.
     let (has_app, has_uneval, has_content) = lookup_dialect_schema_flags(
       dialect_vocab_flags,
+      consulted_dialects,
       active_res.dialect_schema_uri,
+      unknown_default,
     )
-    if is_default_draft2020_dialect(active_res.dialect_schema_uri) {
+    if has_app && is_default_draft2020_dialect(active_res.dialect_schema_uri) {
       match obj.get("definitions") {
         Some(Object(submap)) => {
           let base_ptr = ptr_seg(active_ptr, "definitions")
@@ -1515,6 +1435,7 @@ fn index_subschema(
           _ => ()
         }
       } else if k != "definitions" &&
+        k != "$defs" &&
         is_map_subschema_keyword_for_vocab(
           k,
           active_res.dialect_schema_uri,
@@ -1540,6 +1461,24 @@ fn index_subschema(
         }
       }
     })
+    match obj.get("$defs") {
+      Some(Object(submap)) => {
+        let base_ptr = ptr_seg(active_ptr, "$defs")
+        let base_peer = step_peer(active_peer_trie, "$defs")
+        submap.each(fn(subk, subv) {
+          work.push(
+            (
+              active_res,
+              subv,
+              ptr_seg(base_ptr, subk),
+              step_peer(base_peer, subk),
+              false,
+            ),
+          )
+        })
+      }
+      _ => ()
+    }
   }
   Ok(())
 }
@@ -1567,9 +1506,12 @@ fn index_document(
   dialect_collided_uris : Map[String, Bool],
   seen_dialects_by_uri : Map[String, String],
   dialect_vocab_flags : Map[String, (Bool, Bool, Bool)],
+  consulted_dialects : Map[String, (Bool, Bool, Bool)],
+  unknown_default : (Bool, Bool, Bool),
   top_level_uris : Map[String, Bool],
   next_res_id : Ref[Int32],
   eq_steps : Ref[Int32],
+  total_nodes : Ref[Int32],
   doc : Json,
   initial_base : String,
   prefer_override~ : Bool = false,
@@ -1647,8 +1589,11 @@ fn index_document(
       dialect_collided_uris,
       seen_dialects_by_uri,
       dialect_vocab_flags,
+      consulted_dialects,
+      unknown_default,
       next_res_id,
       eq_steps,
+      total_nodes,
       res,
       doc,
       PtrNode::PtrRoot,
@@ -1661,178 +1606,51 @@ fn index_document(
 }
 
 ///|
-/// Build a `SchemaRegistry` in two frozen-snapshot phases so every registered
-/// `SchemaResource` has a concrete `Some(dialect_uri)` and canonical-base identity
-/// with vocabulary-aware schema-position discovery and zero speculative
-/// `definitions` indexing or post-hoc undo:
-/// 1. Pre-scan metaschema `$vocabulary` declarations (built-ins, explicit remotes,
-///    root, and bare remotes) so schema-position indexing respects disabled
-///    vocabularies (e.g., `meta/core` excludes Applicator/Unevaluated keywords).
-/// 2. Phase 1: built-in Draft 2020-12 standard metaschemas, explicit-`$schema`
-///    caller remotes (sorted URI order), and `root_schema` (`default` when `$schema`
-///    is omitted). At the end of Phase 1, freeze `phase1_eligible` containing only
-///    canonical (`res.canonical_uri == uri`), uncollided (`!collided_uris` and
-///    `!dialect_collided_uris`) Phase-1 resources.
-/// 3. Phase 2a: match bare caller remotes without `$schema` read-only against
-///    frozen `phase1_eligible` — binding identical preloads as aliases without
-///    observing Phase-2 mutations or touching `definitions`.
-/// 4. Phase 2b: index all remaining standalone bare remotes under the uniform
-///    default Draft 2020-12 dialect (`Some(default_draft2020_metaschema_uri)`).
-///    Top-level document URIs (`top_level_uris`) take precedence over colliding
-///    embedded `$id` subschemas, and resource reuse requires matching both
-///    structural schema equality and canonical base URI.
-///
-/// Returns `Err(...)` if resource indexing exceeds the `65_536`-node or
-/// `250_000`-equality-step fail-closed safety budgets.
-fn SchemaRegistry::new(
+/// Execute one complete frozen-snapshot registry build pass (`Phase 1a -> 1b ->
+/// 1c -> freeze phase1_eligible -> 2a -> 2b`) using `dialect_vocab_flags` and
+/// `unknown_default`, returning the resulting `SchemaRegistry` together with
+/// every `(dialect_uri -> flags)` pair actually consulted during indexing.
+fn build_registry_pass(
   root_schema : Json,
   remotes : Map[String, Json],
-) -> Result[SchemaRegistry, String] {
+  parsed_metas : Array[(String, Json)],
+  explicit_remote_uris : Array[String],
+  bare_remote_uris : Array[String],
+  dialect_vocab_flags : Map[String, (Bool, Bool, Bool)],
+  unknown_default : (Bool, Bool, Bool),
+  eq_steps : Ref[Int32],
+  total_nodes : Ref[Int32],
+) -> Result[(SchemaRegistry, Map[String, (Bool, Bool, Bool)]), String] {
   let resources : Map[String, SchemaResource] = Map([])
   let collided_uris : Map[String, Bool] = Map([])
   let dialect_collided_uris : Map[String, Bool] = Map([])
   let seen_dialects_by_uri : Map[String, String] = Map([])
-  let dialect_vocab_flags : Map[String, (Bool, Bool, Bool)] = Map([])
+  let consulted_dialects : Map[String, (Bool, Bool, Bool)] = Map([])
   let top_level_uris : Map[String, Bool] = Map([])
   let next_res_id : Ref[Int32] = { val: 1, }
-  let eq_steps : Ref[Int32] = { val: 0, }
-
-  let top_level_flag_uris : Map[String, Bool] = Map([])
-  let record_top_level_vocab_flags = fn(
-    doc : Json,
-    initial_base : String,
-    override_existing : Bool,
-    is_builtin_doc : Bool,
-  ) {
-    let base_norm = strip_empty_fragment(initial_base)
-    let canonical_uri = match doc {
-      Object(obj) =>
-        match obj.get("$id") {
-          Some(String(id_str)) if is_valid_id_value(id_str) =>
-            strip_empty_fragment(resolve_uri_ref(base_norm, id_str))
-          _ => base_norm
-        }
-      _ => base_norm
-    }
-    let flags = match extract_metaschema_vocab_flags(doc) {
-      Some(f) => f
-      None =>
-        if is_builtin_doc {
-          builtin_single_vocab_schema_flags(canonical_uri).unwrap_or(
-            (true, true, true),
-          )
-        } else {
-          (true, true, true)
-        }
-    }
-    if canonical_uri.length() > 0 &&
-      (override_existing || !top_level_flag_uris.contains(canonical_uri)) {
-      dialect_vocab_flags[canonical_uri] = flags
-      top_level_flag_uris[canonical_uri] = true
-    }
-    if base_norm.length() > 0 &&
-      base_norm != canonical_uri &&
-      (override_existing || !top_level_flag_uris.contains(base_norm)) {
-      dialect_vocab_flags[base_norm] = flags
-      top_level_flag_uris[base_norm] = true
-    }
-  }
-
-  // Partition caller-supplied remotes into explicit-`$schema` (Phase 1b) and
-  // bare no-`$schema` (Phase 2), each processed in deterministic sorted URI order.
-  let explicit_remote_uris : Array[String] = []
-  let bare_remote_uris : Array[String] = []
-  remotes.each(fn(uri, doc) {
-    if doc_has_explicit_schema(doc) {
-      explicit_remote_uris.push(uri)
-    } else {
-      bare_remote_uris.push(uri)
-    }
-  })
-  explicit_remote_uris.sort()
-  bare_remote_uris.sort()
-
-  // Pre-collect metaschema `$vocabulary` flags in exact `resources` winner order
-  // (built-ins -> explicit remotes -> root override -> bare remotes -> embedded
-  // `$id` metaschemas) so winning docs without `$vocabulary` are never poisoned
-  // by losing/overridden docs and bundled `$defs` metaschemas are discovered
-  // before Phase 1 indexing runs.
-  let metas = builtin_draft2020_12_metaschemas()
-  let parsed_metas : Array[(String, Json)] = []
-  metas.each(fn(uri, json_str) {
-    let parsed : Json? = Some(@json.parse(json_str)) catch { _ => None }
-    match parsed {
-      Some(doc) => {
-        parsed_metas.push((uri, doc))
-        record_top_level_vocab_flags(doc, uri, false, true)
-      }
-      None => ()
-    }
-  })
-  for uri in explicit_remote_uris {
-    match remotes.get(uri) {
-      Some(doc) => record_top_level_vocab_flags(doc, uri, false, false)
-      None => ()
-    }
-  }
-  record_top_level_vocab_flags(root_schema, "", true, false)
-  for uri in bare_remote_uris {
-    match remotes.get(uri) {
-      Some(doc) => record_top_level_vocab_flags(doc, uri, false, false)
-      None => ()
-    }
-  }
-  // Bounded fixed-point discovery of bundled/embedded `$id` metaschemas.
-  let precollect_budget : Ref[Int32] = { val: 0, }
-  for _pass = 0; _pass < 8; _pass = _pass + 1 {
-    let mut changed_flags = false
-    for uri in explicit_remote_uris {
-      match remotes.get(uri) {
-        Some(doc) =>
-          if precollect_embedded_vocab_flags(
-              doc, uri, dialect_vocab_flags, top_level_flag_uris, precollect_budget,
-            ) {
-            changed_flags = true
-          }
-        None => ()
-      }
-    }
-    if precollect_embedded_vocab_flags(
-        root_schema, "", dialect_vocab_flags, top_level_flag_uris, precollect_budget,
-      ) {
-      changed_flags = true
-    }
-    for uri in bare_remote_uris {
-      match remotes.get(uri) {
-        Some(doc) =>
-          if precollect_embedded_vocab_flags(
-              doc, uri, dialect_vocab_flags, top_level_flag_uris, precollect_budget,
-            ) {
-            changed_flags = true
-          }
-        None => ()
-      }
-    }
-    if !changed_flags || precollect_budget.val >= 65_536 {
-      break
-    }
-  }
 
   // Phase 1a: Pre-load official Draft 2020-12 standard metaschemas offline.
   for pair in parsed_metas {
-    let _ = index_document(
-      resources,
-      collided_uris,
-      dialect_collided_uris,
-      seen_dialects_by_uri,
-      dialect_vocab_flags,
-      top_level_uris,
-      next_res_id,
-      eq_steps,
-      pair.1,
-      pair.0,
-      is_builtin=true,
-    )
+    match
+      index_document(
+        resources,
+        collided_uris,
+        dialect_collided_uris,
+        seen_dialects_by_uri,
+        dialect_vocab_flags,
+        consulted_dialects,
+        unknown_default,
+        top_level_uris,
+        next_res_id,
+        eq_steps,
+        total_nodes,
+        pair.1,
+        pair.0,
+        is_builtin=true,
+      ) {
+      Ok(_) => ()
+      Err(msg) => return Err(msg)
+    }
   }
 
   // Phase 1b: Index all explicit-`$schema` remotes before `root_schema`.
@@ -1842,7 +1660,8 @@ fn SchemaRegistry::new(
         match
           index_document(
             resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri,
-            dialect_vocab_flags, top_level_uris, next_res_id, eq_steps, doc, uri,
+            dialect_vocab_flags, consulted_dialects, unknown_default, top_level_uris,
+            next_res_id, eq_steps, total_nodes, doc, uri,
           ) {
           Ok(_) => ()
           Err(msg) => return Err(msg)
@@ -1859,9 +1678,12 @@ fn SchemaRegistry::new(
       dialect_collided_uris,
       seen_dialects_by_uri,
       dialect_vocab_flags,
+      consulted_dialects,
+      unknown_default,
       top_level_uris,
       next_res_id,
       eq_steps,
+      total_nodes,
       root_schema,
       "",
       prefer_override=true,
@@ -1948,7 +1770,8 @@ fn SchemaRegistry::new(
         match
           index_document(
             resources, collided_uris, dialect_collided_uris, seen_dialects_by_uri,
-            dialect_vocab_flags, top_level_uris, next_res_id, eq_steps, doc, uri,
+            dialect_vocab_flags, consulted_dialects, unknown_default, top_level_uris,
+            next_res_id, eq_steps, total_nodes, doc, uri,
           ) {
           Ok(_) => ()
           Err(msg) => return Err(msg)
@@ -1957,7 +1780,110 @@ fn SchemaRegistry::new(
     }
   }
 
-  Ok({ resources, collided_uris, dialect_collided_uris, root_uri, root_res, })
+  let reg : SchemaRegistry = {
+    resources,
+    collided_uris,
+    dialect_collided_uris,
+    root_uri,
+    root_res,
+  }
+  Ok((reg, consulted_dialects))
+}
+
+///|
+/// Build a `SchemaRegistry` via an exact fixed-point verification loop over the
+/// real two-phase frozen-snapshot registry builder so every indexed resource's
+/// schema-position vocabulary flags match live `SchemaRegistry::lookup_vocab_flags`
+/// with zero speculative contamination, zero stale phantom metaschemas, and
+/// fail-closed budget enforcement:
+/// 1. Seed Pass 0 with the 9 built-in standard metaschemas' flags while starting
+///    every unknown custom `$schema` URI at Core-only `(false, false, false)` so
+///    inactive non-core keywords cannot poison embedded `$id` metaschema discovery.
+/// 2. After each pass, verify EVERY consulted `$schema` URI against the live
+///    `reg.lookup_vocab_flags(Some(u))` computed directly from `reg.resources`.
+///    Normal schemas converge on Pass 0 (single pass); custom/embedded/overridden
+///    metaschemas rebuild cleanly from scratch with exact derived flags until
+///    converged (up to 8 passes), failing closed if non-convergent or if node/eq
+///    budgets (`65_536` per doc / `524_288` total / `250_000` eq steps) expire.
+fn SchemaRegistry::new(
+  root_schema : Json,
+  remotes : Map[String, Json],
+) -> Result[SchemaRegistry, String] {
+  // Partition caller-supplied remotes into explicit-`$schema` (Phase 1b) and
+  // bare no-`$schema` (Phase 2), each processed in deterministic sorted URI order.
+  let explicit_remote_uris : Array[String] = []
+  let bare_remote_uris : Array[String] = []
+  remotes.each(fn(uri, doc) {
+    if doc_has_explicit_schema(doc) {
+      explicit_remote_uris.push(uri)
+    } else {
+      bare_remote_uris.push(uri)
+    }
+  })
+  explicit_remote_uris.sort()
+  bare_remote_uris.sort()
+
+  let metas = builtin_draft2020_12_metaschemas()
+  let parsed_metas : Array[(String, Json)] = []
+  let mut dialect_vocab_flags : Map[String, (Bool, Bool, Bool)] = Map([])
+  metas.each(fn(uri, json_str) {
+    let parsed : Json? = Some(@json.parse(json_str)) catch { _ => None }
+    match parsed {
+      Some(doc) => {
+        parsed_metas.push((uri, doc))
+        let norm_uri = strip_empty_fragment(uri)
+        let flags = match extract_metaschema_vocab_flags(doc) {
+          Some(f) => f
+          None =>
+            builtin_single_vocab_schema_flags(norm_uri).unwrap_or(
+              (true, true, true),
+            )
+        }
+        dialect_vocab_flags[norm_uri] = flags
+      }
+      None => ()
+    }
+  })
+
+  let eq_steps : Ref[Int32] = { val: 0, }
+  let total_nodes : Ref[Int32] = { val: 0, }
+  let max_vocab_passes = 8
+  for _pass = 0; _pass < max_vocab_passes; _pass = _pass + 1 {
+    let (reg, consulted) = match
+      build_registry_pass(
+        root_schema,
+        remotes,
+        parsed_metas,
+        explicit_remote_uris,
+        bare_remote_uris,
+        dialect_vocab_flags,
+        (false, false, false),
+        eq_steps,
+        total_nodes,
+      ) {
+      Ok(pair) => pair
+      Err(msg) => return Err(msg)
+    }
+    let mut converged = true
+    let next_flags : Map[String, (Bool, Bool, Bool)] = Map([])
+    reg.resources.each(fn(u, _) {
+      next_flags[u] = reg.lookup_vocab_flags(Some(u))
+    })
+    consulted.each(fn(u, used_flags) {
+      let actual_flags = reg.lookup_vocab_flags(Some(u))
+      if actual_flags != used_flags {
+        converged = false
+      }
+      next_flags[u] = actual_flags
+    })
+    if converged {
+      return Ok(reg)
+    }
+    dialect_vocab_flags = next_flags
+  }
+  Err(
+    "dialect vocabulary resolution did not converge within \{max_vocab_passes} passes (cyclic or contradictory embedded $vocabulary definitions)",
+  )
 }
 
 ///|

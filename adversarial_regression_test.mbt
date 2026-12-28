@@ -4936,3 +4936,238 @@ test "adversarial R24: bundled & colliding metaschema vocab parity (R24-P0-01), 
     ),
   )
 }
+
+///|
+test "adversarial R25/R26: exact fixed-point vocab discovery, budget fail-closed, multi-char & bucket var_tail, effective-dialect L1 gate, and non-BMP/class delimiters" {
+  // 1. Gemini R25-P0-01(a): Non-monotonic phantom embedded metaschema leak
+  //    (`holder.not` must be retracted once `meta1` disables applicator, regardless of key order).
+  for
+    s_phantom in [
+      "{\"$schema\":\"https://x.test/meta2\",\"$defs\":{\"holder\":{\"$id\":\"https://x.test/holder\",\"$schema\":\"https://x.test/meta1\",\"not\":{\"$id\":\"https://x.test/meta2\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true}}},\"m1\":{\"$id\":\"https://x.test/meta1\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true}},\"u\":{\"$id\":\"https://x.test/u\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$dynamicAnchor\":\"a\",\"type\":\"string\"}},\"properties\":{\"x\":{\"$dynamicAnchor\":\"a\",\"type\":\"string\"}},\"$dynamicRef\":\"https://x.test/u#a\"}",
+      "{\"$schema\":\"https://x.test/meta2\",\"$defs\":{\"m1\":{\"$id\":\"https://x.test/meta1\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true}},\"u\":{\"$id\":\"https://x.test/u\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$dynamicAnchor\":\"a\",\"type\":\"string\"},\"holder\":{\"$id\":\"https://x.test/holder\",\"$schema\":\"https://x.test/meta1\",\"not\":{\"$id\":\"https://x.test/meta2\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true}}}},\"properties\":{\"x\":{\"$dynamicAnchor\":\"a\",\"type\":\"string\"}},\"$dynamicRef\":\"https://x.test/u#a\"}",
+    ] {
+    let v_ph = @moon-gbnf.Draft202012Validator::new(s_phantom).unwrap()
+    assert_true(v_ph.is_valid("\"ok\""))
+    assert_false(v_ph.is_valid("false"))
+    assert_false(v_ph.is_valid("{\"x\":1}"))
+    for force_l2 in [false, true] {
+      let d_ph = @moon-gbnf.SchemaDecoder::new(s_phantom, force_layer2=force_l2).unwrap()
+      assert_true(d_ph.matches("\"ok\""))
+      assert_false(d_ph.matches("false"))
+    }
+  }
+
+  // 2. Gemini R25-P0-01(b): Colliding embedded `$id` metaschema winner omitting
+  //    `$vocabulary` is NOT poisoned by losing embedded `$id`.
+  let rems_emb_col : Map[String, String] = Map([
+    (
+      "https://x.test/r1", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$defs\":{\"m\":{\"$id\":\"https://x.test/emeta\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\"}}}",
+    ),
+    (
+      "https://x.test/r2", "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$defs\":{\"m\":{\"$id\":\"https://x.test/emeta\",\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$vocabulary\":{\"https://json-schema.org/draft/2020-12/vocab/core\":true}}}}",
+    ),
+  ])
+  let root_emb_col =
+    #|{"$schema":"https://x.test/emeta","properties":{"x":{"$id":"https://x.test/ec","type":"string"}},"$ref":"https://x.test/ec"}
+  let v_ec = @moon-gbnf.Draft202012Validator::new(
+    root_emb_col,
+    remotes=rems_emb_col,
+  ).unwrap()
+  assert_true(v_ec.is_valid("\"ok\""))
+  assert_false(v_ec.is_valid("false"))
+  let d_ec = @moon-gbnf.SchemaDecoder::new(root_emb_col, remotes=rems_emb_col).unwrap()
+  assert_true(d_ec.matches("\"ok\""))
+  assert_false(d_ec.matches("false"))
+
+  // 3. Gemini R25-P0-01(c): Explicit remote structurally identical to built-in
+  //    `meta/core` at a retrieval alias URI preserves `is_builtin` core-only flags.
+  let builtin_core_doc =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://json-schema.org/draft/2020-12/meta/core","$dynamicAnchor":"meta","title":"Core vocabulary meta-schema","type":["object","boolean"],"properties":{"$id":{"$ref":"#/$defs/uriReferenceString","$comment":"Non-empty fragments not allowed.","pattern":"^[^#]*#?$"},"$schema":{"$ref":"#/$defs/uriString"},"$ref":{"$ref":"#/$defs/uriReferenceString"},"$anchor":{"$ref":"#/$defs/anchorString"},"$dynamicRef":{"$ref":"#/$defs/uriReferenceString"},"$dynamicAnchor":{"$ref":"#/$defs/anchorString"},"$vocabulary":{"type":"object","propertyNames":{"$ref":"#/$defs/uriString"},"additionalProperties":{"type":"boolean"}},"$comment":{"type":"string"},"$defs":{"type":"object","additionalProperties":{"$dynamicRef":"#meta"}}},"$defs":{"anchorString":{"type":"string","pattern":"^[A-Za-z_][-A-Za-z0-9._]*$"},"uriString":{"type":"string","format":"uri"},"uriReferenceString":{"type":"string","format":"uri-reference"}}}
+  let rems_core_alias : Map[String, String] = Map([
+    ("https://x.test/core-alias", builtin_core_doc),
+  ])
+  let root_core_alias =
+    #|{"$schema":"https://x.test/core-alias","$dynamicRef":"https://x.test/u#a","$defs":{"u":{"$id":"https://x.test/u","$schema":"https://json-schema.org/draft/2020-12/schema","$dynamicAnchor":"a","type":"string"}},"not":{"$dynamicAnchor":"a"}}
+  let v_ca = @moon-gbnf.Draft202012Validator::new(
+    root_core_alias,
+    remotes=rems_core_alias,
+  ).unwrap()
+  assert_false(v_ca.is_valid("false"))
+  assert_true(v_ca.is_valid("\"ok\""))
+  for force_l2 in [false, true] {
+    let d_ca = @moon-gbnf.SchemaDecoder::new(
+      root_core_alias,
+      remotes=rems_core_alias,
+      force_layer2=force_l2,
+    ).unwrap()
+    assert_false(d_ca.matches("false"))
+    assert_true(d_ca.matches("\"ok\""))
+  }
+
+  // 4. Codex R25-P0-01: Inactive `unevaluatedProperties` cannot poison embedded
+  //    vocabulary discovery regardless of JSON key order or vocabulary flags in `X`.
+  let base_r_fields =
+    #|"$schema":"https://x.test/meta","$dynamicRef":"https://x.test/u#a","$defs":{"meta":{"$id":"https://x.test/meta","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true}},"u":{"$id":"https://x.test/u","$schema":"https://json-schema.org/draft/2020-12/schema","$dynamicAnchor":"a","type":"string"}},"not":{"$dynamicAnchor":"a"}
+  let poison_app =
+    #|"$id":"https://x.test/meta","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true}
+  let poison_all =
+    #|"$id":"https://x.test/meta","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true,"https://json-schema.org/draft/2020-12/vocab/unevaluated":true}
+  for
+    s_order in [
+      "{" + base_r_fields + ",\"unevaluatedProperties\":{" + poison_app + "}}",
+      "{\"unevaluatedProperties\":{" + poison_app + "}," + base_r_fields + "}",
+      "{" + base_r_fields + ",\"unevaluatedProperties\":{" + poison_all + "}}",
+      "{\"unevaluatedProperties\":{" + poison_all + "}," + base_r_fields + "}",
+    ] {
+    let v_ord = @moon-gbnf.Draft202012Validator::new(s_order).unwrap()
+    assert_false(v_ord.is_valid("false"))
+    assert_true(v_ord.is_valid("\"ok\""))
+    for force_l2 in [false, true] {
+      let d_ord = @moon-gbnf.SchemaDecoder::new(s_order, force_layer2=force_l2).unwrap()
+      assert_false(d_ord.matches("false"))
+      assert_true(d_ord.matches("\"ok\""))
+      d_ord.reset()
+      let _ = d_ord.accept_str("false")
+      assert_false(d_ord.is_complete())
+      assert_eq(d_ord.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+    }
+  }
+
+  // Self-contradictory cyclic embedded `$vocabulary` fails closed.
+  let cyclic_vocab =
+    #|{"$schema":"https://x.test/cycle","not":{"$id":"https://x.test/cycle","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true}}}
+  assert_true(
+    @moon-gbnf.Draft202012Validator::new(cyclic_vocab)
+    is Err(@moon-gbnf.Draft202012Error::EvaluationLimit(_)),
+  )
+
+  // 5. Codex R25-P0-02: Large unrelated remote (`allOf` of 65,532 / 65,535 items)
+  //    never silently drops embedded vocab discovery, and 65,536 fails closed.
+  let build_pad_remote = fn(n : Int32) -> String {
+    let b = StringBuilder()
+    b.write_string(
+      "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"allOf\":[",
+    )
+    for i = 0; i < n; i = i + 1 {
+      if i > 0 {
+        b.write_char(',')
+      }
+      b.write_string("true")
+    }
+    b.write_string("]}")
+    b.to_string()
+  }
+  let base_r_json = "{" + base_r_fields + "}"
+  for n_pad in [65_532, 65_535] {
+    let rems_pad : Map[String, String] = Map([
+      ("https://x.test/pad", build_pad_remote(n_pad)),
+    ])
+    let v_pad = @moon-gbnf.Draft202012Validator::new(
+      base_r_json,
+      remotes=rems_pad,
+    ).unwrap()
+    assert_false(v_pad.is_valid("false"))
+    assert_true(v_pad.is_valid("\"ok\""))
+    let d_pad = @moon-gbnf.SchemaDecoder::new(base_r_json, remotes=rems_pad).unwrap()
+    assert_false(d_pad.matches("false"))
+    assert_true(d_pad.matches("\"ok\""))
+  }
+  let rems_over : Map[String, String] = Map([
+    ("https://x.test/pad", build_pad_remote(65_536)),
+  ])
+  assert_true(
+    @moon-gbnf.Draft202012Validator::new(base_r_json, remotes=rems_over)
+    is Err(@moon-gbnf.Draft202012Error::EvaluationLimit(_)),
+  )
+  assert_true(
+    @moon-gbnf.SchemaDecoder::new(base_r_json, remotes=rems_over) is Err(_),
+  )
+
+  // 6. Gemini R25-P1-01 & Codex R25-P1-01: Unrelated variable alt never masks
+  //    bucket-length span (`dc{1,2}|a|aa|...|a^30`), and multi-char repetition
+  //    `^(?:(?:ab){1,350}ab){7}$` preserves overlap across `ab` in both exports.
+  let b_alt = StringBuilder()
+  b_alt.write_string("^(?:dc{1,2}")
+  let mut run_a = ""
+  for _i = 0; _i < 30; _i = _i + 1 {
+    run_a = run_a + "a"
+    b_alt.write_char('|')
+    b_alt.write_string(run_a)
+  }
+  b_alt.write_string("){8}$")
+  for
+    bad_pat in [
+      b_alt.to_string(),
+      "^(?:(?:ab){1,350}ab){7}$",
+      "^(?:(?:αβ){1,350}αβ){7}$",
+      "^(?:😀{1,350}😀){7}$",
+    ] {
+    let s_bad = "{\"type\":\"string\",\"pattern\":\"" + bad_pat + "\"}"
+    match @moon-gbnf.compile_json_schema(s_bad) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+        assert_true(msg.contains("safe active-stack threshold"))
+      _ => abort("expected safe active-stack threshold rejection on " + bad_pat)
+    }
+    match @moon-gbnf.json_schema_to_gbnf(s_bad) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+        assert_true(msg.contains("safe active-stack threshold"))
+      _ =>
+        abort(
+          "expected safe active-stack threshold GBNF rejection on " + bad_pat,
+        )
+    }
+  }
+  // Canonical SchemaDecoder still accepts valid `"ab".repeat(346)` cleanly via Layer 2.
+  let d_ab = @moon-gbnf.SchemaDecoder::new(
+    "{\"type\":\"string\",\"pattern\":\"^(?:(?:ab){1,350}ab){7}$\"}",
+  ).unwrap()
+  let ab_buf = StringBuilder()
+  ab_buf.write_char('"')
+  for _i = 0; _i < 346; _i = _i + 1 {
+    ab_buf.write_string("ab")
+  }
+  ab_buf.write_char('"')
+  assert_true(d_ab.matches(ab_buf.to_string()))
+
+  // 7. Codex R25-P1-02 & R25-P2-02: Direct Layer 1 exports enforce effective
+  //    dialect eligibility (catching root `$id`+`$vocabulary` overrides of
+  //    `2020-12/schema` and rejecting incompatible legacy Draft-04/06/07/2019-09).
+  let root_self_override =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://json-schema.org/draft/2020-12/vocab/applicator":true},"type":"array","items":{"oneOf":[{"type":"string"},{"type":"boolean"}]}}
+  let draft07_sibling =
+    #|{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"s":{"type":"string"}},"$ref":"#/definitions/s","maxLength":1}
+  for s_dial in [root_self_override, draft07_sibling] {
+    assert_true(
+      @moon-gbnf.compile_json_schema(s_dial)
+      is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+    )
+    assert_true(
+      @moon-gbnf.json_schema_to_gbnf(s_dial)
+      is Err(@moon-gbnf.SchemaError::UnsupportedSchema(_)),
+    )
+  }
+
+  // 8. Gemini R25-P2-01 & Codex R25-P2-01: Safe non-BMP and char-class disjoint
+  //    delimiters (`^(?:😀{1,99}😁){22}$`, `^(?:[ab]{1,350}[cd]){7}$`, `^(?:[a-z]{1,350}[0-9]){7}$`)
+  //    compile cleanly in both Layer 1 exports and accept valid inputs.
+  let cg_emoji = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:😀{1,99}😁){22}$\"}",
+  ).unwrap()
+  let em_buf = StringBuilder()
+  em_buf.write_char('"')
+  for _i = 0; _i < 22; _i = _i + 1 {
+    em_buf.write_string("😀😁")
+  }
+  em_buf.write_char('"')
+  assert_true(cg_emoji.matches(em_buf.to_string()))
+
+  let cg_cls = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:[ab]{1,350}[cd]){7}$\"}",
+  ).unwrap()
+  assert_true(cg_cls.matches("\"acbdacbdacbdac\""))
+
+  let cg_az09 = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:[a-z]{1,350}[0-9]){7}$\"}",
+  ).unwrap()
+  assert_true(cg_az09.matches("\"a0b1c2d3e4f5g6\""))
+}

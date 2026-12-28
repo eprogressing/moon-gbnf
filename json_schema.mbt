@@ -4615,27 +4615,21 @@ fn compile_json_schema_with_gbnf(
     Ok(d) => d
     Err(e) => return Err(InvalidJson(e))
   }
-  // Strict Fail-Closed (Draft 2020-12 Core §8.1.2): custom or restricted
-  // `$schema` dialects (e.g. `meta/core`, `meta/applicator`, `meta/format-assertion`,
-  // or user metaschemas) alter active vocabularies and require Layer 2 `SchemaDecoder`.
+  // Strict Fail-Closed (Draft 2020-12 Core §8.1.2): Layer 1 pure GBNF implements
+  // standard JSON Schema Draft 2020-12 semantics only. Reject legacy drafts
+  // (Draft-04/06/07/2019-09 whose `$ref`/sibling rules differ), restricted
+  // single-vocabulary dialects (`meta/core`, `meta/applicator`, etc.), custom
+  // metaschemas, and root self-overrides (`$id` + `$vocabulary`) that alter the
+  // effective Draft 2020-12 vocabulary set.
   match doc {
-    Object(obj) =>
+    Object(obj) => {
       match obj.get("$schema") {
         Some(String(s)) => {
           let norm = strip_empty_fragment(s)
-          if norm != "https://json-schema.org/draft/2020-12/schema" &&
-            norm != "http://json-schema.org/draft/2020-12/schema" &&
-            norm != "https://json-schema.org/draft/2019-09/schema" &&
-            norm != "http://json-schema.org/draft/2019-09/schema" &&
-            norm != "http://json-schema.org/draft-07/schema" &&
-            norm != "https://json-schema.org/draft-07/schema" &&
-            norm != "http://json-schema.org/draft-06/schema" &&
-            norm != "https://json-schema.org/draft-06/schema" &&
-            norm != "http://json-schema.org/draft-04/schema" &&
-            norm != "https://json-schema.org/draft-04/schema" {
+          if norm != "https://json-schema.org/draft/2020-12/schema" {
             return Err(
               UnsupportedSchema(
-                "custom or restricted $schema dialect '\{s}' is unsupported in Layer 1 pure GBNF (use SchemaDecoder)",
+                "unsupported or non-Draft-2020-12 $schema dialect '\{s}' in Layer 1 pure GBNF (use SchemaDecoder)",
               ),
             )
           }
@@ -4644,16 +4638,57 @@ fn compile_json_schema_with_gbnf(
           return Err(UnsupportedSchema("'$schema' must be a JSON string"))
         None => ()
       }
+      // Strict Fail-Closed (Draft 2020-12 Core §8.2.1): embedded `$id` subschemas establish
+      // independent base URIs / `$defs` scopes that require resource-aware Layer 2 `SchemaDecoder`.
+      if schema_has_embedded_id(doc, true) {
+        return Err(
+          UnsupportedSchema(
+            "embedded $id resource boundaries are unsupported in Layer 1 pure GBNF (use SchemaDecoder)",
+          ),
+        )
+      }
+      if obj.contains("$schema") ||
+        obj.contains("$id") ||
+        obj.contains("$vocabulary") {
+        let reg = match SchemaRegistry::new(doc, Map([])) {
+          Ok(r) => r
+          Err(msg) => return Err(UnsupportedSchema(msg))
+        }
+        let eff_vocab = match
+          resolve_schema_resource_vocab(
+            reg,
+            reg.root_res,
+            false,
+            default_vocab_config(false),
+          ) {
+          Ok(v) => v
+          Err(_) =>
+            return Err(
+              UnsupportedSchema(
+                "effective $schema dialect declares unsupported required vocabularies in Layer 1 pure GBNF (use SchemaDecoder)",
+              ),
+            )
+        }
+        let (has_app, has_uneval, has_content) = reg.lookup_vocab_flags(
+          reg.root_res.dialect_schema_uri,
+        )
+        if !eff_vocab.applicator ||
+          !eff_vocab.unevaluated ||
+          !eff_vocab.validation ||
+          eff_vocab.format_assertion ||
+          eff_vocab.format_assertion_vocab ||
+          !has_app ||
+          !has_uneval ||
+          !has_content {
+          return Err(
+            UnsupportedSchema(
+              "effective $schema dialect alters standard Draft 2020-12 vocabularies and is unsupported in Layer 1 pure GBNF (use SchemaDecoder)",
+            ),
+          )
+        }
+      }
+    }
     _ => ()
-  }
-  // Strict Fail-Closed (Draft 2020-12 Core §8.2.1): embedded `$id` subschemas establish
-  // independent base URIs / `$defs` scopes that require resource-aware Layer 2 `SchemaDecoder`.
-  if schema_has_embedded_id(doc, true) {
-    return Err(
-      UnsupportedSchema(
-        "embedded $id resource boundaries are unsupported in Layer 1 pure GBNF (use SchemaDecoder)",
-      ),
-    )
   }
   let compiler = SchemaCompiler::new(doc)
   // Validate the entire schema document's keyword shapes, nested subschemas, and

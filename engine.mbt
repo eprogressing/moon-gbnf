@@ -1225,70 +1225,367 @@ fn ranges_is_single_cp(ranges : Array[CharRange], cp : Int32) -> Bool {
 }
 
 ///|
-/// Return `true` iff `ranges` matches only hex digit(s) representing nibble `nib` (0..15).
-fn ranges_matches_hex_nibble(ranges : Array[CharRange], nib : Int32) -> Bool {
+/// Return `true` iff `ranges` matches only printable unescaped JSON string
+/// characters (`>= 0x20`, excluding `"` `0x22` and `\` `0x5C`).
+fn ranges_is_printable_unescaped(ranges : Array[CharRange]) -> Bool {
   if ranges.length() == 0 {
     return false
   }
-  if nib < 10 {
-    ranges_is_single_cp(ranges, 48 + nib)
-  } else {
-    let lo_c = 87 + nib // 'a'..'f'
-    let hi_c = 55 + nib // 'A'..'F'
-    for r in ranges {
-      if r.start != r.end || (r.start != lo_c && r.start != hi_c) {
-        return false
+  for r in ranges {
+    if r.start < 0x20 ||
+      (r.start <= 0x22 && r.end >= 0x22) ||
+      (r.start <= 0x5C && r.end >= 0x5C) {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Return a 16-bit bitmask of hex nibbles (`0..15`) matched by `ranges`,
+/// or `-1` if `ranges` is empty or contains any non-hex character.
+fn ranges_hex_nibble_mask(ranges : Array[CharRange]) -> Int32 {
+  if ranges.length() == 0 {
+    return -1
+  }
+  let mut mask : Int32 = 0
+  for r in ranges {
+    if r.start > r.end {
+      return -1
+    }
+    for cp = r.start; cp <= r.end; cp = cp + 1 {
+      if cp >= 48 && cp <= 57 {
+        mask = mask | (1 << (cp - 48))
+      } else if cp >= 65 && cp <= 70 {
+        mask = mask | (1 << (cp - 55))
+      } else if cp >= 97 && cp <= 102 {
+        mask = mask | (1 << (cp - 87))
+      } else {
+        return -1
       }
     }
-    true
+  }
+  mask
+}
+
+///|
+/// Return `true` iff every BMP code point expressible by hex nibble masks
+/// `(m0, m1, m2, m3)` is printable non-quote non-backslash (`>= 0x20`, `!= 0x22`, `!= 0x5C`).
+fn hex_nibbles_are_printable_bmp(
+  m0 : Int32,
+  m1 : Int32,
+  m2 : Int32,
+  m3 : Int32,
+) -> Bool {
+  if m0 <= 0 || m1 <= 0 || m2 <= 0 || m3 <= 0 {
+    return false
+  }
+  if (m0 & 1) != 0 && (m1 & 1) != 0 {
+    if (m2 & 3) != 0 {
+      return false
+    }
+    if (m2 & (1 << 2)) != 0 && (m3 & (1 << 2)) != 0 {
+      return false
+    }
+    if (m2 & (1 << 5)) != 0 && (m3 & (1 << 12)) != 0 {
+      return false
+    }
+  }
+  true
+}
+
+///|
+/// Return `true` iff `(m0, m1, m2, m3)` matches only UTF-16 high surrogates (`0xD800..0xDBFF`).
+fn hex_nibbles_are_high_surrogate(
+  m0 : Int32,
+  m1 : Int32,
+  m2 : Int32,
+  m3 : Int32,
+) -> Bool {
+  m0 == 1 << 13 && m1 > 0 && (m1 & 0x0F00) == m1 && m2 > 0 && m3 > 0
+}
+
+///|
+/// Return `true` iff `(m0, m1, m2, m3)` matches only UTF-16 low surrogates (`0xDC00..0xDFFF`).
+fn hex_nibbles_are_low_surrogate(
+  m0 : Int32,
+  m1 : Int32,
+  m2 : Int32,
+  m3 : Int32,
+) -> Bool {
+  m0 == 1 << 13 && m1 > 0 && (m1 & 0xF000) == m1 && m2 > 0 && m3 > 0
+}
+
+///|
+/// Verify that an escaped hex-digit suffix starting after `\\u` (with `pref_count`
+/// preceding nibble masks `p0..p3`) matches ONLY printable non-quote non-backslash
+/// BMP `\uXXXX` or valid non-BMP UTF-16 surrogate-pair `\uD8xx\uDCxx` sequences.
+fn is_printable_u_hex_suffix(
+  rules : Array[IrRule],
+  elems : Array[IrElement],
+  start_idx : Int32,
+  pref_count : Int32,
+  p0 : Int32,
+  p1 : Int32,
+  p2 : Int32,
+  depth : Int32,
+) -> Bool {
+  if depth > 8 {
+    return false
+  }
+  let mut idx = start_idx
+  let mut cnt = pref_count
+  let mut m0 = p0
+  let mut m1 = p1
+  let mut m2 = p2
+  let mut m3 : Int32 = 0
+  while idx < elems.length() && cnt < 4 {
+    match elems[idx] {
+      CharRanges(rs) => {
+        let m = ranges_hex_nibble_mask(rs)
+        if m <= 0 {
+          return false
+        }
+        if cnt == 0 {
+          m0 = m
+        } else if cnt == 1 {
+          m1 = m
+        } else if cnt == 2 {
+          m2 = m
+        } else {
+          m3 = m
+        }
+        cnt += 1
+        idx += 1
+      }
+      RuleRef(sub) =>
+        // Only handle factored hex trie at the tail of the 4-nibble BMP group
+        // or at a high-surrogate prefix followed by `\\u` + low surrogate.
+        if idx + 1 == elems.length() {
+          let sub_alts = rules[sub].alts
+          if sub_alts.length() == 0 {
+            return false
+          }
+          for sa in sub_alts {
+            if !is_printable_u_hex_suffix(
+                rules,
+                sa,
+                0,
+                cnt,
+                m0,
+                m1,
+                m2,
+                depth + 1,
+              ) {
+              return false
+            }
+          }
+          return true
+        } else {
+          return false
+        }
+    }
+  }
+  if cnt != 4 {
+    return false
+  }
+  if idx == elems.length() {
+    hex_nibbles_are_printable_bmp(m0, m1, m2, m3)
+  } else {
+    // Remaining elements must be `\\u` + 4 low-surrogate hex nibbles (or trie).
+    if !hex_nibbles_are_high_surrogate(m0, m1, m2, m3) {
+      return false
+    }
+    if idx + 2 > elems.length() {
+      return false
+    }
+    match (elems[idx], elems[idx + 1]) {
+      (CharRanges(r_bs), CharRanges(r_u)) if ranges_is_single_cp(r_bs, 0x5C) &&
+        ranges_is_single_cp(r_u, 0x75) =>
+        is_low_surrogate_hex_suffix(
+          rules,
+          elems,
+          idx + 2,
+          0,
+          0,
+          0,
+          0,
+          depth + 1,
+        )
+      _ => false
+    }
   }
 }
 
 ///|
-/// Return `true` iff `rule` is strictly a 2-alternative JSON-string encoding of
-/// a single printable non-quote non-backslash BMP character `("c" | "\\" "u" H H H H)`.
-/// Only such rules may ignore their synthetic `'\\'` bit during variable-length
-/// synchronization; any rule matching real JSON escapes (`\\`, `\"`, `\n`, `\t`,
-/// `\r`, `\b`, `\f`, `\u0000..\u001F`, or multi-char escape tries) keeps `'\\'`.
-fn is_pure_printable_json_escape_rule(rule : IrRule) -> Bool {
-  if rule.alts.length() != 2 {
+fn is_low_surrogate_hex_suffix(
+  rules : Array[IrRule],
+  elems : Array[IrElement],
+  start_idx : Int32,
+  pref_count : Int32,
+  p0 : Int32,
+  p1 : Int32,
+  p2 : Int32,
+  depth : Int32,
+) -> Bool {
+  if depth > 8 {
     return false
   }
-  let a0 = rule.alts[0]
-  let a1 = rule.alts[1]
-  let (lit_alt, esc_alt) = if a0.length() == 1 && a1.length() == 6 {
-    (a0, a1)
-  } else if a1.length() == 1 && a0.length() == 6 {
-    (a1, a0)
+  let mut idx = start_idx
+  let mut cnt = pref_count
+  let mut m0 = p0
+  let mut m1 = p1
+  let mut m2 = p2
+  let mut m3 : Int32 = 0
+  while idx < elems.length() && cnt < 4 {
+    match elems[idx] {
+      CharRanges(rs) => {
+        let m = ranges_hex_nibble_mask(rs)
+        if m <= 0 {
+          return false
+        }
+        if cnt == 0 {
+          m0 = m
+        } else if cnt == 1 {
+          m1 = m
+        } else if cnt == 2 {
+          m2 = m
+        } else {
+          m3 = m
+        }
+        cnt += 1
+        idx += 1
+      }
+      RuleRef(sub) =>
+        if idx + 1 == elems.length() {
+          let sub_alts = rules[sub].alts
+          if sub_alts.length() == 0 {
+            return false
+          }
+          for sa in sub_alts {
+            if !is_low_surrogate_hex_suffix(
+                rules,
+                sa,
+                0,
+                cnt,
+                m0,
+                m1,
+                m2,
+                depth + 1,
+              ) {
+              return false
+            }
+          }
+          return true
+        } else {
+          return false
+        }
+    }
+  }
+  cnt == 4 &&
+  idx == elems.length() &&
+  hex_nibbles_are_low_surrogate(m0, m1, m2, m3)
+}
+
+///|
+/// Verify that an escape suffix following a leading `\\` matches ONLY printable
+/// non-quote non-backslash JSON escapes (`\\uXXXX`, `\\uD8xx\\uDCxx`, or `\\/`
+/// when `/` is also in the unescaped literal set).
+fn is_printable_escape_suffix(
+  rules : Array[IrRule],
+  elems : Array[IrElement],
+  start_idx : Int32,
+  lit_has_slash : Bool,
+  depth : Int32,
+) -> Bool {
+  if depth > 8 || start_idx >= elems.length() {
+    return false
+  }
+  let rem = elems.length() - start_idx
+  if rem == 1 {
+    match elems[start_idx] {
+      CharRanges(rs) => lit_has_slash && ranges_is_single_cp(rs, 0x2F)
+      RuleRef(sub) => {
+        let sub_alts = rules[sub].alts
+        if sub_alts.length() == 0 {
+          return false
+        }
+        for sa in sub_alts {
+          if !is_printable_escape_suffix(rules, sa, 0, lit_has_slash, depth + 1) {
+            return false
+          }
+        }
+        true
+      }
+    }
   } else {
+    match elems[start_idx] {
+      CharRanges(r_u) if ranges_is_single_cp(r_u, 0x75) =>
+        is_printable_u_hex_suffix(
+          rules,
+          elems,
+          start_idx + 1,
+          0,
+          0,
+          0,
+          0,
+          depth + 1,
+        )
+      _ => false
+    }
+  }
+}
+
+///|
+/// Return `true` iff `rules[rule_id]` is strictly a JSON-string character-set
+/// encoding of printable non-quote non-backslash character(s) — e.g. single BMP
+/// chars (`a`, `α`), printable classes (`[ab]`, `[cd]`, `[a-z]`), or non-BMP
+/// surrogate-pair chars (`😀`, `😁`). Any rule that can match real JSON escapes
+/// (`\\`, `\"`, `\n`, `\t`, `\r`, `\b`, `\f`, `\u0000..\u001F`) returns `false`.
+fn is_pure_printable_json_escape_rule(
+  rules : Array[IrRule],
+  rule_id : Int32,
+) -> Bool {
+  let rule = rules[rule_id]
+  if rule.alts.length() < 2 {
     return false
   }
-  let cp = match lit_alt[0] {
-    CharRanges(rs) if rs.length() == 1 && rs[0].start == rs[0].end =>
-      rs[0].start
-    _ => return false
+  let mut has_lit = false
+  let mut has_esc = false
+  let mut lit_has_slash = false
+  for alt in rule.alts {
+    if alt.length() == 1 {
+      match alt[0] {
+        CharRanges(rs) if ranges_is_printable_unescaped(rs) => {
+          has_lit = true
+          for cr in rs {
+            if cr.start <= 0x2F && cr.end >= 0x2F {
+              lit_has_slash = true
+            }
+          }
+        }
+        _ => return false
+      }
+    } else if alt.length() >= 2 {
+      match alt[0] {
+        CharRanges(r0) if ranges_is_single_cp(r0, 0x5C) => has_esc = true
+        _ => return false
+      }
+    } else {
+      return false
+    }
   }
-  if cp < 0x20 || cp == 0x22 || cp == 0x5C || cp > 0xFFFF {
+  if !has_lit || !has_esc {
     return false
   }
-  match
-    (esc_alt[0], esc_alt[1], esc_alt[2], esc_alt[3], esc_alt[4], esc_alt[5]) {
-    (
-      CharRanges(r0),
-      CharRanges(r1),
-      CharRanges(r2),
-      CharRanges(r3),
-      CharRanges(r4),
-      CharRanges(r5),
-    ) =>
-      ranges_is_single_cp(r0, 0x5C) &&
-      ranges_is_single_cp(r1, 0x75) &&
-      ranges_matches_hex_nibble(r2, (cp >> 12) & 0xF) &&
-      ranges_matches_hex_nibble(r3, (cp >> 8) & 0xF) &&
-      ranges_matches_hex_nibble(r4, (cp >> 4) & 0xF) &&
-      ranges_matches_hex_nibble(r5, cp & 0xF)
-    _ => false
+  for alt in rule.alts {
+    if alt.length() >= 2 {
+      if !is_printable_escape_suffix(rules, alt, 1, lit_has_slash, 0) {
+        return false
+      }
+    }
   }
+  true
 }
 
 ///|
@@ -1323,9 +1620,14 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let first_non_ascii : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let first_na_cp : FixedArray[Int32] = FixedArray::make(num_rules, 0)
   let has_real_bs_escape : FixedArray[Bool] = FixedArray::make(num_rules, false)
+  let all_lo : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
+  let all_hi : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
+  let all_non_ascii : FixedArray[Bool] = FixedArray::make(num_rules, false)
+  let all_na_cp : FixedArray[Int32] = FixedArray::make(num_rules, 0)
+  let all_real_bs_escape : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let pure_printable_esc : FixedArray[Bool] = FixedArray::make(num_rules, false)
   for r = 0; r < num_rules; r = r + 1 {
-    pure_printable_esc[r] = is_pure_printable_json_escape_rule(self.rules[r])
+    pure_printable_esc[r] = is_pure_printable_json_escape_rule(self.rules, r)
   }
   let max_reach_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
   let entry_alts : FixedArray[Int32] = FixedArray::make(num_rules, 1)
@@ -1348,6 +1650,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let var_tail_na : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let var_tail_na_cp : FixedArray[Int32] = FixedArray::make(num_rules, 0)
   let var_tail_real_bs : FixedArray[Bool] = FixedArray::make(num_rules, false)
+  let is_finite_acyclic : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let fanout_cap : Int32 = 100_000
   let adj : Array[Array[Int32]] = Array(capacity=num_rules)
   let rev_adj : Array[Array[Int32]] = Array(capacity=num_rules)
@@ -1445,6 +1748,10 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let tmp_hi : Ref[UInt64] = { val: 0UL, }
   let tmp_na : Ref[Bool] = { val: false, }
   let tmp_na_cp : Ref[Int32] = { val: 0, }
+  let tmp_all_lo : Ref[UInt64] = { val: 0UL, }
+  let tmp_all_hi : Ref[UInt64] = { val: 0UL, }
+  let tmp_all_na : Ref[Bool] = { val: false, }
+  let tmp_all_na_cp : Ref[Int32] = { val: 0, }
   while changed && iters < 64 {
     changed = false
     iters += 1
@@ -1454,22 +1761,44 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
       let prev_na = first_non_ascii[r]
       let prev_na_cp = first_na_cp[r]
       let prev_rbs = has_real_bs_escape[r]
+      let prev_all_lo = all_lo[r]
+      let prev_all_hi = all_hi[r]
+      let prev_all_na = all_non_ascii[r]
+      let prev_all_na_cp = all_na_cp[r]
+      let prev_all_rbs = all_real_bs_escape[r]
       tmp_lo.val = prev_lo
       tmp_hi.val = prev_hi
       tmp_na.val = prev_na
       tmp_na_cp.val = prev_na_cp
       let mut rbs = prev_rbs
+      tmp_all_lo.val = prev_all_lo
+      tmp_all_hi.val = prev_all_hi
+      tmp_all_na.val = prev_all_na
+      tmp_all_na_cp.val = prev_all_na_cp
+      let mut all_rbs = prev_all_rbs
+      let is_pure_esc = pure_printable_esc[r]
       for alt in self.rules[r].alts {
         let mut alt_null = true
         for elem in alt {
           match elem {
             CharRanges(ranges) => {
+              if !is_pure_esc {
+                add_ranges_to_first_mask_ext(
+                  ranges, tmp_all_lo, tmp_all_hi, tmp_all_na, tmp_all_na_cp,
+                )
+                for cr in ranges {
+                  if cr.start <= 0x5C && cr.end >= 0x5C {
+                    all_rbs = true
+                    break
+                  }
+                }
+              }
               if alt_null {
                 let before_hi = tmp_hi.val
                 add_ranges_to_first_mask_ext(
                   ranges, tmp_lo, tmp_hi, tmp_na, tmp_na_cp,
                 )
-                if !pure_printable_esc[r] &&
+                if !is_pure_esc &&
                   ((tmp_hi.val & bs_bit) != 0UL || (before_hi & bs_bit) != 0UL) {
                   for cr in ranges {
                     if cr.start <= 0x5C && cr.end >= 0x5C {
@@ -1482,6 +1811,20 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
               alt_null = false
             }
             RuleRef(t) => {
+              if !is_pure_esc {
+                tmp_all_lo.val = tmp_all_lo.val | all_lo[t]
+                tmp_all_hi.val = tmp_all_hi.val | all_hi[t]
+                if all_non_ascii[t] {
+                  tmp_all_na.val = true
+                  tmp_all_na_cp.val = merge_single_non_ascii_cp(
+                    tmp_all_na_cp.val,
+                    all_na_cp[t],
+                  )
+                }
+                if all_real_bs_escape[t] {
+                  all_rbs = true
+                }
+              }
               if alt_null {
                 tmp_lo.val = tmp_lo.val | first_lo[t]
                 tmp_hi.val = tmp_hi.val | first_hi[t]
@@ -1522,16 +1865,36 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
           }
         }
       }
+      // For pure printable JSON escape rules (`"c" | "\\uXXXX"`), the logical
+      // character set excludes the synthetic `\uXXXX` hex digits (`u`, `0-9`,
+      // `a-f`) so multi-char `all_*` masks never falsely overlap hex delimiters.
+      if is_pure_esc {
+        tmp_all_lo.val = tmp_lo.val
+        tmp_all_hi.val = tmp_hi.val
+        tmp_all_na.val = tmp_na.val
+        tmp_all_na_cp.val = tmp_na_cp.val
+        all_rbs = false
+      }
       if tmp_lo.val != prev_lo ||
         tmp_hi.val != prev_hi ||
         tmp_na.val != prev_na ||
         tmp_na_cp.val != prev_na_cp ||
-        rbs != prev_rbs {
+        rbs != prev_rbs ||
+        tmp_all_lo.val != prev_all_lo ||
+        tmp_all_hi.val != prev_all_hi ||
+        tmp_all_na.val != prev_all_na ||
+        tmp_all_na_cp.val != prev_all_na_cp ||
+        all_rbs != prev_all_rbs {
         first_lo[r] = tmp_lo.val
         first_hi[r] = tmp_hi.val
         first_non_ascii[r] = tmp_na.val
         first_na_cp[r] = tmp_na_cp.val
         has_real_bs_escape[r] = rbs
+        all_lo[r] = tmp_all_lo.val
+        all_hi[r] = tmp_all_hi.val
+        all_non_ascii[r] = tmp_all_na.val
+        all_na_cp[r] = tmp_all_na_cp.val
+        all_real_bs_escape[r] = all_rbs
         changed = true
       }
     }
@@ -1547,6 +1910,11 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let bucket_tail_entry : FixedArray[Int32] = FixedArray::make(129, 0)
   let bucket_tail_peak : FixedArray[Int32] = FixedArray::make(129, 0)
   let bucket_non_tail : FixedArray[Int32] = FixedArray::make(129, 0)
+  let bucket_all_lo : FixedArray[UInt64] = FixedArray::make(129, 0UL)
+  let bucket_all_hi : FixedArray[UInt64] = FixedArray::make(129, 0UL)
+  let bucket_all_na : FixedArray[Bool] = FixedArray::make(129, false)
+  let bucket_all_na_cp : FixedArray[Int32] = FixedArray::make(129, 0)
+  let bucket_all_rbs : FixedArray[Bool] = FixedArray::make(129, false)
   let clamp_cap = fn(v : Int32) -> Int32 {
     if v > fanout_cap {
       fanout_cap
@@ -1618,6 +1986,22 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
     let mut max_bucket_multi : Int32 = 0
     let mut max_bucket_tail_entry : Int32 = 0
     let mut max_bucket_tail_peak : Int32 = 0
+    let mut scc_finite_acyclic = !in_cycle[members[0]]
+    if scc_finite_acyclic {
+      for r in members {
+        for alt in self.rules[r].alts {
+          for elem in alt {
+            match elem {
+              RuleRef(t) =>
+                if !is_finite_acyclic[t] {
+                  scc_finite_acyclic = false
+                }
+              CharRanges(_) => ()
+            }
+          }
+        }
+      }
+    }
     if use_buckets {
       for b = 0; b < 129; b = b + 1 {
         bucket_sum[b] = 0
@@ -1626,6 +2010,11 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         bucket_max_len[b] = 0
         bucket_tail_entry[b] = 0
         bucket_tail_peak[b] = 0
+        bucket_all_lo[b] = 0UL
+        bucket_all_hi[b] = 0UL
+        bucket_all_na[b] = false
+        bucket_all_na_cp[b] = 0
+        bucket_all_rbs[b] = false
       }
     }
     if in_cycle[members[0]] {
@@ -1710,6 +2099,27 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         let mut vt_na = false
         let mut vt_na_cp : Int32 = 0
         let mut vt_real_bs = false
+        let mut alt_all_lo : UInt64 = if pure_printable_esc[r] {
+          first_lo[r]
+        } else {
+          0UL
+        }
+        let mut alt_all_hi : UInt64 = if pure_printable_esc[r] {
+          first_hi[r]
+        } else {
+          0UL
+        }
+        let mut alt_all_na = if pure_printable_esc[r] {
+          first_non_ascii[r]
+        } else {
+          false
+        }
+        let mut alt_all_na_cp : Int32 = if pure_printable_esc[r] {
+          first_na_cp[r]
+        } else {
+          0
+        }
+        let mut alt_all_rbs = false
         for ei = 0; ei < alen; ei = ei + 1 {
           match alt[ei] {
             CharRanges(ranges) => {
@@ -1722,7 +2132,22 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
               add_ranges_to_first_mask_ext(
                 ranges, elem_lo, elem_hi, elem_na, elem_na_cp,
               )
-              let elem_rbs = (elem_hi.val & bs_bit) != 0UL
+              let elem_rbs = !pure_printable_esc[r] &&
+                (elem_hi.val & bs_bit) != 0UL
+              if !pure_printable_esc[r] {
+                alt_all_lo = alt_all_lo | elem_lo.val
+                alt_all_hi = alt_all_hi | elem_hi.val
+                if elem_na.val {
+                  alt_all_na = true
+                  alt_all_na_cp = merge_single_non_ascii_cp(
+                    alt_all_na_cp,
+                    elem_na_cp.val,
+                  )
+                }
+                if elem_rbs {
+                  alt_all_rbs = true
+                }
+              }
               if ei == 0 {
                 lit_first_lo = elem_lo.val
                 lit_first_hi = elem_hi.val
@@ -1825,6 +2250,20 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
               let t_min : Int32 = if is_same_scc { 0 } else { min_len[t] }
               let t_span : Int32 = if is_same_scc { 0 } else { var_len_span[t] }
               let t_ms : Int32 = if is_same_scc { 1 } else { multi_states[t] }
+              if !pure_printable_esc[r] {
+                alt_all_lo = alt_all_lo | all_lo[t]
+                alt_all_hi = alt_all_hi | all_hi[t]
+                if all_non_ascii[t] {
+                  alt_all_na = true
+                  alt_all_na_cp = merge_single_non_ascii_cp(
+                    alt_all_na_cp,
+                    all_na_cp[t],
+                  )
+                }
+                if all_real_bs_escape[t] {
+                  alt_all_rbs = true
+                }
+              }
               alt_min_len = clamp_cap(alt_min_len + t_min)
               alt_multi = clamp_cap(alt_multi + t_ms)
               if nullable[t] {
@@ -1929,26 +2368,36 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                   var_tail_na[t]
                 let t_vt_lo = if t_has_vt {
                   var_tail_lo[t]
+                } else if is_finite_acyclic[t] {
+                  all_lo[t]
                 } else {
                   first_lo[t]
                 }
                 let t_vt_hi = if t_has_vt {
                   var_tail_hi[t]
+                } else if is_finite_acyclic[t] {
+                  all_hi[t]
                 } else {
                   first_hi[t]
                 }
                 let t_vt_na = if t_has_vt {
                   var_tail_na[t]
+                } else if is_finite_acyclic[t] {
+                  all_non_ascii[t]
                 } else {
                   first_non_ascii[t]
                 }
                 let t_vt_na_cp = if t_has_vt {
                   var_tail_na_cp[t]
+                } else if is_finite_acyclic[t] {
+                  all_na_cp[t]
                 } else {
                   first_na_cp[t]
                 }
                 let t_vt_real_bs = if t_has_vt {
                   var_tail_real_bs[t]
+                } else if is_finite_acyclic[t] {
+                  all_real_bs_escape[t]
                 } else {
                   has_real_bs_escape[t]
                 }
@@ -1973,7 +2422,9 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                     } else {
                       mult64.to_int()
                     }
-                    let add_vc = if mult_bound < t_ms {
+                    let add_vc = if t_span > 0 {
+                      mult_bound
+                    } else if mult_bound < t_ms {
                       mult_bound
                     } else {
                       t_ms
@@ -2151,6 +2602,18 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
             if alt_eff_len > bucket_max_len[b] {
               bucket_max_len[b] = alt_eff_len
             }
+            bucket_all_lo[b] = bucket_all_lo[b] | alt_all_lo
+            bucket_all_hi[b] = bucket_all_hi[b] | alt_all_hi
+            if alt_all_na {
+              bucket_all_na[b] = true
+              bucket_all_na_cp[b] = merge_single_non_ascii_cp(
+                bucket_all_na_cp[b],
+                alt_all_na_cp,
+              )
+            }
+            if alt_all_rbs {
+              bucket_all_rbs[b] = true
+            }
             if entry_run > 0 {
               let te = clamp_cap(bucket_tail_entry[b] + entry_run)
               bucket_tail_entry[b] = te
@@ -2212,6 +2675,29 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
           if bspan > scc_span {
             scc_span = bspan
           }
+          // Always merge variable-length bucket characters into `scc_vt_*` even
+          // when an unrelated alternative already populated `scc_vt_*`.
+          if scc_finite_acyclic {
+            scc_vt_lo = scc_vt_lo | bucket_all_lo[b]
+            scc_vt_hi = scc_vt_hi | bucket_all_hi[b]
+            if bucket_all_na[b] {
+              scc_vt_na = true
+              scc_vt_na_cp = merge_single_non_ascii_cp(
+                scc_vt_na_cp,
+                bucket_all_na_cp[b],
+              )
+            }
+            if bucket_all_rbs[b] {
+              scc_vt_real_bs = true
+            }
+          } else if b < 64 {
+            scc_vt_lo = scc_vt_lo | (1UL << b)
+          } else if b < 128 {
+            scc_vt_hi = scc_vt_hi | (1UL << (b - 64))
+          } else {
+            scc_vt_na = true
+            scc_vt_na_cp = -1
+          }
         }
       }
     } else {
@@ -2228,19 +2714,62 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
       if nullable[members[0]] {
         scc_tail_cyclic = true
       }
-    } else if scc_has_empty && scc_max_eff_len > scc_span {
-      scc_span = scc_max_eff_len
+    } else if scc_has_empty && scc_max_eff_len > 0 {
+      if scc_max_eff_len > scc_span {
+        scc_span = scc_max_eff_len
+      }
+      for r in members {
+        if scc_finite_acyclic {
+          scc_vt_lo = scc_vt_lo | all_lo[r]
+          scc_vt_hi = scc_vt_hi | all_hi[r]
+          if all_non_ascii[r] {
+            scc_vt_na = true
+            scc_vt_na_cp = merge_single_non_ascii_cp(scc_vt_na_cp, all_na_cp[r])
+          }
+          if all_real_bs_escape[r] {
+            scc_vt_real_bs = true
+          }
+        } else {
+          scc_vt_lo = scc_vt_lo | first_lo[r]
+          scc_vt_hi = scc_vt_hi | first_hi[r]
+          if first_non_ascii[r] {
+            scc_vt_na = true
+            scc_vt_na_cp = merge_single_non_ascii_cp(
+              scc_vt_na_cp,
+              first_na_cp[r],
+            )
+          }
+          if has_real_bs_escape[r] {
+            scc_vt_real_bs = true
+          }
+        }
+      }
     }
     if scc_span > 0 && scc_vt_lo == 0UL && scc_vt_hi == 0UL && !scc_vt_na {
       for r in members {
-        scc_vt_lo = scc_vt_lo | first_lo[r]
-        scc_vt_hi = scc_vt_hi | first_hi[r]
-        if first_non_ascii[r] {
-          scc_vt_na = true
-          scc_vt_na_cp = merge_single_non_ascii_cp(scc_vt_na_cp, first_na_cp[r])
-        }
-        if has_real_bs_escape[r] {
-          scc_vt_real_bs = true
+        if scc_finite_acyclic {
+          scc_vt_lo = scc_vt_lo | all_lo[r]
+          scc_vt_hi = scc_vt_hi | all_hi[r]
+          if all_non_ascii[r] {
+            scc_vt_na = true
+            scc_vt_na_cp = merge_single_non_ascii_cp(scc_vt_na_cp, all_na_cp[r])
+          }
+          if all_real_bs_escape[r] {
+            scc_vt_real_bs = true
+          }
+        } else {
+          scc_vt_lo = scc_vt_lo | first_lo[r]
+          scc_vt_hi = scc_vt_hi | first_hi[r]
+          if first_non_ascii[r] {
+            scc_vt_na = true
+            scc_vt_na_cp = merge_single_non_ascii_cp(
+              scc_vt_na_cp,
+              first_na_cp[r],
+            )
+          }
+          if has_real_bs_escape[r] {
+            scc_vt_real_bs = true
+          }
         }
       }
     }
@@ -2249,6 +2778,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
       scc_multi = fanout_cap
     }
     for r in members {
+      is_finite_acyclic[r] = scc_finite_acyclic
       entry_alts[r] = scc_entry
       branch_sum_alts[r] = scc_sum
       min_len[r] = scc_min_len
