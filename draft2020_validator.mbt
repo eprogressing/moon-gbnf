@@ -345,16 +345,17 @@ fn resolve_dialect_vocab_uri(
     Some(s) => s
     None => return Ok(fallback)
   }
-  let meta_res = match registry.lookup_resource(meta_uri) {
-    Some(r) => r
+  let (meta_res, meta_schema, is_builtin_root) = match
+    registry.resolve_metaschema_target(meta_uri) {
+    Some(triple) => triple
     None => return Ok(fallback)
   }
-  let vocab_map = match meta_res.schema {
+  let vocab_map = match meta_schema {
     Object(meta_obj) =>
       match meta_obj.get("$vocabulary") {
         Some(Object(vm)) => vm
         _ =>
-          if meta_res.is_builtin {
+          if is_builtin_root {
             return Ok(
               builtin_single_vocab_config(
                 meta_res.canonical_uri,

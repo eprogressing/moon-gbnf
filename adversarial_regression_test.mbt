@@ -5171,3 +5171,154 @@ test "adversarial R25/R26: exact fixed-point vocab discovery, budget fail-closed
   ).unwrap()
   assert_true(cg_az09.matches("\"a0b1c2d3e4f5g6\""))
 }
+
+///|
+test "adversarial R26/R27: anchored metaschema URIs, cyclic repeat feasibility, IDNA A-label NFC, arbitrary-size ECMA quantifiers, and multi-scalar/ordered delimiters" {
+  // 1. Codex R26-P0-01: Anchored metaschema URIs (`#d`, `#%64`, built-in `#meta`)
+  //    enforce required vocabularies and builtin single-vocab semantics across
+  //    Validator, default Decoder, forced-L2 Decoder, and `<eos>` gating.
+  let anchored_unknown =
+    #|{"$schema":"https://x.test/meta#d","$defs":{"m":{"$id":"https://x.test/meta","$anchor":"d","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://x.test/unknown":true}}}}
+  let anchored_pct =
+    #|{"$schema":"https://x.test/meta#%64","$defs":{"m":{"$id":"https://x.test/meta","$anchor":"d","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true,"https://x.test/unknown":true}}}}
+  for s_unk in [anchored_unknown, anchored_pct] {
+    assert_true(
+      @moon-gbnf.Draft202012Validator::new(s_unk)
+      is Err(@moon-gbnf.Draft202012Error::InvalidSchema(_)),
+    )
+    assert_true(@moon-gbnf.SchemaDecoder::new(s_unk) is Err(_))
+    assert_true(
+      @moon-gbnf.SchemaDecoder::new(s_unk, force_layer2=true) is Err(_),
+    )
+  }
+  let anchored_fmt =
+    #|{"$schema":"https://json-schema.org/draft/2020-12/meta/format-assertion#meta","format":"date"}
+  let v_af = @moon-gbnf.Draft202012Validator::new(anchored_fmt).unwrap()
+  assert_false(v_af.is_valid("\"bad\""))
+  assert_true(v_af.is_valid("\"2024-02-29\""))
+  for force_l2 in [false, true] {
+    let d_af = @moon-gbnf.SchemaDecoder::new(
+      anchored_fmt,
+      force_layer2=force_l2,
+    ).unwrap()
+    assert_false(d_af.matches("\"bad\""))
+    assert_true(d_af.matches("\"2024-02-29\""))
+    d_af.reset()
+    let _ = d_af.accept_str("\"bad\"")
+    assert_false(d_af.is_complete())
+    assert_eq(d_af.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+  }
+
+  // Anchored core-only metaschema disables inactive `not` anchor identically to unanchored URI.
+  let anchored_core =
+    #|{"$schema":"https://x.test/meta#d","$dynamicRef":"https://x.test/u#a","$defs":{"meta":{"$id":"https://x.test/meta","$anchor":"d","$schema":"https://json-schema.org/draft/2020-12/schema","$vocabulary":{"https://json-schema.org/draft/2020-12/vocab/core":true}},"u":{"$id":"https://x.test/u","$schema":"https://json-schema.org/draft/2020-12/schema","$dynamicAnchor":"a","type":"string"}},"not":{"$dynamicAnchor":"a"}}
+  let v_ac = @moon-gbnf.Draft202012Validator::new(anchored_core).unwrap()
+  assert_false(v_ac.is_valid("false"))
+  assert_true(v_ac.is_valid("\"ok\""))
+  for force_l2 in [false, true] {
+    let d_ac = @moon-gbnf.SchemaDecoder::new(
+      anchored_core,
+      force_layer2=force_l2,
+    ).unwrap()
+    assert_false(d_ac.matches("false"))
+    assert_true(d_ac.matches("\"ok\""))
+  }
+
+  // 2. Codex R26-P1-01: Cyclic repetition of variable-length body
+  //    `^(?:(?:a|b|c){1,690})+$` is rejected statically by both direct Layer 1
+  //    exports, while canonical SchemaDecoder accepts `"a".repeat(682)` cleanly.
+  let cyc_pat = "{\"type\":\"string\",\"pattern\":\"^(?:(?:a|b|c){1,690})+$\"}"
+  match @moon-gbnf.compile_json_schema(cyc_pat) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("safe active-stack threshold"))
+    _ =>
+      abort("expected safe active-stack threshold rejection on cyclic repeat")
+  }
+  match @moon-gbnf.json_schema_to_gbnf(cyc_pat) {
+    Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+      assert_true(msg.contains("safe active-stack threshold"))
+    _ =>
+      abort(
+        "expected safe active-stack threshold GBNF rejection on cyclic repeat",
+      )
+  }
+  let a682 = StringBuilder()
+  a682.write_char('"')
+  for _i = 0; _i < 682; _i = _i + 1 {
+    a682.write_char('a')
+  }
+  a682.write_char('"')
+  let d_cyc = @moon-gbnf.SchemaDecoder::new(cyc_pat).unwrap()
+  assert_true(d_cyc.matches(a682.to_string()))
+
+  // 3. Codex R26-P1-02: RFC 5891 §5.4 rejects non-NFC IDNA A-labels (`xn--e-xbb.org`)
+  //    while accepting NFC A-labels (`xn--9ca.org`) and UTS #46 U-labels (`cafe\u0301.com`).
+  let s_idn = "{\"type\":\"string\",\"format\":\"idn-hostname\"}"
+  let v_idn = @moon-gbnf.Draft202012Validator::new(s_idn, format_assertion=true).unwrap()
+  assert_false(v_idn.is_valid("\"xn--e-xbb.org\""))
+  assert_true(v_idn.is_valid("\"xn--9ca.org\""))
+  assert_true(v_idn.is_valid("\"cafe\\u0301.com\""))
+  for force_l2 in [false, true] {
+    let d_idn = @moon-gbnf.SchemaDecoder::new(
+      s_idn,
+      format_assertion=true,
+      force_layer2=force_l2,
+    ).unwrap()
+    assert_false(d_idn.matches("\"xn--e-xbb.org\""))
+    assert_true(d_idn.matches("\"xn--9ca.org\""))
+    d_idn.reset()
+    let _ = d_idn.accept_str("\"xn--e-xbb.org\"")
+    assert_false(d_idn.is_complete())
+    assert_eq(d_idn.allowed_token_ids(["<eos>"], eos_token_id=0), [])
+  }
+  // Hostname format also rejects non-NFC A-labels per RFC 5891 §5.4.
+  assert_false(@moon-gbnf.validate_format_value("hostname", "xn--e-xbb.org"))
+  assert_true(@moon-gbnf.validate_format_value("hostname", "xn--9ca.org"))
+
+  // 4. Codex R26-P2-01: Arbitrary-size ECMA quantifier bounds compare exact decimal digits.
+  let s_fmt_re = "{\"type\":\"string\",\"format\":\"regex\"}"
+  let v_re = @moon-gbnf.Draft202012Validator::new(
+    s_fmt_re,
+    format_assertion=true,
+  ).unwrap()
+  assert_false(v_re.is_valid("\"a{1000000001,1000000000}\""))
+  assert_true(v_re.is_valid("\"a{999999999,1000000000}\""))
+  let v_pat_big = @moon-gbnf.Draft202012Validator::new(
+    "{\"pattern\":\"^(?:z|a{999999999,1000000000})$\"}",
+  ).unwrap()
+  assert_true(v_pat_big.is_valid("\"z\""))
+  assert_false(v_pat_big.is_valid("\"a\""))
+
+  // 5. Codex R26-P2-02 & Gemini R26-P2-01: Safe disjoint multi-scalar non-ASCII
+  //    classes and sequence-ordered delimiters compile cleanly in Layer 1.
+  let cg_grk_cls = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:[αβ]{1,350}[γδ]){7}$\"}",
+  ).unwrap()
+  assert_true(cg_grk_cls.matches("\"αγαγαγαγαγαγαγ\""))
+
+  let cg_emj_cls = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:[😀😁]{1,350}[😂😃]){7}$\"}",
+  ).unwrap()
+  assert_true(
+    cg_emj_cls.matches(
+      "\"😀😂😁😃😀😂😁😃😀😂😁😃😀😂\"",
+    ),
+  )
+
+  let cg_abba = @moon-gbnf.compile_json_schema(
+    "{\"type\":\"string\",\"pattern\":\"^(?:(?:ab){1,350}ba){7}$\"}",
+  ).unwrap()
+  assert_true(cg_abba.matches("\"abbaabbaabbaabbaabbaabbaabba\""))
+
+  // Control: overlapping `^(?:(?:ab){1,350}ab){7}$` & `^(?:(?:ab){1,350}a?b){7}$` remain rejected.
+  for bad_ord in ["^(?:(?:ab){1,350}ab){7}$", "^(?:(?:ab){1,350}a?b){7}$"] {
+    match
+      @moon-gbnf.compile_json_schema(
+        "{\"type\":\"string\",\"pattern\":\"" + bad_ord + "\"}",
+      ) {
+      Err(@moon-gbnf.SchemaError::UnsupportedSchema(msg)) =>
+        assert_true(msg.contains("safe active-stack threshold"))
+      _ => abort("expected rejection on " + bad_ord)
+    }
+  }
+}

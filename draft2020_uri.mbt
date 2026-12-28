@@ -948,7 +948,9 @@ fn is_map_subschema_keyword(key : String) -> Bool {
 /// trailing empty `#` fragment per Core §8.2.1).
 fn is_default_draft2020_dialect(dialect_uri : String?) -> Bool {
   match dialect_uri {
-    Some(d) => strip_empty_fragment(d) == default_draft2020_metaschema_uri
+    Some(d) =>
+      strip_empty_fragment(d) == default_draft2020_metaschema_uri ||
+      d == "https://json-schema.org/draft/2020-12/schema#meta"
     None => true
   }
 }
@@ -981,10 +983,76 @@ fn builtin_single_vocab_schema_flags(uri : String) -> (Bool, Bool, Bool)? {
 }
 
 ///|
+/// Resolve a `$schema` metaschema URI (including anchored URIs such as
+/// `https://x.test/meta#d`, percent-encoded `#%64`, built-in `#meta`, or JSON
+/// Pointer fragments `#/$defs/m`) to `(owner_resource, target_schema, is_builtin_root)`.
+fn SchemaRegistry::resolve_metaschema_target(
+  self : SchemaRegistry,
+  meta_uri : String,
+) -> (SchemaResource, Json, Bool)? {
+  let (base_uri, frag_opt) = split_uri_fragment(meta_uri)
+  let base_res = if base_uri.length() == 0 {
+    self.root_res
+  } else {
+    match self.lookup_resource(base_uri) {
+      Some(r) => r
+      None => return None
+    }
+  }
+  match frag_opt {
+    None | Some("") => Some((base_res, base_res.schema, base_res.is_builtin))
+    Some(frag) =>
+      match percent_decode_utf8(frag) {
+        Err(_) => None
+        Ok(decoded) =>
+          if decoded.has_prefix("/") {
+            match self.traverse_pointer_with_resources(base_res, decoded) {
+              Some((active_res, target_json, rel_ptr, _)) =>
+                Some(
+                  (
+                    active_res,
+                    target_json,
+                    active_res.is_builtin && rel_ptr.length() == 0,
+                  ),
+                )
+              None => None
+            }
+          } else {
+            match base_res.dynamic_anchors.get(decoded) {
+              Some((sub, ptr_node)) =>
+                Some(
+                  (
+                    base_res,
+                    sub,
+                    base_res.is_builtin &&
+                    ptr_node.to_pointer_string().length() == 0,
+                  ),
+                )
+              None =>
+                match base_res.anchors.get(decoded) {
+                  Some((sub, ptr_node)) =>
+                    Some(
+                      (
+                        base_res,
+                        sub,
+                        base_res.is_builtin &&
+                        ptr_node.to_pointer_string().length() == 0,
+                      ),
+                    )
+                  None => None
+                }
+            }
+          }
+      }
+  }
+}
+
+///|
 /// Derive effective `(applicator, unevaluated, content)` schema-position flags
-/// for a registered metaschema resource directly from `self.resources` so
-/// post-initialization traversals (`traverse_pointer_with_resources`,
-/// `preindex_enum_cache`) can never diverge from `resolve_dialect_vocab_uri`.
+/// for a registered metaschema resource directly from `self.resources` (including
+/// anchored or JSON-Pointer `$schema` URIs) so post-initialization traversals
+/// (`traverse_pointer_with_resources`, `preindex_enum_cache`) and fixed-point
+/// indexing can never diverge from `resolve_dialect_vocab_uri`.
 fn SchemaRegistry::lookup_vocab_flags(
   self : SchemaRegistry,
   dialect_uri : String?,
@@ -993,14 +1061,15 @@ fn SchemaRegistry::lookup_vocab_flags(
     Some(s) => s
     None => return (true, true, true)
   }
-  let meta_res = match self.lookup_resource(meta_uri) {
-    Some(r) => r
+  let (meta_res, meta_schema, is_builtin_root) = match
+    self.resolve_metaschema_target(meta_uri) {
+    Some(triple) => triple
     None => return (true, true, true)
   }
-  match extract_metaschema_vocab_flags(meta_res.schema) {
+  match extract_metaschema_vocab_flags(meta_schema) {
     Some(flags) => flags
     None =>
-      if meta_res.is_builtin {
+      if is_builtin_root {
         builtin_single_vocab_schema_flags(meta_res.canonical_uri).unwrap_or(
           (true, true, true),
         )

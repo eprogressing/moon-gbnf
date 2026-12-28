@@ -153,14 +153,15 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
-## Unicode Character Database (UCD) 16.0.0 Property Range Tables
+## Unicode Character Database (UCD) 16.0.0 Property Range & NFC Normalization Tables
 
-- **Component**: 69 compact inclusive `[start, end]` Unicode scalar value range tables derived from the Unicode Character Database 16.0.0 (`General_Category` 30 categories, key binary properties such as `White_Space`/`ASCII_Hex_Digit`/`ID_Start`/`ID_Continue`/`Alphabetic`/`Uppercase`/`Lowercase`/`Default_Ignorable_Code_Point`/`Noncharacter_Code_Point`/`Emoji`, and distinct `Script` / `Script_Extensions` tables) for offline zero-FFI ECMAScript RegExp Unicode (`/u`) property escapes `\p{...}` / `\P{...}`
-- **Upstream Source**: <https://www.unicode.org/Public/16.0.0/ucd/> (`UnicodeData.txt`, `PropList.txt`, `DerivedCoreProperties.txt`, `Scripts.txt`, `ScriptExtensions.txt`, `emoji/emoji-data.txt`)
+- **Component**: 69 compact inclusive `[start, end]` Unicode scalar value range tables derived from the Unicode Character Database 16.0.0 (`General_Category` 30 categories, key binary properties such as `White_Space`/`ASCII_Hex_Digit`/`ID_Start`/`ID_Continue`/`Alphabetic`/`Uppercase`/`Lowercase`/`Default_Ignorable_Code_Point`/`Noncharacter_Code_Point`/`Emoji`, and distinct `Script` / `Script_Extensions` tables) for offline zero-FFI ECMAScript RegExp Unicode (`/u`) property escapes `\p{...}` / `\P{...}`, plus exact Unicode 16.0.0 UAX #15 canonical decomposition, Canonical Combining Class (CCC), and primary canonical composition tables for offline zero-FFI RFC 5891 §5.4 IDNA A-label NFC validation
+- **Upstream Source**: <https://www.unicode.org/Public/16.0.0/ucd/> (`UnicodeData.txt`, `CompositionExclusions.txt`, `PropList.txt`, `DerivedCoreProperties.txt`, `Scripts.txt`, `ScriptExtensions.txt`, `emoji/emoji-data.txt`)
 - **License**: **Unicode License v3** (OSI-approved `Unicode-3.0`; verbatim copy distributed at [`licenses/LICENSE-unicode-v3.txt`](licenses/LICENSE-unicode-v3.txt))
-- **File in `moon-gbnf` containing derived tables**:
+- **Files in `moon-gbnf` containing derived tables**:
   - `ecma_unicode_tables.mbt`
-- **Scope Note**: The numeric code-point range data arrays in `ecma_unicode_tables.mbt` are derived from Unicode Character Database 16.0.0 Data Files and are distributed under the Unicode License v3 notice below. All surrounding MoonBit binary-search and regex engine code is original work licensed under the Apache License, Version 2.0 (`LICENSE` and `NOTICE`).
+  - `unicode_nfc_tables.mbt`
+- **Scope Note**: The numeric code-point range and canonical normalization data arrays in `ecma_unicode_tables.mbt` and `unicode_nfc_tables.mbt` are derived from Unicode Character Database 16.0.0 Data Files and are distributed under the Unicode License v3 notice below. All surrounding MoonBit binary-search, normalization, and regex engine code is original work licensed under the Apache License, Version 2.0 (`LICENSE` and `NOTICE`).
 
 ### Verbatim Upstream Copyright Notice and Unicode License v3 Text
 

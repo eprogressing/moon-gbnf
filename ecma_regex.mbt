@@ -959,16 +959,43 @@ fn EcmaParser::parse_group(self : EcmaParser) -> Result[EcmaNode, String] {
 }
 
 ///|
-fn EcmaParser::read_quant_uint(self : EcmaParser) -> Int32? {
-  let mut val = 0
+/// Compare two canonical unsigned decimal digit strings (no leading zeros except `"0"`).
+fn compare_decimal_digits(a : String, b : String) -> Int32 {
+  if a.length() != b.length() {
+    return if a.length() < b.length() { -1 } else { 1 }
+  }
+  let n = a.length()
+  for i = 0; i < n; i = i + 1 {
+    let ca = a[i]
+    let cb = b[i]
+    if ca != cb {
+      return if ca < cb { -1 } else { 1 }
+    }
+  }
+  0
+}
+
+///|
+fn EcmaParser::read_quant_uint(self : EcmaParser) -> (Int32, String)? {
+  let mut val : Int32 = 0
   let mut count = 0
+  let digits = StringBuilder()
+  let mut seen_nonzero = false
   while true {
     match self.peek() {
       Some(c) if ecma_is_ascii_digit(c) => {
         let _ = self.advance()
         count += 1
+        if c != '0' {
+          seen_nonzero = true
+        }
+        if seen_nonzero {
+          digits.write_char(c)
+        }
+        let d = c.to_int() - 48
         if val < 100_000_000 {
-          val = val * 10 + (c.to_int() - 48)
+          let next = val * 10 + d
+          val = if next > 100_000_000 { 100_000_000 } else { next }
         }
       }
       _ => break
@@ -977,7 +1004,8 @@ fn EcmaParser::read_quant_uint(self : EcmaParser) -> Int32? {
   if count == 0 {
     None
   } else {
-    Some(val)
+    let canon = if seen_nonzero { digits.to_string() } else { "0" }
+    Some((val, canon))
   }
 }
 
@@ -986,8 +1014,8 @@ fn EcmaParser::parse_brace_quant(
   self : EcmaParser,
 ) -> Result[(Int32, Int32?), String] {
   // '{' already consumed
-  let min_v = match self.read_quant_uint() {
-    Some(v) => v
+  let (min_v, min_digits) = match self.read_quant_uint() {
+    Some(pair) => pair
     None => return Err("invalid brace quantifier")
   }
   match self.advance() {
@@ -997,14 +1025,14 @@ fn EcmaParser::parse_brace_quant(
         let _ = self.advance()
         Ok((min_v, None))
       } else {
-        let max_v = match self.read_quant_uint() {
-          Some(v) => v
+        let (max_v, max_digits) = match self.read_quant_uint() {
+          Some(pair) => pair
           None => return Err("invalid brace quantifier upper bound")
         }
         if self.advance() != Some('}') {
           return Err("unterminated brace quantifier")
         }
-        if max_v < min_v {
+        if compare_decimal_digits(max_digits, min_digits) < 0 {
           return Err("quantifier range out of order")
         }
         Ok((min_v, Some(max_v)))

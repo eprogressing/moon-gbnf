@@ -1190,6 +1190,10 @@ fn idna_decode_and_validate_alabel(label_ascii : Array[Int32]) -> Array[Int32]? 
       }
     None => return None
   }
+  // RFC 5891 §5.4: decoded A-label MUST be in Unicode Normalization Form C (NFC)
+  if !idna_is_nfc(decoded) {
+    return None
+  }
   if !idna_validate_ulabel_cps(decoded) {
     return None
   }

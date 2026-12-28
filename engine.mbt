@@ -1157,39 +1157,47 @@ fn CompiledGrammar::probe_shared_prefix_overflow(
 }
 
 ///|
-/// Merge single-non-ASCII-codepoint tracking (`0` = none, `cp > 0` = single
-/// exact non-ASCII Unicode scalar value, `-1` = multiple/range non-ASCII).
-fn merge_single_non_ascii_cp(cur : Int32, add : Int32) -> Int32 {
-  if add == 0 {
-    cur
-  } else if cur == 0 {
-    add
-  } else if cur == add {
-    cur
+/// Accumulate non-ASCII Unicode scalars `[ns, ne]` (`ns >= 128`) into a sound
+/// 2-hash 64-bit Bloom bitmask `(m1, m2)`. Ranges wider than 63 scalars saturate
+/// both masks to `0xFFFFFFFFFFFFFFFFUL` so overlap checks remain 100% sound
+/// (zero false negatives) while keeping disjoint multi-character non-ASCII classes
+/// (e.g. `[αβ]` vs `[γδ]`, `[😀😁]` vs `[😂😃]`) distinct in O(1) with zero allocation.
+fn add_na_range_to_bloom(
+  ns : Int32,
+  ne : Int32,
+  m1 : Ref[UInt64],
+  m2 : Ref[UInt64],
+) -> Unit {
+  if ne - ns >= 64 {
+    m1.val = 0xFFFFFFFFFFFFFFFFUL
+    m2.val = 0xFFFFFFFFFFFFFFFFUL
   } else {
-    -1
+    for cp = ns; cp <= ne; cp = cp + 1 {
+      let b1 = cp & 63
+      let b2 = ((cp.reinterpret_as_uint() * 2654435761U) >> 26).reinterpret_as_int() &
+        63
+      m1.val = m1.val | (1UL << b1)
+      m2.val = m2.val | (1UL << b2)
+    }
   }
 }
 
 ///|
-/// Accumulate ASCII (`0..127`), non-ASCII (`>= 128`), and exact single-non-ASCII
-/// codepoint tracking from `ranges` into `(lo, hi, non_ascii, na_cp)`.
+/// Accumulate ASCII (`0..127`), non-ASCII (`>= 128`), and sound 2-hash non-ASCII
+/// Bloom bitmasks from `ranges` into `(lo, hi, non_ascii, na_m1, na_m2)`.
 fn add_ranges_to_first_mask_ext(
   ranges : Array[CharRange],
   lo : Ref[UInt64],
   hi : Ref[UInt64],
   non_ascii : Ref[Bool],
-  na_cp : Ref[Int32],
+  na_m1 : Ref[UInt64],
+  na_m2 : Ref[UInt64],
 ) -> Unit {
   for r in ranges {
     if r.end >= 128 {
       non_ascii.val = true
       let ns = if r.start >= 128 { r.start } else { 128 }
-      if ns == r.end {
-        na_cp.val = merge_single_non_ascii_cp(na_cp.val, ns)
-      } else {
-        na_cp.val = -1
-      }
+      add_na_range_to_bloom(ns, r.end, na_m1, na_m2)
     }
     let s = r.start
     let e = if r.end < 127 { r.end } else { 127 }
@@ -1203,19 +1211,6 @@ fn add_ranges_to_first_mask_ext(
       }
     }
   }
-}
-
-///|
-/// Accumulate ASCII (`0..127`) and non-ASCII (`>= 128`) starting-terminal bits
-/// from `ranges` into `(lo, hi, non_ascii)`.
-fn add_ranges_to_first_mask(
-  ranges : Array[CharRange],
-  lo : Ref[UInt64],
-  hi : Ref[UInt64],
-  non_ascii : Ref[Bool],
-) -> Unit {
-  let dummy_cp : Ref[Int32] = { val: 0, }
-  add_ranges_to_first_mask_ext(ranges, lo, hi, non_ascii, dummy_cp)
 }
 
 ///|
@@ -1618,12 +1613,14 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let first_lo : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
   let first_hi : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
   let first_non_ascii : FixedArray[Bool] = FixedArray::make(num_rules, false)
-  let first_na_cp : FixedArray[Int32] = FixedArray::make(num_rules, 0)
+  let first_na_m1 : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
+  let first_na_m2 : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
   let has_real_bs_escape : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let all_lo : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
   let all_hi : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
   let all_non_ascii : FixedArray[Bool] = FixedArray::make(num_rules, false)
-  let all_na_cp : FixedArray[Int32] = FixedArray::make(num_rules, 0)
+  let all_na_m1 : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
+  let all_na_m2 : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
   let all_real_bs_escape : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let pure_printable_esc : FixedArray[Bool] = FixedArray::make(num_rules, false)
   for r = 0; r < num_rules; r = r + 1 {
@@ -1648,8 +1645,15 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let var_tail_lo : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
   let var_tail_hi : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
   let var_tail_na : FixedArray[Bool] = FixedArray::make(num_rules, false)
-  let var_tail_na_cp : FixedArray[Int32] = FixedArray::make(num_rules, 0)
+  let var_tail_na_m1 : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
+  let var_tail_na_m2 : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
   let var_tail_real_bs : FixedArray[Bool] = FixedArray::make(num_rules, false)
+  let var_body_lo : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
+  let var_body_hi : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
+  let var_body_na : FixedArray[Bool] = FixedArray::make(num_rules, false)
+  let var_body_na_m1 : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
+  let var_body_na_m2 : FixedArray[UInt64] = FixedArray::make(num_rules, 0UL)
+  let var_body_real_bs : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let is_finite_acyclic : FixedArray[Bool] = FixedArray::make(num_rules, false)
   let fanout_cap : Int32 = 100_000
   let adj : Array[Array[Int32]] = Array(capacity=num_rules)
@@ -1747,11 +1751,13 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let tmp_lo : Ref[UInt64] = { val: 0UL, }
   let tmp_hi : Ref[UInt64] = { val: 0UL, }
   let tmp_na : Ref[Bool] = { val: false, }
-  let tmp_na_cp : Ref[Int32] = { val: 0, }
+  let tmp_na_m1 : Ref[UInt64] = { val: 0UL, }
+  let tmp_na_m2 : Ref[UInt64] = { val: 0UL, }
   let tmp_all_lo : Ref[UInt64] = { val: 0UL, }
   let tmp_all_hi : Ref[UInt64] = { val: 0UL, }
   let tmp_all_na : Ref[Bool] = { val: false, }
-  let tmp_all_na_cp : Ref[Int32] = { val: 0, }
+  let tmp_all_na_m1 : Ref[UInt64] = { val: 0UL, }
+  let tmp_all_na_m2 : Ref[UInt64] = { val: 0UL, }
   while changed && iters < 64 {
     changed = false
     iters += 1
@@ -1759,22 +1765,26 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
       let prev_lo = first_lo[r]
       let prev_hi = first_hi[r]
       let prev_na = first_non_ascii[r]
-      let prev_na_cp = first_na_cp[r]
+      let prev_na_m1 = first_na_m1[r]
+      let prev_na_m2 = first_na_m2[r]
       let prev_rbs = has_real_bs_escape[r]
       let prev_all_lo = all_lo[r]
       let prev_all_hi = all_hi[r]
       let prev_all_na = all_non_ascii[r]
-      let prev_all_na_cp = all_na_cp[r]
+      let prev_all_na_m1 = all_na_m1[r]
+      let prev_all_na_m2 = all_na_m2[r]
       let prev_all_rbs = all_real_bs_escape[r]
       tmp_lo.val = prev_lo
       tmp_hi.val = prev_hi
       tmp_na.val = prev_na
-      tmp_na_cp.val = prev_na_cp
+      tmp_na_m1.val = prev_na_m1
+      tmp_na_m2.val = prev_na_m2
       let mut rbs = prev_rbs
       tmp_all_lo.val = prev_all_lo
       tmp_all_hi.val = prev_all_hi
       tmp_all_na.val = prev_all_na
-      tmp_all_na_cp.val = prev_all_na_cp
+      tmp_all_na_m1.val = prev_all_na_m1
+      tmp_all_na_m2.val = prev_all_na_m2
       let mut all_rbs = prev_all_rbs
       let is_pure_esc = pure_printable_esc[r]
       for alt in self.rules[r].alts {
@@ -1784,7 +1794,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
             CharRanges(ranges) => {
               if !is_pure_esc {
                 add_ranges_to_first_mask_ext(
-                  ranges, tmp_all_lo, tmp_all_hi, tmp_all_na, tmp_all_na_cp,
+                  ranges, tmp_all_lo, tmp_all_hi, tmp_all_na, tmp_all_na_m1, tmp_all_na_m2,
                 )
                 for cr in ranges {
                   if cr.start <= 0x5C && cr.end >= 0x5C {
@@ -1796,7 +1806,7 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
               if alt_null {
                 let before_hi = tmp_hi.val
                 add_ranges_to_first_mask_ext(
-                  ranges, tmp_lo, tmp_hi, tmp_na, tmp_na_cp,
+                  ranges, tmp_lo, tmp_hi, tmp_na, tmp_na_m1, tmp_na_m2,
                 )
                 if !is_pure_esc &&
                   ((tmp_hi.val & bs_bit) != 0UL || (before_hi & bs_bit) != 0UL) {
@@ -1816,10 +1826,8 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                 tmp_all_hi.val = tmp_all_hi.val | all_hi[t]
                 if all_non_ascii[t] {
                   tmp_all_na.val = true
-                  tmp_all_na_cp.val = merge_single_non_ascii_cp(
-                    tmp_all_na_cp.val,
-                    all_na_cp[t],
-                  )
+                  tmp_all_na_m1.val = tmp_all_na_m1.val | all_na_m1[t]
+                  tmp_all_na_m2.val = tmp_all_na_m2.val | all_na_m2[t]
                 }
                 if all_real_bs_escape[t] {
                   all_rbs = true
@@ -1830,10 +1838,8 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                 tmp_hi.val = tmp_hi.val | first_hi[t]
                 if first_non_ascii[t] {
                   tmp_na.val = true
-                  tmp_na_cp.val = merge_single_non_ascii_cp(
-                    tmp_na_cp.val,
-                    first_na_cp[t],
-                  )
+                  tmp_na_m1.val = tmp_na_m1.val | first_na_m1[t]
+                  tmp_na_m2.val = tmp_na_m2.val | first_na_m2[t]
                 }
                 if has_real_bs_escape[t] {
                   rbs = true
@@ -1872,28 +1878,33 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         tmp_all_lo.val = tmp_lo.val
         tmp_all_hi.val = tmp_hi.val
         tmp_all_na.val = tmp_na.val
-        tmp_all_na_cp.val = tmp_na_cp.val
+        tmp_all_na_m1.val = tmp_na_m1.val
+        tmp_all_na_m2.val = tmp_na_m2.val
         all_rbs = false
       }
       if tmp_lo.val != prev_lo ||
         tmp_hi.val != prev_hi ||
         tmp_na.val != prev_na ||
-        tmp_na_cp.val != prev_na_cp ||
+        tmp_na_m1.val != prev_na_m1 ||
+        tmp_na_m2.val != prev_na_m2 ||
         rbs != prev_rbs ||
         tmp_all_lo.val != prev_all_lo ||
         tmp_all_hi.val != prev_all_hi ||
         tmp_all_na.val != prev_all_na ||
-        tmp_all_na_cp.val != prev_all_na_cp ||
+        tmp_all_na_m1.val != prev_all_na_m1 ||
+        tmp_all_na_m2.val != prev_all_na_m2 ||
         all_rbs != prev_all_rbs {
         first_lo[r] = tmp_lo.val
         first_hi[r] = tmp_hi.val
         first_non_ascii[r] = tmp_na.val
-        first_na_cp[r] = tmp_na_cp.val
+        first_na_m1[r] = tmp_na_m1.val
+        first_na_m2[r] = tmp_na_m2.val
         has_real_bs_escape[r] = rbs
         all_lo[r] = tmp_all_lo.val
         all_hi[r] = tmp_all_hi.val
         all_non_ascii[r] = tmp_all_na.val
-        all_na_cp[r] = tmp_all_na_cp.val
+        all_na_m1[r] = tmp_all_na_m1.val
+        all_na_m2[r] = tmp_all_na_m2.val
         all_real_bs_escape[r] = all_rbs
         changed = true
       }
@@ -1913,7 +1924,8 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   let bucket_all_lo : FixedArray[UInt64] = FixedArray::make(129, 0UL)
   let bucket_all_hi : FixedArray[UInt64] = FixedArray::make(129, 0UL)
   let bucket_all_na : FixedArray[Bool] = FixedArray::make(129, false)
-  let bucket_all_na_cp : FixedArray[Int32] = FixedArray::make(129, 0)
+  let bucket_all_na_m1 : FixedArray[UInt64] = FixedArray::make(129, 0UL)
+  let bucket_all_na_m2 : FixedArray[UInt64] = FixedArray::make(129, 0UL)
   let bucket_all_rbs : FixedArray[Bool] = FixedArray::make(129, false)
   let clamp_cap = fn(v : Int32) -> Int32 {
     if v > fanout_cap {
@@ -1925,21 +1937,23 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
   // When comparing two character masks for variable-length synchronization:
   // 1. Ignore the synthetic JSON escape backslash (`'\\'`, ASCII 92 = bit 28 of
   //    `hi`) ONLY when at least one side has `real_bs == false` (pure printable
-  //    JSON `\uXXXX` escapes like `("a"|"\\u0061")` vs `("b"|"\\u0062")`), while
-  //    preserving `'\\'` whenever both sides match real JSON escapes (`\\`, `\"`,
-  //    `\n`, `\t`, `\r`, `\b`, `\f`, `\u0000..\u001F`).
-  // 2. When both sides have exact single non-ASCII code points (`na_cp > 0`),
-  //    distinguish distinct Unicode scalars (e.g. `α` vs `β`).
+  //    JSON `\uXXXX` escapes), while preserving `'\\'` whenever both sides match
+  //    real JSON escapes (`\\`, `\"`, `\n`, `\t`, `\r`, `\b`, `\f`, `\u0000..\u001F`).
+  // 2. Use sound 2-hash 64-bit Bloom masks `(na_m1, na_m2)` to distinguish
+  //    disjoint non-ASCII sets (`[αβ]` vs `[γδ]`, `[😀😁]` vs `[😂😃]`) with zero
+  //    false negatives.
   let masks_overlap_var_sync = fn(
     a_lo : UInt64,
     a_hi : UInt64,
     a_na : Bool,
-    a_na_cp : Int32,
+    a_na_m1 : UInt64,
+    a_na_m2 : UInt64,
     a_real_bs : Bool,
     b_lo : UInt64,
     b_hi : UInt64,
     b_na : Bool,
-    b_na_cp : Int32,
+    b_na_m1 : UInt64,
+    b_na_m2 : UInt64,
     b_real_bs : Bool,
   ) -> Bool {
     let strip_bs = !(a_real_bs && b_real_bs)
@@ -1951,7 +1965,8 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
     let eff_b_hi = if strip_bs && a_has_nb && b_has_nb { b_hi_nb } else { b_hi }
     let na_ov = a_na &&
       b_na &&
-      (a_na_cp < 0 || b_na_cp < 0 || a_na_cp == b_na_cp)
+      (a_na_m1 & b_na_m1) != 0UL &&
+      (a_na_m2 & b_na_m2) != 0UL
     (a_lo & b_lo) != 0UL || (eff_a_hi & eff_b_hi) != 0UL || na_ov
   }
   for sid = scc_members.length() - 1; sid >= 0; sid = sid - 1 {
@@ -1977,8 +1992,17 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
     let mut scc_vt_lo : UInt64 = 0UL
     let mut scc_vt_hi : UInt64 = 0UL
     let mut scc_vt_na = false
-    let mut scc_vt_na_cp : Int32 = 0
+    let mut scc_vt_na_m1 : UInt64 = 0UL
+    let mut scc_vt_na_m2 : UInt64 = 0UL
     let mut scc_vt_real_bs = false
+    let mut scc_vb_lo : UInt64 = 0UL
+    let mut scc_vb_hi : UInt64 = 0UL
+    let mut scc_vb_na = false
+    let mut scc_vb_na_m1 : UInt64 = 0UL
+    let mut scc_vb_na_m2 : UInt64 = 0UL
+    let mut scc_vb_real_bs = false
+    let mut bucket_first_na_m1 : UInt64 = 0UL
+    let mut bucket_first_na_m2 : UInt64 = 0UL
     let mut has_recursive_mult = false
     let mut null_peak_sum : Int32 = 0
     let mut null_multi_sum : Int32 = 0
@@ -2013,7 +2037,8 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         bucket_all_lo[b] = 0UL
         bucket_all_hi[b] = 0UL
         bucket_all_na[b] = false
-        bucket_all_na_cp[b] = 0
+        bucket_all_na_m1[b] = 0UL
+        bucket_all_na_m2[b] = 0UL
         bucket_all_rbs[b] = false
       }
     }
@@ -2036,10 +2061,14 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         tmp_lo.val = 0UL
         tmp_hi.val = 0UL
         tmp_na.val = false
+        tmp_na_m1.val = 0UL
+        tmp_na_m2.val = 0UL
         for ei = 0; ei < alen; ei = ei + 1 {
           match alt[ei] {
             CharRanges(ranges) => {
-              add_ranges_to_first_mask(ranges, tmp_lo, tmp_hi, tmp_na)
+              add_ranges_to_first_mask_ext(
+                ranges, tmp_lo, tmp_hi, tmp_na, tmp_na_m1, tmp_na_m2,
+              )
               alt_entry += 1
               alt_is_null = false
               break
@@ -2049,6 +2078,8 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
               tmp_hi.val = tmp_hi.val | first_hi[t]
               if first_non_ascii[t] {
                 tmp_na.val = true
+                tmp_na_m1.val = tmp_na_m1.val | first_na_m1[t]
+                tmp_na_m2.val = tmp_na_m2.val | first_na_m2[t]
               }
               let e_contrib : Int32 = if scc_id[t] == sid {
                 1
@@ -2083,7 +2114,8 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         let elem_lo : Ref[UInt64] = { val: 0UL, }
         let elem_hi : Ref[UInt64] = { val: 0UL, }
         let elem_na : Ref[Bool] = { val: false, }
-        let elem_na_cp : Ref[Int32] = { val: 0, }
+        let elem_na_m1 : Ref[UInt64] = { val: 0UL, }
+        let elem_na_m2 : Ref[UInt64] = { val: 0UL, }
         let mut alt_min_len : Int32 = 0
         let mut alt_multi : Int32 = 0
         let mut alt_has_ref = false
@@ -2097,8 +2129,16 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         let mut vt_lo : UInt64 = 0UL
         let mut vt_hi : UInt64 = 0UL
         let mut vt_na = false
-        let mut vt_na_cp : Int32 = 0
+        let mut vt_na_m1 : UInt64 = 0UL
+        let mut vt_na_m2 : UInt64 = 0UL
         let mut vt_real_bs = false
+        let mut vb_lo : UInt64 = 0UL
+        let mut vb_hi : UInt64 = 0UL
+        let mut vb_na = false
+        let mut vb_na_m1 : UInt64 = 0UL
+        let mut vb_na_m2 : UInt64 = 0UL
+        let mut vb_real_bs = false
+        let mut vt_in_body = false
         let mut alt_all_lo : UInt64 = if pure_printable_esc[r] {
           first_lo[r]
         } else {
@@ -2114,10 +2154,15 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         } else {
           false
         }
-        let mut alt_all_na_cp : Int32 = if pure_printable_esc[r] {
-          first_na_cp[r]
+        let mut alt_all_na_m1 : UInt64 = if pure_printable_esc[r] {
+          first_na_m1[r]
         } else {
-          0
+          0UL
+        }
+        let mut alt_all_na_m2 : UInt64 = if pure_printable_esc[r] {
+          first_na_m2[r]
+        } else {
+          0UL
         }
         let mut alt_all_rbs = false
         for ei = 0; ei < alen; ei = ei + 1 {
@@ -2128,9 +2173,10 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
               elem_lo.val = 0UL
               elem_hi.val = 0UL
               elem_na.val = false
-              elem_na_cp.val = 0
+              elem_na_m1.val = 0UL
+              elem_na_m2.val = 0UL
               add_ranges_to_first_mask_ext(
-                ranges, elem_lo, elem_hi, elem_na, elem_na_cp,
+                ranges, elem_lo, elem_hi, elem_na, elem_na_m1, elem_na_m2,
               )
               let elem_rbs = !pure_printable_esc[r] &&
                 (elem_hi.val & bs_bit) != 0UL
@@ -2139,10 +2185,8 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                 alt_all_hi = alt_all_hi | elem_hi.val
                 if elem_na.val {
                   alt_all_na = true
-                  alt_all_na_cp = merge_single_non_ascii_cp(
-                    alt_all_na_cp,
-                    elem_na_cp.val,
-                  )
+                  alt_all_na_m1 = alt_all_na_m1 | elem_na_m1.val
+                  alt_all_na_m2 = alt_all_na_m2 | elem_na_m2.val
                 }
                 if elem_rbs {
                   alt_all_rbs = true
@@ -2190,19 +2234,28 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                 run_na.val = false
               }
               if prefix_span > 0 {
+                let chk_lo = if vt_in_body { vb_lo } else { vt_lo }
+                let chk_hi = if vt_in_body { vb_hi } else { vt_hi }
+                let chk_na = if vt_in_body { vb_na } else { vt_na }
+                let chk_m1 = if vt_in_body { vb_na_m1 } else { vt_na_m1 }
+                let chk_m2 = if vt_in_body { vb_na_m2 } else { vt_na_m2 }
+                let chk_rbs = if vt_in_body { vb_real_bs } else { vt_real_bs }
                 let vt_ov = masks_overlap_var_sync(
                   elem_lo.val,
                   elem_hi.val,
                   elem_na.val,
-                  elem_na_cp.val,
+                  elem_na_m1.val,
+                  elem_na_m2.val,
                   elem_rbs,
-                  vt_lo,
-                  vt_hi,
-                  vt_na,
-                  vt_na_cp,
-                  vt_real_bs,
+                  chk_lo,
+                  chk_hi,
+                  chk_na,
+                  chk_m1,
+                  chk_m2,
+                  chk_rbs,
                 )
                 if vt_ov {
+                  vt_in_body = true
                   var_chain_peak = clamp_cap(var_chain_peak + 1)
                   if var_chain_peak > alt_peak {
                     alt_peak = var_chain_peak
@@ -2214,8 +2267,16 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                   vt_lo = 0UL
                   vt_hi = 0UL
                   vt_na = false
-                  vt_na_cp = 0
+                  vt_na_m1 = 0UL
+                  vt_na_m2 = 0UL
                   vt_real_bs = false
+                  vb_lo = 0UL
+                  vb_hi = 0UL
+                  vb_na = false
+                  vb_na_m1 = 0UL
+                  vb_na_m2 = 0UL
+                  vb_real_bs = false
+                  vt_in_body = false
                 }
               }
             }
@@ -2255,10 +2316,8 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                 alt_all_hi = alt_all_hi | all_hi[t]
                 if all_non_ascii[t] {
                   alt_all_na = true
-                  alt_all_na_cp = merge_single_non_ascii_cp(
-                    alt_all_na_cp,
-                    all_na_cp[t],
-                  )
+                  alt_all_na_m1 = alt_all_na_m1 | all_na_m1[t]
+                  alt_all_na_m2 = alt_all_na_m2 | all_na_m2[t]
                 }
                 if all_real_bs_escape[t] {
                   alt_all_rbs = true
@@ -2362,57 +2421,154 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                   run_na.val = false
                 }
               }
-              if !is_same_scc {
+              if is_same_scc {
+                // A variable-length body (`prefix_span > 0`) feeding into a cyclic
+                // self/mutual-SCC call whose entry overlaps its tail can iterate
+                // unboundedly (e.g. `^(?:(?:a|b|c){1,690})+$`) and must trigger
+                // exact witness probing.
+                if prefix_span > 0 {
+                  let chk_lo = if vt_in_body { vb_lo } else { vt_lo }
+                  let chk_hi = if vt_in_body { vb_hi } else { vt_hi }
+                  let chk_na = if vt_in_body { vb_na } else { vt_na }
+                  let chk_m1 = if vt_in_body { vb_na_m1 } else { vt_na_m1 }
+                  let chk_m2 = if vt_in_body { vb_na_m2 } else { vt_na_m2 }
+                  let chk_rbs = if vt_in_body { vb_real_bs } else { vt_real_bs }
+                  if masks_overlap_var_sync(
+                      first_lo[t],
+                      first_hi[t],
+                      first_non_ascii[t],
+                      first_na_m1[t],
+                      first_na_m2[t],
+                      has_real_bs_escape[t],
+                      chk_lo,
+                      chk_hi,
+                      chk_na,
+                      chk_m1,
+                      chk_m2,
+                      chk_rbs,
+                    ) {
+                    let eff_vc = if var_chain_peak > 1 + prefix_span {
+                      var_chain_peak
+                    } else {
+                      1 + prefix_span
+                    }
+                    let cyc_bound64 = (1 + prefix_span).to_int64() *
+                      eff_vc.to_int64()
+                    let cyc_bound : Int32 = if cyc_bound64 >
+                      fanout_cap.to_int64() {
+                      fanout_cap
+                    } else {
+                      cyc_bound64.to_int()
+                    }
+                    if cyc_bound > safe_cap {
+                      var_chain_peak = clamp_cap(var_chain_peak + cyc_bound)
+                      if var_chain_peak > alt_peak {
+                        alt_peak = var_chain_peak
+                      }
+                      scc_has_var_chain = true
+                      scc_alt_peak_exceed = true
+                    }
+                  }
+                }
+              } else {
                 let t_has_vt = var_tail_lo[t] != 0UL ||
                   var_tail_hi[t] != 0UL ||
                   var_tail_na[t]
                 let t_vt_lo = if t_has_vt {
                   var_tail_lo[t]
-                } else if is_finite_acyclic[t] {
-                  all_lo[t]
                 } else {
                   first_lo[t]
                 }
                 let t_vt_hi = if t_has_vt {
                   var_tail_hi[t]
-                } else if is_finite_acyclic[t] {
-                  all_hi[t]
                 } else {
                   first_hi[t]
                 }
                 let t_vt_na = if t_has_vt {
                   var_tail_na[t]
+                } else {
+                  first_non_ascii[t]
+                }
+                let t_vt_na_m1 = if t_has_vt {
+                  var_tail_na_m1[t]
+                } else {
+                  first_na_m1[t]
+                }
+                let t_vt_na_m2 = if t_has_vt {
+                  var_tail_na_m2[t]
+                } else {
+                  first_na_m2[t]
+                }
+                let t_vt_real_bs = if t_has_vt {
+                  var_tail_real_bs[t]
+                } else {
+                  has_real_bs_escape[t]
+                }
+                let t_has_vb = var_body_lo[t] != 0UL ||
+                  var_body_hi[t] != 0UL ||
+                  var_body_na[t]
+                let t_vb_lo = if t_has_vb {
+                  var_body_lo[t]
+                } else if is_finite_acyclic[t] {
+                  all_lo[t]
+                } else {
+                  first_lo[t]
+                }
+                let t_vb_hi = if t_has_vb {
+                  var_body_hi[t]
+                } else if is_finite_acyclic[t] {
+                  all_hi[t]
+                } else {
+                  first_hi[t]
+                }
+                let t_vb_na = if t_has_vb {
+                  var_body_na[t]
                 } else if is_finite_acyclic[t] {
                   all_non_ascii[t]
                 } else {
                   first_non_ascii[t]
                 }
-                let t_vt_na_cp = if t_has_vt {
-                  var_tail_na_cp[t]
+                let t_vb_na_m1 = if t_has_vb {
+                  var_body_na_m1[t]
                 } else if is_finite_acyclic[t] {
-                  all_na_cp[t]
+                  all_na_m1[t]
                 } else {
-                  first_na_cp[t]
+                  first_na_m1[t]
                 }
-                let t_vt_real_bs = if t_has_vt {
-                  var_tail_real_bs[t]
+                let t_vb_na_m2 = if t_has_vb {
+                  var_body_na_m2[t]
+                } else if is_finite_acyclic[t] {
+                  all_na_m2[t]
+                } else {
+                  first_na_m2[t]
+                }
+                let t_vb_real_bs = if t_has_vb {
+                  var_body_real_bs[t]
                 } else if is_finite_acyclic[t] {
                   all_real_bs_escape[t]
                 } else {
                   has_real_bs_escape[t]
                 }
                 if prefix_span > 0 {
+                  let chk_lo = if vt_in_body { vb_lo } else { vt_lo }
+                  let chk_hi = if vt_in_body { vb_hi } else { vt_hi }
+                  let chk_na = if vt_in_body { vb_na } else { vt_na }
+                  let chk_m1 = if vt_in_body { vb_na_m1 } else { vt_na_m1 }
+                  let chk_m2 = if vt_in_body { vb_na_m2 } else { vt_na_m2 }
+                  let chk_rbs = if vt_in_body { vb_real_bs } else { vt_real_bs }
                   let vt_ov = masks_overlap_var_sync(
                     first_lo[t],
                     first_hi[t],
                     first_non_ascii[t],
-                    first_na_cp[t],
+                    first_na_m1[t],
+                    first_na_m2[t],
                     has_real_bs_escape[t],
-                    vt_lo,
-                    vt_hi,
-                    vt_na,
-                    vt_na_cp,
-                    vt_real_bs,
+                    chk_lo,
+                    chk_hi,
+                    chk_na,
+                    chk_m1,
+                    chk_m2,
+                    chk_rbs,
                   )
                   if vt_ov {
                     let mult64 = (1 + prefix_span).to_int64() *
@@ -2436,18 +2592,41 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                     if var_chain_peak > safe_cap {
                       scc_has_var_chain = true
                     }
+                    let same_rep_unit = t_span > 0 &&
+                      t_vt_lo == vt_lo &&
+                      t_vt_hi == vt_hi &&
+                      t_vt_na == vt_na &&
+                      t_vt_na_m1 == vt_na_m1 &&
+                      t_vt_na_m2 == vt_na_m2 &&
+                      t_vb_lo == vb_lo &&
+                      t_vb_hi == vb_hi &&
+                      t_vb_na == vb_na &&
+                      t_vb_na_m1 == vb_na_m1 &&
+                      t_vb_na_m2 == vb_na_m2
+                    if !same_rep_unit {
+                      vt_in_body = true
+                    }
                     prefix_span = clamp_cap(prefix_span + t_span)
                     if t_span > 0 || nullable[t] {
                       vt_lo = vt_lo | t_vt_lo
                       vt_hi = vt_hi | t_vt_hi
                       if t_vt_na {
                         vt_na = true
-                        vt_na_cp = merge_single_non_ascii_cp(
-                          vt_na_cp, t_vt_na_cp,
-                        )
+                        vt_na_m1 = vt_na_m1 | t_vt_na_m1
+                        vt_na_m2 = vt_na_m2 | t_vt_na_m2
                       }
                       if t_vt_real_bs {
                         vt_real_bs = true
+                      }
+                      vb_lo = vb_lo | t_vb_lo
+                      vb_hi = vb_hi | t_vb_hi
+                      if t_vb_na {
+                        vb_na = true
+                        vb_na_m1 = vb_na_m1 | t_vb_na_m1
+                        vb_na_m2 = vb_na_m2 | t_vb_na_m2
+                      }
+                      if t_vb_real_bs {
+                        vb_real_bs = true
                       }
                     }
                   } else if nullable[t] {
@@ -2461,10 +2640,21 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                     vt_hi = vt_hi | t_vt_hi
                     if t_vt_na {
                       vt_na = true
-                      vt_na_cp = merge_single_non_ascii_cp(vt_na_cp, t_vt_na_cp)
+                      vt_na_m1 = vt_na_m1 | t_vt_na_m1
+                      vt_na_m2 = vt_na_m2 | t_vt_na_m2
                     }
                     if t_vt_real_bs {
                       vt_real_bs = true
+                    }
+                    vb_lo = vb_lo | t_vb_lo
+                    vb_hi = vb_hi | t_vb_hi
+                    if t_vb_na {
+                      vb_na = true
+                      vb_na_m1 = vb_na_m1 | t_vb_na_m1
+                      vb_na_m2 = vb_na_m2 | t_vb_na_m2
+                    }
+                    if t_vb_real_bs {
+                      vb_real_bs = true
                     }
                   } else if t_span > 0 {
                     prefix_span = t_span
@@ -2472,16 +2662,32 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                     vt_lo = t_vt_lo
                     vt_hi = t_vt_hi
                     vt_na = t_vt_na
-                    vt_na_cp = t_vt_na_cp
+                    vt_na_m1 = t_vt_na_m1
+                    vt_na_m2 = t_vt_na_m2
                     vt_real_bs = t_vt_real_bs
+                    vb_lo = t_vb_lo
+                    vb_hi = t_vb_hi
+                    vb_na = t_vb_na
+                    vb_na_m1 = t_vb_na_m1
+                    vb_na_m2 = t_vb_na_m2
+                    vb_real_bs = t_vb_real_bs
+                    vt_in_body = false
                   } else {
                     prefix_span = 0
                     var_chain_peak = 0
                     vt_lo = 0UL
                     vt_hi = 0UL
                     vt_na = false
-                    vt_na_cp = 0
+                    vt_na_m1 = 0UL
+                    vt_na_m2 = 0UL
                     vt_real_bs = false
+                    vb_lo = 0UL
+                    vb_hi = 0UL
+                    vb_na = false
+                    vb_na_m1 = 0UL
+                    vb_na_m2 = 0UL
+                    vb_real_bs = false
+                    vt_in_body = false
                   }
                 } else if t_span > 0 {
                   prefix_span = t_span
@@ -2489,8 +2695,16 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
                   vt_lo = t_vt_lo
                   vt_hi = t_vt_hi
                   vt_na = t_vt_na
-                  vt_na_cp = t_vt_na_cp
+                  vt_na_m1 = t_vt_na_m1
+                  vt_na_m2 = t_vt_na_m2
                   vt_real_bs = t_vt_real_bs
+                  vb_lo = t_vb_lo
+                  vb_hi = t_vb_hi
+                  vb_na = t_vb_na
+                  vb_na_m1 = t_vb_na_m1
+                  vb_na_m2 = t_vb_na_m2
+                  vb_real_bs = t_vb_real_bs
+                  vt_in_body = false
                 }
               }
             }
@@ -2498,14 +2712,38 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         }
         let alt_span = prefix_span
         if alt_span > 0 {
-          scc_vt_lo = scc_vt_lo | vt_lo
-          scc_vt_hi = scc_vt_hi | vt_hi
-          if vt_na {
-            scc_vt_na = true
-            scc_vt_na_cp = merge_single_non_ascii_cp(scc_vt_na_cp, vt_na_cp)
+          if vt_in_body {
+            scc_vt_lo = scc_vt_lo | vb_lo
+            scc_vt_hi = scc_vt_hi | vb_hi
+            if vb_na {
+              scc_vt_na = true
+              scc_vt_na_m1 = scc_vt_na_m1 | vb_na_m1
+              scc_vt_na_m2 = scc_vt_na_m2 | vb_na_m2
+            }
+            if vb_real_bs {
+              scc_vt_real_bs = true
+            }
+          } else {
+            scc_vt_lo = scc_vt_lo | vt_lo
+            scc_vt_hi = scc_vt_hi | vt_hi
+            if vt_na {
+              scc_vt_na = true
+              scc_vt_na_m1 = scc_vt_na_m1 | vt_na_m1
+              scc_vt_na_m2 = scc_vt_na_m2 | vt_na_m2
+            }
+            if vt_real_bs {
+              scc_vt_real_bs = true
+            }
           }
-          if vt_real_bs {
-            scc_vt_real_bs = true
+          scc_vb_lo = scc_vb_lo | vb_lo
+          scc_vb_hi = scc_vb_hi | vb_hi
+          if vb_na {
+            scc_vb_na = true
+            scc_vb_na_m1 = scc_vb_na_m1 | vb_na_m1
+            scc_vb_na_m2 = scc_vb_na_m2 | vb_na_m2
+          }
+          if vb_real_bs {
+            scc_vb_real_bs = true
           }
         }
         if alt_non_tail_refs >= 2 {
@@ -2606,10 +2844,8 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
             bucket_all_hi[b] = bucket_all_hi[b] | alt_all_hi
             if alt_all_na {
               bucket_all_na[b] = true
-              bucket_all_na_cp[b] = merge_single_non_ascii_cp(
-                bucket_all_na_cp[b],
-                alt_all_na_cp,
-              )
+              bucket_all_na_m1[b] = bucket_all_na_m1[b] | alt_all_na_m1
+              bucket_all_na_m2[b] = bucket_all_na_m2[b] | alt_all_na_m2
             }
             if alt_all_rbs {
               bucket_all_rbs[b] = true
@@ -2646,6 +2882,8 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
             bit_idx += 1
           }
           if tmp_na.val {
+            bucket_first_na_m1 = bucket_first_na_m1 | tmp_na_m1.val
+            bucket_first_na_m2 = bucket_first_na_m2 | tmp_na_m2.val
             update_bucket(128)
           }
         } else {
@@ -2675,28 +2913,37 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
           if bspan > scc_span {
             scc_span = bspan
           }
-          // Always merge variable-length bucket characters into `scc_vt_*` even
-          // when an unrelated alternative already populated `scc_vt_*`.
-          if scc_finite_acyclic {
-            scc_vt_lo = scc_vt_lo | bucket_all_lo[b]
-            scc_vt_hi = scc_vt_hi | bucket_all_hi[b]
-            if bucket_all_na[b] {
-              scc_vt_na = true
-              scc_vt_na_cp = merge_single_non_ascii_cp(
-                scc_vt_na_cp,
-                bucket_all_na_cp[b],
-              )
-            }
-            if bucket_all_rbs[b] {
-              scc_vt_real_bs = true
-            }
-          } else if b < 64 {
+          // Always merge variable-length bucket entry bits into `scc_vt_*` and
+          // full-body chars into `scc_vb_*` even if another alt set `scc_vt_*`.
+          if b < 64 {
             scc_vt_lo = scc_vt_lo | (1UL << b)
           } else if b < 128 {
             scc_vt_hi = scc_vt_hi | (1UL << (b - 64))
           } else {
             scc_vt_na = true
-            scc_vt_na_cp = -1
+            scc_vt_na_m1 = scc_vt_na_m1 | bucket_first_na_m1
+            scc_vt_na_m2 = scc_vt_na_m2 | bucket_first_na_m2
+          }
+          if scc_finite_acyclic {
+            scc_vb_lo = scc_vb_lo | bucket_all_lo[b]
+            scc_vb_hi = scc_vb_hi | bucket_all_hi[b]
+            if bucket_all_na[b] {
+              scc_vb_na = true
+              scc_vb_na_m1 = scc_vb_na_m1 | bucket_all_na_m1[b]
+              scc_vb_na_m2 = scc_vb_na_m2 | bucket_all_na_m2[b]
+            }
+            if bucket_all_rbs[b] {
+              scc_vb_real_bs = true
+              scc_vt_real_bs = true
+            }
+          } else if b < 64 {
+            scc_vb_lo = scc_vb_lo | (1UL << b)
+          } else if b < 128 {
+            scc_vb_hi = scc_vb_hi | (1UL << (b - 64))
+          } else {
+            scc_vb_na = true
+            scc_vb_na_m1 = scc_vb_na_m1 | bucket_first_na_m1
+            scc_vb_na_m2 = scc_vb_na_m2 | bucket_first_na_m2
           }
         }
       }
@@ -2719,56 +2966,74 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
         scc_span = scc_max_eff_len
       }
       for r in members {
+        scc_vt_lo = scc_vt_lo | first_lo[r]
+        scc_vt_hi = scc_vt_hi | first_hi[r]
+        if first_non_ascii[r] {
+          scc_vt_na = true
+          scc_vt_na_m1 = scc_vt_na_m1 | first_na_m1[r]
+          scc_vt_na_m2 = scc_vt_na_m2 | first_na_m2[r]
+        }
+        if has_real_bs_escape[r] {
+          scc_vt_real_bs = true
+        }
         if scc_finite_acyclic {
-          scc_vt_lo = scc_vt_lo | all_lo[r]
-          scc_vt_hi = scc_vt_hi | all_hi[r]
+          scc_vb_lo = scc_vb_lo | all_lo[r]
+          scc_vb_hi = scc_vb_hi | all_hi[r]
           if all_non_ascii[r] {
-            scc_vt_na = true
-            scc_vt_na_cp = merge_single_non_ascii_cp(scc_vt_na_cp, all_na_cp[r])
+            scc_vb_na = true
+            scc_vb_na_m1 = scc_vb_na_m1 | all_na_m1[r]
+            scc_vb_na_m2 = scc_vb_na_m2 | all_na_m2[r]
           }
           if all_real_bs_escape[r] {
-            scc_vt_real_bs = true
+            scc_vb_real_bs = true
           }
         } else {
-          scc_vt_lo = scc_vt_lo | first_lo[r]
-          scc_vt_hi = scc_vt_hi | first_hi[r]
+          scc_vb_lo = scc_vb_lo | first_lo[r]
+          scc_vb_hi = scc_vb_hi | first_hi[r]
           if first_non_ascii[r] {
-            scc_vt_na = true
-            scc_vt_na_cp = merge_single_non_ascii_cp(
-              scc_vt_na_cp,
-              first_na_cp[r],
-            )
+            scc_vb_na = true
+            scc_vb_na_m1 = scc_vb_na_m1 | first_na_m1[r]
+            scc_vb_na_m2 = scc_vb_na_m2 | first_na_m2[r]
           }
           if has_real_bs_escape[r] {
-            scc_vt_real_bs = true
+            scc_vb_real_bs = true
           }
         }
       }
     }
     if scc_span > 0 && scc_vt_lo == 0UL && scc_vt_hi == 0UL && !scc_vt_na {
       for r in members {
+        scc_vt_lo = scc_vt_lo | first_lo[r]
+        scc_vt_hi = scc_vt_hi | first_hi[r]
+        if first_non_ascii[r] {
+          scc_vt_na = true
+          scc_vt_na_m1 = scc_vt_na_m1 | first_na_m1[r]
+          scc_vt_na_m2 = scc_vt_na_m2 | first_na_m2[r]
+        }
+        if has_real_bs_escape[r] {
+          scc_vt_real_bs = true
+        }
         if scc_finite_acyclic {
-          scc_vt_lo = scc_vt_lo | all_lo[r]
-          scc_vt_hi = scc_vt_hi | all_hi[r]
+          scc_vb_lo = scc_vb_lo | all_lo[r]
+          scc_vb_hi = scc_vb_hi | all_hi[r]
           if all_non_ascii[r] {
-            scc_vt_na = true
-            scc_vt_na_cp = merge_single_non_ascii_cp(scc_vt_na_cp, all_na_cp[r])
+            scc_vb_na = true
+            scc_vb_na_m1 = scc_vb_na_m1 | all_na_m1[r]
+            scc_vb_na_m2 = scc_vb_na_m2 | all_na_m2[r]
           }
           if all_real_bs_escape[r] {
-            scc_vt_real_bs = true
+            scc_vb_real_bs = true
           }
         } else {
-          scc_vt_lo = scc_vt_lo | first_lo[r]
-          scc_vt_hi = scc_vt_hi | first_hi[r]
+          scc_vb_lo = scc_vb_lo | first_lo[r]
+          scc_vb_hi = scc_vb_hi | first_hi[r]
           if first_non_ascii[r] {
-            scc_vt_na = true
-            scc_vt_na_cp = merge_single_non_ascii_cp(
-              scc_vt_na_cp,
-              first_na_cp[r],
-            )
+            scc_vb_na = true
+            scc_vb_na_m1 = scc_vb_na_m1 | first_na_m1[r]
+            scc_vb_na_m2 = scc_vb_na_m2 | first_na_m2[r]
           }
           if has_real_bs_escape[r] {
-            scc_vt_real_bs = true
+            scc_vb_real_bs = true
           }
         }
       }
@@ -2795,8 +3060,15 @@ fn CompiledGrammar::has_unexpandable_rule(self : CompiledGrammar) -> Bool {
       var_tail_lo[r] = scc_vt_lo
       var_tail_hi[r] = scc_vt_hi
       var_tail_na[r] = scc_vt_na
-      var_tail_na_cp[r] = scc_vt_na_cp
+      var_tail_na_m1[r] = scc_vt_na_m1
+      var_tail_na_m2[r] = scc_vt_na_m2
       var_tail_real_bs[r] = scc_vt_real_bs
+      var_body_lo[r] = scc_vb_lo
+      var_body_hi[r] = scc_vb_hi
+      var_body_na[r] = scc_vb_na
+      var_body_na_m1[r] = scc_vb_na_m1
+      var_body_na_m2[r] = scc_vb_na_m2
+      var_body_real_bs[r] = scc_vb_real_bs
     }
   }
   // 2. Order rules by descending `branch_sum_alts` then `max_reach_alts` (tie-breaking
